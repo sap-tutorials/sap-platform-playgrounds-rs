@@ -471,7 +471,7 @@ checksum = "a0b8895c1ea5a2cc23198273983716ed391a85079b6e38dc29fcbe4a9e4afe94"
 
 [[package]]
 name = "sap-cap-playground"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sap-playground-core",
  "serde",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "sap-platform-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "clap",
@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "sap-platform-mesh"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sap-cap-playground",
  "sap-platform-sim",
@@ -512,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "sap-platform-sim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "regex",
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "sap-platform-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sap-cap-playground",
  "sap-platform-mesh",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "sap-playground-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "sap-python-playground"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "regex",
  "sap-playground-core",

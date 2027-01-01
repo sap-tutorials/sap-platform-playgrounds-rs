@@ -22,6 +22,9 @@ pub fn service_display_name(offering: &str) -> String {
         "enterprise-messaging" | "event-mesh" => "SAP Event Mesh".to_owned(),
         "cloudfoundry-runtime" => "Cloud Foundry runtime on SAP platform".to_owned(),
         "kyma-runtime" => "Kyma runtime on SAP platform".to_owned(),
+        "cis" | "cis-local" | "cloud-management" => {
+            "SAP Cloud Management service on SAP platform".to_owned()
+        }
         "mcp-server" => "MCP server for SAP platform".to_owned(),
         "html5-apps-repo" => "HTML5 Application Repository service".to_owned(),
         other => format!("{other} service on SAP platform"),
@@ -161,6 +164,36 @@ pub struct KymaDeployment {
     pub replicas: u32,
     pub ready_replicas: u32,
     pub status: String,
+    #[serde(default)]
+    pub logs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KymaService {
+    pub name: String,
+    pub service_type: String,
+    pub cluster_ip: String,
+    pub port: u16,
+    pub target_port: u16,
+    #[serde(default)]
+    pub selector: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KymaApiRule {
+    pub name: String,
+    pub host: String,
+    pub service_name: String,
+    pub service_port: u16,
+    #[serde(default)]
+    pub gateway: String,
+    #[serde(default)]
+    pub methods: Vec<String>,
+    #[serde(default)]
+    pub access_strategy: String,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,7 +211,53 @@ pub struct KymaNamespace {
     #[serde(default)]
     pub deployments: Vec<KymaDeployment>,
     #[serde(default)]
+    pub services: Vec<KymaService>,
+    #[serde(default)]
+    pub api_rules: Vec<KymaApiRule>,
+    #[serde(default)]
     pub service_bindings: Vec<KymaServiceBinding>,
+}
+
+/// Deterministic UUID-v4-shaped identifier (zero OS randomness, WASM-safe).
+pub fn deterministic_uuid(seed: &str) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for (idx, b) in seed.bytes().enumerate() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 ^= u64::from(b).wrapping_add(idx as u64);
+        h2 = h2.wrapping_mul(0x0100_0000_01b3);
+    }
+    let a = (h1 >> 32) as u32;
+    let b = ((h1 >> 16) & 0xffff) as u16;
+    let c = (h1 & 0x0fff) as u16 | 0x4000;
+    let d = ((h2 >> 48) & 0x3fff) as u16 | 0x8000;
+    let e = h2 & 0x0000_ffff_ffff_ffff;
+    format!("{a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x}")
+}
+
+fn looks_like_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+}
+
+impl Subaccount {
+    /// Returns the canonical CIS GUID for this subaccount (preserving UUID `id` if already a GUID).
+    pub fn guid(&self) -> String {
+        if looks_like_uuid(&self.id) {
+            self.id.clone()
+        } else {
+            deterministic_uuid(&format!("subaccount:{}:{}", self.id, self.subdomain))
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -579,6 +658,29 @@ pub fn default_topology() -> PlatformTopology {
             replicas: 1,
             ready_replicas: 1,
             status: "Running".to_owned(),
+            logs: vec![
+                "2027-01-01T00:00:03Z [ai-orchestrator] INFO Starting AI Orchestrator on Kyma runtime on SAP platform".to_owned(),
+                "2027-01-01T00:00:04Z [ai-orchestrator] INFO Bound OAuth 2.0 service on SAP platform secret 'ai-xsuaa-secret'".to_owned(),
+                "2027-01-01T00:00:05Z [ai-orchestrator] INFO Ready to serve requests on :8080".to_owned(),
+            ],
+        }],
+        services: vec![KymaService {
+            name: "ai-orchestrator".to_owned(),
+            service_type: "ClusterIP".to_owned(),
+            cluster_ip: "10.96.10.42".to_owned(),
+            port: 8080,
+            target_port: 8080,
+            selector: BTreeMap::from([("app".to_owned(), "ai-orchestrator".to_owned())]),
+        }],
+        api_rules: vec![KymaApiRule {
+            name: "ai-orchestrator-api".to_owned(),
+            host: "ai-orchestrator.sandbox.kyma.ondemand.com".to_owned(),
+            service_name: "ai-orchestrator".to_owned(),
+            service_port: 8080,
+            gateway: "kyma-system/kyma-gateway".to_owned(),
+            methods: vec!["GET".to_owned(), "POST".to_owned()],
+            access_strategy: "jwt".to_owned(),
+            status: "OK".to_owned(),
         }],
         service_bindings: vec![KymaServiceBinding {
             name: "ai-xsuaa-binding".to_owned(),

@@ -5,14 +5,18 @@
 #![forbid(unsafe_code)]
 
 pub mod diagnostics;
+pub mod events;
 pub mod highlight;
 pub mod http;
 pub mod limits;
+pub mod notebook;
+pub mod pii;
 pub mod seed;
 
 pub use diagnostics::{
     ConsoleEntry, ConsoleLevel, DiagnosticSeverity, PlaygroundDiagnostic, QuickFix, TextEdit,
 };
+pub use events::{CloudEvent, topic_matches};
 pub use highlight::{HighlightSpan, highlight_generic_source};
 pub use http::{
     MeshHop, MeshTrace, RuntimeKind, VirtualHttpRequest, VirtualHttpResponse, VirtualMeshHandler,
@@ -22,6 +26,11 @@ pub use limits::{
     MAX_CONSOLE_ENTRIES, MAX_DB_TABLE_ROWS, MAX_WORKSPACE_FILES, MAX_WORKSPACE_SOURCE_BYTES,
     SandboxError, WorkspaceFile, validate_workspace,
 };
+pub use notebook::{
+    NotebookCellInput, NotebookCellKind, NotebookCellResult, NotebookChartOutput,
+    NotebookChartSeries, NotebookTableOutput,
+};
+pub use pii::{MaskedEntity, PiiMaskingResult, evaluate_content_filter, mask_pii};
 pub use seed::{
     SeedTable, bookshop_seed_tables, cosine_similarity, deterministic_embedding, dmo_seed_tables,
     hana_vector_seed_table, l2_distance,

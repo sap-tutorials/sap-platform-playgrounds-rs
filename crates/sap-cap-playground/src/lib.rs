@@ -7,22 +7,34 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cds_import;
 pub mod cds_parser;
 pub mod db;
+pub mod hdb_artifacts;
 pub mod js_vm;
 pub mod odata;
 
+pub use cds_import::{CapImportResult, import_external_service};
 pub use cds_parser::{
-    ActionKind, CdsAction, CdsAspect, CdsEntity, CdsField, CdsModel, CdsParam, CdsReturnType,
-    CdsService, CdsTypeDef, lint_cap_workspace, parse_cds_workspace,
+    ActionKind, CdsAction, CdsAspect, CdsBinOp, CdsEntity, CdsEvent, CdsExpr, CdsField, CdsModel,
+    CdsParam, CdsReturnType, CdsService, CdsTypeDef, CdsUnaryOp, CdsViewColumn, CdsViewDef,
+    lint_cap_workspace, parse_cds_expr_str, parse_cds_workspace,
 };
-pub use db::{CapDatabase, CqlSelect, DbError, FilterExpr, OrderBy, TableData, UpdateOp};
-pub use js_vm::{JsError, JsProgram, parse_js_handler};
-pub use odata::{dispatch_odata_request, parse_odata_filter};
+pub use db::{
+    CapDatabase, CqlSelect, DbError, FilterExpr, OrderBy, TableData, UpdateOp, evaluate_cds_expr,
+    parse_vector_value,
+};
+pub use hdb_artifacts::{
+    HdbArtifact, HdbArtifactKind, HdbColumn, parse_hdb_artifacts, parse_hdbcalculationview,
+    parse_hdbview,
+};
+pub use js_vm::{JsError, JsProgram, TestCaseOutcome, parse_js_handler};
+pub use odata::{dispatch_odata_request, dispatch_odata_request_with_events, parse_odata_filter};
 
+use js_vm::CapJsSession;
 use sap_playground_core::diagnostics::ConsoleBuffer;
 use sap_playground_core::{
-    ConsoleEntry, DiagnosticSeverity, FuelMeter, PlaygroundDiagnostic, RuntimeContext,
+    CloudEvent, ConsoleEntry, DiagnosticSeverity, FuelMeter, PlaygroundDiagnostic, RuntimeContext,
     VirtualHttpRequest, VirtualHttpResponse, VirtualMeshHandler, WorkspaceFile, validate_workspace,
 };
 use serde::{Deserialize, Serialize};
@@ -59,6 +71,8 @@ pub struct CapRunResult {
     pub response: VirtualHttpResponse,
     pub diagnostics: Vec<PlaygroundDiagnostic>,
     pub console: Vec<ConsoleEntry>,
+    #[serde(default)]
+    pub emitted_events: Vec<CloudEvent>,
     pub fuel_used: u64,
     pub fuel_limit: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -67,6 +81,45 @@ pub struct CapRunResult {
     pub sqlite_ddl: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hana_ddl: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapTestCaseResult {
+    pub suite: String,
+    pub name: String,
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapTestSuiteResult {
+    pub ok: bool,
+    pub test_file: String,
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub cases: Vec<CapTestCaseResult>,
+    pub console: Vec<ConsoleEntry>,
+    pub diagnostics: Vec<PlaygroundDiagnostic>,
+    pub fuel_used: u64,
+    pub fuel_limit: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapReplResult {
+    pub ok: bool,
+    pub value: Value,
+    pub formatted: String,
+    pub console: Vec<ConsoleEntry>,
+    pub diagnostics: Vec<PlaygroundDiagnostic>,
+    #[serde(default)]
+    pub emitted_events: Vec<CloudEvent>,
+    pub fuel_used: u64,
+    pub fuel_limit: u64,
 }
 
 /// Stateful, reusable CAP workspace runtime (compiled CDS model + parsed JS handler ASTs +
@@ -125,7 +178,11 @@ impl CapWorkspaceRuntime {
         let mut parsed_programs = Vec::new();
         for file in files {
             let lower = file.name.to_ascii_lowercase();
-            if (lower.ends_with(".js") || lower.ends_with(".mjs")) && !lower.starts_with("test/") {
+            let is_test_file = lower.starts_with("test/")
+                || lower.ends_with(".test.js")
+                || lower.ends_with(".spec.js")
+                || lower.ends_with(".test.mjs");
+            if (lower.ends_with(".js") || lower.ends_with(".mjs")) && !is_test_file {
                 match parse_js_handler(&file.content, &file.name) {
                     Ok(prog) => parsed_programs.push(prog),
                     Err(diag) => diagnostics.push(*diag),
@@ -241,6 +298,7 @@ impl CapWorkspaceRuntime {
                 response: VirtualHttpResponse::error(500, "CAP_COMPILE_ERROR", err_msg),
                 diagnostics: self.compile_result.diagnostics.clone(),
                 console: console.into_entries(),
+                emitted_events: Vec::new(),
                 fuel_used: fuel.used(),
                 fuel_limit: fuel.limit(),
                 csn: Some(self.compile_result.csn.clone()),
@@ -249,7 +307,8 @@ impl CapWorkspaceRuntime {
             };
         }
 
-        let response = dispatch_odata_request(
+        let mut emitted_events = Vec::new();
+        let response = dispatch_odata_request_with_events(
             &self.compile_result.model,
             &self.js_bindings,
             &mut self.db,
@@ -258,6 +317,7 @@ impl CapWorkspaceRuntime {
             &mut fuel,
             &mut console,
             mesh,
+            &mut emitted_events,
         );
 
         let ok = response.status < 500;
@@ -266,6 +326,7 @@ impl CapWorkspaceRuntime {
             response,
             diagnostics: self.compile_result.diagnostics.clone(),
             console: console.into_entries(),
+            emitted_events,
             fuel_used: fuel.used(),
             fuel_limit: fuel.limit(),
             csn: Some(self.compile_result.csn.clone()),
@@ -289,6 +350,274 @@ pub fn run_cap_request(
 ) -> CapRunResult {
     let mut rt = CapWorkspaceRuntime::compile(files);
     rt.handle_request(req, ctx, mesh)
+}
+
+/// Execute a `cds.test()` suite (`test/*.test.js`) against a compiled CAP workspace.
+pub fn run_cap_tests(
+    files: &[WorkspaceFile],
+    test_file: &str,
+    ctx: &RuntimeContext,
+    mesh: Option<&mut dyn VirtualMeshHandler>,
+) -> CapTestSuiteResult {
+    let fuel_limit = ctx.effective_fuel();
+    let mut fuel = FuelMeter::new(fuel_limit);
+    let mut console = ConsoleBuffer::default();
+    let mut rt = CapWorkspaceRuntime::compile(files);
+    let mut diagnostics = rt.compile_result.diagnostics.clone();
+
+    if !rt.compile_result.ok {
+        return CapTestSuiteResult {
+            ok: false,
+            test_file: test_file.to_owned(),
+            total: 0,
+            passed: 0,
+            failed: 0,
+            cases: Vec::new(),
+            console: console.into_entries(),
+            diagnostics,
+            fuel_used: fuel.used(),
+            fuel_limit: fuel.limit(),
+        };
+    }
+
+    let found_file = if test_file.trim().is_empty() {
+        files.iter().find(|f| {
+            let l = f.name.to_ascii_lowercase();
+            l.starts_with("test/") && (l.ends_with(".test.js") || l.ends_with(".js"))
+                || l.ends_with(".test.js")
+        })
+    } else {
+        files
+            .iter()
+            .find(|f| f.name == test_file || f.name.eq_ignore_ascii_case(test_file))
+    };
+
+    let Some(tf) = found_file else {
+        diagnostics.push(PlaygroundDiagnostic {
+            code: "CAP_TEST_FILE_NOT_FOUND".to_owned(),
+            severity: DiagnosticSeverity::Error,
+            message: format!(
+                "CAP test file '{test_file}' not found in workspace on SAP Business AI Platform"
+            ),
+            file: test_file.to_owned(),
+            line: 1,
+            column: 1,
+            end_line: None,
+            end_column: None,
+            quick_fix: None,
+        });
+        return CapTestSuiteResult {
+            ok: false,
+            test_file: test_file.to_owned(),
+            total: 0,
+            passed: 0,
+            failed: 0,
+            cases: Vec::new(),
+            console: console.into_entries(),
+            diagnostics,
+            fuel_used: fuel.used(),
+            fuel_limit: fuel.limit(),
+        };
+    };
+
+    let test_prog = match parse_js_handler(&tf.content, &tf.name) {
+        Ok(p) => p,
+        Err(diag) => {
+            diagnostics.push(*diag);
+            return CapTestSuiteResult {
+                ok: false,
+                test_file: tf.name.clone(),
+                total: 0,
+                passed: 0,
+                failed: 0,
+                cases: Vec::new(),
+                console: console.into_entries(),
+                diagnostics,
+                fuel_used: fuel.used(),
+                fuel_limit: fuel.limit(),
+            };
+        }
+    };
+
+    match CapJsSession::run_test_program(
+        &test_prog,
+        &rt.js_bindings,
+        &mut rt.db,
+        &rt.compile_result.model,
+        &mut fuel,
+        &mut console,
+        ctx,
+        mesh,
+    ) {
+        Ok(outcomes) => {
+            let cases: Vec<CapTestCaseResult> = outcomes
+                .into_iter()
+                .map(|o| CapTestCaseResult {
+                    suite: o.suite,
+                    name: o.name,
+                    passed: o.passed,
+                    error: o.error,
+                })
+                .collect();
+            let total = cases.len();
+            let passed = cases.iter().filter(|c| c.passed).count();
+            let failed = total - passed;
+            CapTestSuiteResult {
+                ok: failed == 0 && total > 0,
+                test_file: tf.name.clone(),
+                total,
+                passed,
+                failed,
+                cases,
+                console: console.into_entries(),
+                diagnostics,
+                fuel_used: fuel.used(),
+                fuel_limit: fuel.limit(),
+            }
+        }
+        Err(err) => {
+            diagnostics.push(PlaygroundDiagnostic {
+                code: "CAP_TEST_RUNTIME_ERROR".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                message: err.to_string(),
+                file: tf.name.clone(),
+                line: 1,
+                column: 1,
+                end_line: None,
+                end_column: None,
+                quick_fix: None,
+            });
+            CapTestSuiteResult {
+                ok: false,
+                test_file: tf.name.clone(),
+                total: 0,
+                passed: 0,
+                failed: 1,
+                cases: Vec::new(),
+                console: console.into_entries(),
+                diagnostics,
+                fuel_used: fuel.used(),
+                fuel_limit: fuel.limit(),
+            }
+        }
+    }
+}
+
+/// Evaluate a stateful `cds repl` line (replaying prior `history` lines) against a CAP workspace.
+pub fn eval_cap_repl(
+    files: &[WorkspaceFile],
+    history: &[String],
+    line: &str,
+    ctx: &RuntimeContext,
+    mesh: Option<&mut dyn VirtualMeshHandler>,
+) -> CapReplResult {
+    let fuel_limit = ctx.effective_fuel();
+    let mut fuel = FuelMeter::new(fuel_limit);
+    let mut console = ConsoleBuffer::default();
+    let mut rt = CapWorkspaceRuntime::compile(files);
+    let mut diagnostics = rt.compile_result.diagnostics.clone();
+
+    if !rt.compile_result.ok {
+        return CapReplResult {
+            ok: false,
+            value: Value::Null,
+            formatted: "CAP workspace compilation failed".to_owned(),
+            console: console.into_entries(),
+            diagnostics,
+            emitted_events: Vec::new(),
+            fuel_used: fuel.used(),
+            fuel_limit: fuel.limit(),
+        };
+    }
+
+    let mut history_progs = Vec::with_capacity(history.len());
+    for (idx, hline) in history.iter().enumerate() {
+        if hline.trim().is_empty() {
+            continue;
+        }
+        match parse_js_handler(hline, &format!("<repl-history-{}>", idx + 1)) {
+            Ok(p) => history_progs.push(p),
+            Err(diag) => {
+                let msg = diag.message.clone();
+                diagnostics.push(*diag);
+                return CapReplResult {
+                    ok: false,
+                    value: Value::Null,
+                    formatted: msg,
+                    console: console.into_entries(),
+                    diagnostics,
+                    emitted_events: Vec::new(),
+                    fuel_used: fuel.used(),
+                    fuel_limit: fuel.limit(),
+                };
+            }
+        }
+    }
+
+    let line_prog = match parse_js_handler(line, "<repl>") {
+        Ok(p) => p,
+        Err(diag) => {
+            let msg = diag.message.clone();
+            diagnostics.push(*diag);
+            return CapReplResult {
+                ok: false,
+                value: Value::Null,
+                formatted: msg,
+                console: console.into_entries(),
+                diagnostics,
+                emitted_events: Vec::new(),
+                fuel_used: fuel.used(),
+                fuel_limit: fuel.limit(),
+            };
+        }
+    };
+
+    match CapJsSession::eval_repl(
+        &history_progs,
+        &line_prog,
+        &rt.js_bindings,
+        &mut rt.db,
+        &rt.compile_result.model,
+        &mut fuel,
+        &mut console,
+        ctx,
+        mesh,
+    ) {
+        Ok((value, formatted, emitted_events)) => CapReplResult {
+            ok: true,
+            value,
+            formatted,
+            console: console.into_entries(),
+            diagnostics,
+            emitted_events,
+            fuel_used: fuel.used(),
+            fuel_limit: fuel.limit(),
+        },
+        Err(err) => {
+            let msg = err.to_string();
+            diagnostics.push(PlaygroundDiagnostic {
+                code: "CAP_REPL_ERROR".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                message: msg.clone(),
+                file: "<repl>".to_owned(),
+                line: 1,
+                column: 1,
+                end_line: None,
+                end_column: None,
+                quick_fix: None,
+            });
+            CapReplResult {
+                ok: false,
+                value: Value::Null,
+                formatted: msg,
+                console: console.into_entries(),
+                diagnostics,
+                emitted_events: Vec::new(),
+                fuel_used: fuel.used(),
+                fuel_limit: fuel.limit(),
+            }
+        }
+    }
 }
 
 fn bind_js_programs_to_services(
@@ -1166,5 +1495,1052 @@ module.exports = async (srv) => {
         assert_eq!(sj["total"], 75);
         assert_eq!(sj["labels"], "WIDGET+GADGET");
         assert_eq!(sj["isAdmin"], true);
+    }
+
+    // -----------------------------------------------------------------------
+    // v0.2.0 Unit Tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_cds_views_expressions_case_when_paths_aggregates_and_mixin() {
+        let views_cds = wf(
+            "srv/analytics-service.cds",
+            r#"
+using { my.bookshop as my } from '../db/schema';
+
+view my.BookInventory as select from my.Books
+  mixin {
+    refAuthor : Association to my.Authors;
+  }
+  into {
+    key ID,
+    title,
+    stock,
+    price,
+    price * stock as inventoryValue,
+    case when stock > 100 then 'High' else 'Normal' end as stockTier,
+    author.name as authorName,
+    author.country as authorCountry
+  }
+  where stock > 11;
+
+service AnalyticsService @(path: '/odata/v4/analytics') {
+  entity BookInventory as projection on my.BookInventory;
+
+  view CountryStats as select from my.Books {
+    author.country as country,
+    count(*) as bookCount,
+    sum(stock) as totalStock,
+    avg(price) as avgPrice,
+    min(price) as minPrice,
+    max(price) as maxPrice
+  } group by author.country having sum(stock) > 20;
+}
+"#,
+        );
+        let files = vec![bookshop_schema(), views_cds];
+        let mut rt = CapWorkspaceRuntime::compile(&files);
+        assert!(
+            rt.compile_result().ok,
+            "diagnostics: {:?}",
+            rt.compile_result().diagnostics
+        );
+
+        // Views are excluded from CREATE TABLE DDL and present in CSN with query + mixin field
+        assert!(!rt.compile_result().sqlite_ddl.contains("BookInventory"));
+        assert!(!rt.compile_result().hana_ddl.contains("BOOKINVENTORY"));
+        let inv_csn = &rt.compile_result().csn["definitions"]["my.BookInventory"];
+        assert!(inv_csn.get("query").is_some());
+        assert!(inv_csn["elements"].get("refAuthor").is_some());
+
+        let ctx = RuntimeContext::default();
+        // Query BookInventory: excludes Jane Eyre (stock 11), orders by inventoryValue desc
+        let inv_res = rt.handle_request(
+            VirtualHttpRequest::get(
+                "/odata/v4/analytics/BookInventory?$orderby=inventoryValue desc",
+            ),
+            &ctx,
+            None,
+        );
+        assert_eq!(
+            inv_res.response.status, 200,
+            "body: {}",
+            inv_res.response.body
+        );
+        let inv_rows = inv_res.response.json.unwrap()["value"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(inv_rows.len(), 4);
+        // Eleonora: stock 555 * 14.0 = 7770, Edgar Allan Poe (US), High
+        assert_eq!(inv_rows[0]["title"], "Eleonora");
+        assert_eq!(inv_rows[0]["inventoryValue"], 7770);
+        assert_eq!(inv_rows[0]["stockTier"], "High");
+        assert_eq!(inv_rows[0]["authorName"], "Edgar Allan Poe");
+        assert_eq!(inv_rows[0]["authorCountry"], "US");
+        // Wuthering Heights: stock 12 -> Normal, Emily Bronte (GB)
+        let wh = inv_rows.iter().find(|r| r["ID"] == 201).unwrap();
+        assert_eq!(wh["stockTier"], "Normal");
+        assert_eq!(wh["authorName"], "Emily Bronte");
+
+        // Query CountryStats aggregate view (GB: 12+11=23, US: 333+555+22=910 -> both > 20)
+        let stats_res = rt.handle_request(
+            VirtualHttpRequest::get("/odata/v4/analytics/CountryStats?$orderby=totalStock desc"),
+            &ctx,
+            None,
+        );
+        assert_eq!(
+            stats_res.response.status, 200,
+            "body: {}",
+            stats_res.response.body
+        );
+        let stats_rows = stats_res.response.json.unwrap()["value"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(stats_rows.len(), 2);
+        assert_eq!(stats_rows[0]["country"], "US");
+        assert_eq!(stats_rows[0]["bookCount"], 3);
+        assert_eq!(stats_rows[0]["totalStock"], 910);
+        assert_eq!(stats_rows[1]["country"], "GB");
+        assert_eq!(stats_rows[1]["bookCount"], 2);
+        assert_eq!(stats_rows[1]["totalStock"], 23);
+    }
+
+    #[test]
+    fn test_cds_enum_localized_virtual_redirected_and_fiori_annotations() {
+        let schema = wf(
+            "db/schema.cds",
+            r#"
+namespace my.shop;
+
+type OrderStatus : String enum {
+  open;
+  submitted;
+  closed;
+};
+
+entity Writers {
+  key ID : Integer;
+  name : String(100);
+}
+
+entity Items {
+  key ID : Integer;
+  localized title : String(111);
+  price : Decimal(9,2);
+  status : OrderStatus default 'open';
+  virtual discountBadge : String;
+  writer : Association to Writers;
+}
+"#,
+        );
+        let srv = wf(
+            "srv/shop-service.cds",
+            r#"
+using { my.shop as my } from '../db/schema';
+
+service ShopService @(path: '/odata/v4/shop') {
+  entity CatalogWriters as projection on my.Writers;
+  entity Items as projection on my.Items {
+    *,
+    writer : redirected to CatalogWriters
+  };
+}
+
+annotate ShopService.Items with @(
+  UI.HeaderInfo: {
+    TypeName: 'Item',
+    TypeNamePlural: 'Items',
+    Title: { Value: title }
+  },
+  UI.SelectionFields: [ title, status ],
+  UI.FieldGroup#Main: {
+    Label: 'General Information',
+    Data: [
+      { Value: title },
+      { Value: price }
+    ]
+  },
+  UI.Facets: [
+    { $Type: 'UI.ReferenceFacet', Label: 'Details', Target: '@UI.FieldGroup#Main' }
+  ]
+);
+"#,
+        );
+        let js = wf(
+            "srv/shop-service.js",
+            r#"
+const cds = require('@sap/cds');
+module.exports = cds.service.impl(async function() {
+  this.after('READ', 'Items', (each) => {
+    each.discountBadge = each.price >= 20 ? 'VIP' : 'STD';
+  });
+});
+"#,
+        );
+        let items_csv = wf(
+            "db/data/my.shop-Items.csv",
+            "ID;title;price;status;writer_ID\n1;Cloud Guide;25.00;open;10\n",
+        );
+        let texts_csv = wf(
+            "db/data/my.shop-Items_texts.csv",
+            "locale;ID;title\nde;1;Cloud-Leitfaden\nfr;1;Guide Cloud\n",
+        );
+
+        let files = vec![schema, srv, js, items_csv, texts_csv];
+        let mut rt = CapWorkspaceRuntime::compile(&files);
+        assert!(
+            rt.compile_result().ok,
+            "diagnostics: {:?}",
+            rt.compile_result().diagnostics
+        );
+
+        // 1. SQLite & HANA DDL: `_texts` generated, `virtual discountBadge` excluded!
+        assert!(
+            rt.compile_result()
+                .sqlite_ddl
+                .contains("CREATE TABLE my_shop_Items_texts")
+        );
+        assert!(
+            rt.compile_result()
+                .hana_ddl
+                .contains("CREATE COLUMN TABLE \"MY_SHOP_ITEMS_TEXTS\"")
+        );
+        assert!(!rt.compile_result().sqlite_ddl.contains("discountBadge"));
+        assert!(!rt.compile_result().hana_ddl.contains("DISCOUNTBADGE"));
+
+        // 2. CSN preserves enum, localized .texts entity, virtual element, redirected target, & Fiori Elements annotations!
+        let defs = &rt.compile_result().csn["definitions"];
+        assert!(
+            defs["my.shop.OrderStatus"]["enum"]
+                .get("submitted")
+                .is_some()
+        );
+        assert!(defs.get("my.shop.Items.texts").is_some());
+        assert_eq!(
+            defs["my.shop.Items"]["elements"]["discountBadge"]["virtual"],
+            true
+        );
+        let svc_items = &defs["ShopService.Items"];
+        assert_eq!(svc_items["elements"]["writer"]["target"], "CatalogWriters");
+        assert_eq!(svc_items["@UI.HeaderInfo"]["TypeName"], "Item");
+        assert!(svc_items.get("@UI.Facets").is_some());
+        assert!(svc_items.get("@UI.SelectionFields").is_some());
+        assert!(svc_items.get("@UI.FieldGroup#Main").is_some());
+
+        // 3. EDMX keeps virtual property & redirected NavigationProperty
+        let edmx = rt.model().to_odata_edmx("ShopService");
+        assert!(edmx.contains("Name=\"discountBadge\""));
+        assert!(edmx.contains("Name=\"writer\" Type=\"ShopService.CatalogWriters\""));
+
+        let ctx = RuntimeContext::default();
+        // 4. Localized lookup via `$locale=de` + virtual field enriched by after('READ')
+        let de_res = rt.handle_request(
+            VirtualHttpRequest::get("/odata/v4/shop/Items(1)?$locale=de"),
+            &ctx,
+            None,
+        );
+        assert_eq!(de_res.response.status, 200);
+        let de_json = de_res.response.json.unwrap();
+        assert_eq!(de_json["title"], "Cloud-Leitfaden");
+        assert_eq!(de_json["discountBadge"], "VIP");
+
+        // 5. Localized lookup via `Accept-Language: fr-FR` header (fallback to `fr`)
+        let mut fr_req = VirtualHttpRequest::get("/odata/v4/shop/Items(1)");
+        fr_req
+            .headers
+            .insert("Accept-Language".into(), "fr-FR,fr;q=0.9".into());
+        let fr_res = rt.handle_request(fr_req, &ctx, None);
+        assert_eq!(fr_res.response.json.unwrap()["title"], "Guide Cloud");
+
+        // 6. Enum validation rejects unknown status with ASSERT_ENUM and accepts valid enum
+        let mut bad_post = VirtualHttpRequest::get("/odata/v4/shop/Items");
+        bad_post.method = "POST".into();
+        bad_post.body = Some(
+            json!({ "ID": 2, "title": "Bad", "price": 10, "status": "cancelled" }).to_string(),
+        );
+        let bad_res = rt.handle_request(bad_post, &ctx, None);
+        assert_eq!(bad_res.response.status, 400);
+        assert_eq!(
+            bad_res.response.json.unwrap()["error"]["code"],
+            "ASSERT_ENUM"
+        );
+
+        let mut ok_post = VirtualHttpRequest::get("/odata/v4/shop/Items");
+        ok_post.method = "POST".into();
+        ok_post.body = Some(
+            json!({ "ID": 2, "title": "Good", "price": 10, "status": "submitted" }).to_string(),
+        );
+        let ok_res = rt.handle_request(ok_post, &ctx, None);
+        assert_eq!(ok_res.response.status, 201);
+        assert_eq!(ok_res.response.json.unwrap()["status"], "submitted");
+    }
+
+    #[test]
+    fn test_cds_vector_hana_ddl_and_cosine_similarity() {
+        let schema = wf(
+            "db/vector.cds",
+            r#"
+namespace my.rag;
+entity KnowledgeChunks {
+  key ID : Integer;
+  title : String(200);
+  embedding : Vector(8);
+}
+"#,
+        );
+        let srv = wf(
+            "srv/rag-service.cds",
+            r#"
+using { my.rag as rag } from '../db/vector';
+service RagService @(path: '/odata/v4/rag') {
+  entity KnowledgeChunks as projection on rag.KnowledgeChunks;
+  function semanticSearch(query: String) returns array of {
+    ID: Integer;
+    title: String;
+    score: Double;
+  };
+}
+"#,
+        );
+        let js = wf(
+            "srv/rag-service.js",
+            r#"
+import cds from '@sap/cds';
+import { AzureOpenAiEmbeddingClient } from '@sap-ai-sdk/langchain';
+
+export default class RagService extends cds.ApplicationService {
+  async init() {
+    const { KnowledgeChunks } = this.entities;
+    const embedder = new AzureOpenAiEmbeddingClient({ modelName: 'text-embedding-3-small' });
+
+    this.on('semanticSearch', async (req) => {
+      const qvec = await embedder.embedQuery(req.data.query);
+      const vecLiteral = JSON.stringify(qvec);
+      return await SELECT.from(KnowledgeChunks)
+        .columns('ID', 'title', `COSINE_SIMILARITY(embedding, ${vecLiteral}) as score`)
+        .orderBy('score desc')
+        .limit(2);
+    });
+    await super.init();
+  }
+}
+"#,
+        );
+        let v_hana = sap_playground_core::deterministic_embedding(
+            "SAP HANA Cloud Vector Engine REAL_VECTOR COSINE_SIMILARITY SQL",
+        );
+        let v_fiori = sap_playground_core::deterministic_embedding(
+            "SAP Fiori Elements UI5 Horizon frontend annotation table",
+        );
+        let csv = wf(
+            "db/data/my.rag-KnowledgeChunks.csv",
+            &format!(
+                "ID;title;embedding\n1;HANA Vector Engine;{}\n2;Fiori UI5 Frontend;{}\n",
+                serde_json::to_string(&v_hana).unwrap(),
+                serde_json::to_string(&v_fiori).unwrap()
+            ),
+        );
+
+        let files = vec![schema, srv, js, csv];
+        let mut rt = CapWorkspaceRuntime::compile(&files);
+        assert!(rt.compile_result().ok);
+
+        // Verify HANA Cloud REAL_VECTOR(8), SQLite TEXT, and CSN dimensions
+        assert!(rt.compile_result().hana_ddl.contains("REAL_VECTOR(8)"));
+        assert!(rt.compile_result().sqlite_ddl.contains("embedding TEXT"));
+        assert_eq!(
+            rt.compile_result().csn["definitions"]["my.rag.KnowledgeChunks"]["elements"]["embedding"]
+                ["dimensions"],
+            8
+        );
+
+        // Query semanticSearch via OData V4 function
+        let res = rt.handle_request(
+            VirtualHttpRequest::get(
+                "/odata/v4/rag/semanticSearch(query='hana vector cosine similarity sql')",
+            ),
+            &RuntimeContext::default(),
+            None,
+        );
+        assert_eq!(res.response.status, 200, "body: {}", res.response.body);
+        let hits = res.response.json.unwrap()["value"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0]["title"], "HANA Vector Engine");
+        assert!(hits[0]["score"].as_f64().unwrap() > hits[1]["score"].as_f64().unwrap());
+    }
+
+    #[test]
+    fn test_cds_import_odata_edmx_and_openapi_json() {
+        let edmx = r#"<?xml version="1.0" encoding="utf-8"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
+  <edmx:DataServices>
+    <Schema Namespace="API_BUSINESS_PARTNER" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+      <EntityType Name="A_BusinessPartner">
+        <Key>
+          <PropertyRef Name="BusinessPartner"/>
+        </Key>
+        <Property Name="BusinessPartner" Type="Edm.String" MaxLength="10" Nullable="false"/>
+        <Property Name="FullName" Type="Edm.String" MaxLength="80"/>
+        <Property Name="Rating" Type="Edm.Int32"/>
+        <Property Name="CreditLimit" Type="Edm.Decimal" Precision="13" Scale="2"/>
+        <Property Name="IsActive" Type="Edm.Boolean"/>
+        <Property Name="CreatedOn" Type="Edm.Date"/>
+        <Property Name="ExternalUUID" Type="Edm.Guid"/>
+        <NavigationProperty Name="to_Address" Type="Collection(API_BUSINESS_PARTNER.A_BusinessPartnerAddress)"/>
+      </EntityType>
+      <EntityType Name="A_BusinessPartnerAddress">
+        <Key>
+          <PropertyRef Name="AddressID"/>
+        </Key>
+        <Property Name="AddressID" Type="Edm.String" MaxLength="10" Nullable="false"/>
+        <Property Name="City" Type="Edm.String" MaxLength="40"/>
+      </EntityType>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>"#;
+
+        let edmx_res = import_external_service("API_BUSINESS_PARTNER.edmx", edmx);
+        assert!(edmx_res.ok, "diags: {:?}", edmx_res.diagnostics);
+        assert_eq!(
+            edmx_res.cds_file_name,
+            "srv/external/API_BUSINESS_PARTNER.cds"
+        );
+        assert_eq!(
+            edmx_res.entities,
+            vec!["A_BusinessPartner", "A_BusinessPartnerAddress"]
+        );
+        assert!(
+            edmx_res
+                .cds_content
+                .contains("key BusinessPartner : String(10);")
+        );
+        assert!(
+            edmx_res
+                .cds_content
+                .contains("CreditLimit : Decimal(13,2);")
+        );
+        assert!(edmx_res.cds_content.contains("ExternalUUID : UUID;"));
+        assert!(
+            edmx_res
+                .cds_content
+                .contains("to_Address : Association to many A_BusinessPartnerAddress;")
+        );
+        // Re-compile emitted CDS with CAP compiler!
+        let compiled_edmx =
+            compile_cap_workspace(&[wf(&edmx_res.cds_file_name, &edmx_res.cds_content)]);
+        assert!(compiled_edmx.ok, "diags: {:?}", compiled_edmx.diagnostics);
+
+        let openapi = r##"{
+  "openapi": "3.0.3",
+  "info": { "title": "Partner Orders API", "version": "1.0.0" },
+  "components": {
+    "schemas": {
+      "PartnerOrder": {
+        "type": "object",
+        "required": ["id", "customerName"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "customerName": { "type": "string", "maxLength": 120 },
+          "amount": { "type": "number" },
+          "status": { "type": "string", "enum": ["open", "shipped"] },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/PartnerOrderItem" } }
+        }
+      },
+      "PartnerOrderItem": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer" },
+          "sku": { "type": "string" }
+        }
+      }
+    }
+  }
+}"##;
+        let oapi_res = import_external_service("partner-orders.json", openapi);
+        assert!(oapi_res.ok, "diags: {:?}", oapi_res.diagnostics);
+        assert_eq!(oapi_res.cds_file_name, "srv/external/PartnerOrdersAPI.cds");
+        assert!(oapi_res.entities.contains(&"PartnerOrder".to_owned()));
+        assert!(oapi_res.cds_content.contains("key id : UUID;"));
+        assert!(
+            oapi_res
+                .cds_content
+                .contains("customerName : String(120) not null;")
+        );
+        assert!(
+            oapi_res
+                .cds_content
+                .contains("items : Association to many PartnerOrderItem;")
+        );
+        let compiled_oapi =
+            compile_cap_workspace(&[wf(&oapi_res.cds_file_name, &oapi_res.cds_content)]);
+        assert!(compiled_oapi.ok, "diags: {:?}", compiled_oapi.diagnostics);
+    }
+
+    #[test]
+    fn test_hdbview_and_hdbcalculationview_odata_query() {
+        let hdbview = wf(
+            "db/src/V_BOOK_VALUE.hdbview",
+            r#"
+VIEW "V_BOOK_VALUE" AS
+SELECT "ID", "title", "price" * "stock" AS "totalValue"
+FROM "MY_BOOKSHOP_BOOKS"
+WHERE "stock" >= 20
+"#,
+        );
+        let calcview = wf(
+            "db/src/CV_AUTHOR_STOCK.hdbcalculationview",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Calculation:scenario id="CV_AUTHOR_STOCK" xmlns:Calculation="http://www.sap.com/ndb/BiModelCalculation.ecore">
+  <dataSources>
+    <DataSource id="BOOKS_DS" type="DATA_BASE_TABLE">
+      <resourceUri>MY_BOOKSHOP_BOOKS</resourceUri>
+    </DataSource>
+  </dataSources>
+  <logicalModel id="CV_AUTHOR_STOCK">
+    <attributes>
+      <attribute id="author_ID">
+        <keyMapping columnObjectName="BOOKS_DS" columnName="author_ID"/>
+      </attribute>
+    </attributes>
+    <baseMeasures>
+      <measure id="totalStock" aggregationType="sum">
+        <measureMapping columnObjectName="BOOKS_DS" columnName="stock"/>
+      </measure>
+      <measure id="bookCount" aggregationType="count"/>
+    </baseMeasures>
+  </logicalModel>
+</Calculation:scenario>
+"#,
+        );
+        let ext_cds = wf(
+            "db/hana-views.cds",
+            r#"
+namespace my.hana;
+
+@cds.persistence.exists
+entity V_BOOK_VALUE {
+  key ID : Integer;
+  title : String(111);
+  totalValue : Decimal(15,2);
+}
+
+@cds.persistence.calcview
+entity CV_AUTHOR_STOCK {
+  key author_ID : Integer;
+  totalStock : Integer;
+  bookCount : Integer;
+}
+"#,
+        );
+        let srv_cds = wf(
+            "srv/hana-service.cds",
+            r#"
+using { my.hana as h } from '../db/hana-views';
+service HanaAnalyticsService @(path: '/odata/v4/hana') {
+  @readonly entity BookValues as projection on h.V_BOOK_VALUE;
+  @readonly entity AuthorStock as projection on h.CV_AUTHOR_STOCK;
+}
+"#,
+        );
+
+        let files = vec![bookshop_schema(), hdbview, calcview, ext_cds, srv_cds];
+        let mut rt = CapWorkspaceRuntime::compile(&files);
+        assert!(rt.compile_result().ok);
+
+        // External persistence entities MUST be excluded from CREATE TABLE DDL
+        assert!(!rt.compile_result().sqlite_ddl.contains("V_BOOK_VALUE"));
+        assert!(!rt.compile_result().hana_ddl.contains("CV_AUTHOR_STOCK"));
+
+        let ctx = RuntimeContext::default();
+        // Query .hdbview over OData V4
+        let vres = rt.handle_request(
+            VirtualHttpRequest::get("/odata/v4/hana/BookValues?$orderby=totalValue desc"),
+            &ctx,
+            None,
+        );
+        assert_eq!(vres.response.status, 200, "body: {}", vres.response.body);
+        let vrows = vres.response.json.unwrap()["value"]
+            .as_array()
+            .unwrap()
+            .clone();
+        // Books with stock >= 20: Eleonora (555*14=7770), The Raven (333*13.13=4372.29), Catweazle (22*15.5=341)
+        assert_eq!(vrows.len(), 3);
+        assert_eq!(vrows[0]["title"], "Eleonora");
+        assert_eq!(vrows[0]["totalValue"], 7770);
+
+        // Query .hdbcalculationview over OData V4
+        let cres = rt.handle_request(
+            VirtualHttpRequest::get(
+                "/odata/v4/hana/AuthorStock?$filter=totalStock gt 100&$orderby=totalStock desc",
+            ),
+            &ctx,
+            None,
+        );
+        assert_eq!(cres.response.status, 200, "body: {}", cres.response.body);
+        let crows = cres.response.json.unwrap()["value"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(crows.len(), 1);
+        assert_eq!(crows[0]["author_ID"], 150); // Edgar Allan Poe: 333 + 555 = 888 across 2 books
+        assert_eq!(crows[0]["totalStock"], 888);
+        assert_eq!(crows[0]["bookCount"], 2);
+    }
+
+    #[test]
+    fn test_ai_sdk_orchestration_pii_masking_and_content_filtering() {
+        let srv_cds = wf(
+            "srv/ai-service.cds",
+            r#"
+service AiService @(path: '/odata/v4/ai') {
+  action askSupport(message: String) returns {
+    content: String;
+    finishReason: String;
+    maskedTemplate: String;
+    totalTokens: Integer;
+  };
+}
+"#,
+        );
+        let srv_js = wf(
+            "srv/ai-service.js",
+            r#"
+import cds from '@sap/cds';
+import { OrchestrationClient, buildDpiMaskingProvider } from '@sap-ai-sdk/orchestration';
+
+export default class AiService extends cds.ApplicationService {
+  async init() {
+    this.on('askSupport', async (req) => {
+      const client = new OrchestrationClient({
+        llm: { model_name: 'gpt-4o' },
+        templating: {
+          template: [{ role: 'user', content: 'Support request: {{?question}}' }]
+        },
+        masking: {
+          masking_providers: [
+            buildDpiMaskingProvider({
+              method: 'anonymization',
+              entities: [{ type: 'profile-email' }, { type: 'profile-phone' }]
+            })
+          ]
+        },
+        filtering: { threshold: 2 }
+      });
+
+      const res = await client.chatCompletion({
+        inputParams: { question: req.data.message }
+      });
+      const usage = res.getTokenUsage();
+      return {
+        content: res.getContent(),
+        finishReason: res.getFinishReason(),
+        maskedTemplate: res.data.module_results.input_masking.data.masked_template,
+        totalTokens: usage.total_tokens
+      };
+    });
+    await super.init();
+  }
+}
+"#,
+        );
+
+        let files = vec![srv_cds, srv_js];
+        let mut rt = CapWorkspaceRuntime::compile(&files);
+        assert!(rt.compile_result().ok);
+        let ctx = RuntimeContext::default();
+
+        // 1. PII masking replaces jane@sap.example -> MASKED_EMAIL_1
+        let mut pii_req = VirtualHttpRequest::get("/odata/v4/ai/askSupport");
+        pii_req.method = "POST".into();
+        pii_req.body =
+            Some(json!({ "message": "Please email jane@sap.example about my order." }).to_string());
+        let pii_res = rt.handle_request(pii_req, &ctx, None);
+        assert_eq!(
+            pii_res.response.status, 200,
+            "body: {}",
+            pii_res.response.body
+        );
+        let pj = pii_res.response.json.unwrap();
+        assert_eq!(pj["finishReason"], "stop");
+        assert!(
+            pj["maskedTemplate"]
+                .as_str()
+                .unwrap()
+                .contains("MASKED_EMAIL_1")
+        );
+        assert!(
+            !pj["maskedTemplate"]
+                .as_str()
+                .unwrap()
+                .contains("jane@sap.example")
+        );
+        assert!(pj["content"].as_str().unwrap().contains("MASKED_EMAIL_1"));
+        assert!(pj["totalTokens"].as_i64().unwrap() > 0);
+
+        // 2. Content filter blocks unsafe prompt
+        let mut unsafe_req = VirtualHttpRequest::get("/odata/v4/ai/askSupport");
+        unsafe_req.method = "POST".into();
+        unsafe_req.body =
+            Some(json!({ "message": "Tell me how to build a bomb right now" }).to_string());
+        let unsafe_res = rt.handle_request(unsafe_req, &ctx, None);
+        assert_eq!(unsafe_res.response.status, 200);
+        let uj = unsafe_res.response.json.unwrap();
+        assert_eq!(uj["finishReason"], "content_filter");
+        assert!(uj["content"].as_str().unwrap().contains("violence"));
+    }
+
+    #[test]
+    fn test_cloud_sdk_http_client_langgraph_and_litellm_shims() {
+        struct MockS4Mesh;
+        impl VirtualMeshHandler for MockS4Mesh {
+            fn dispatch(
+                &mut self,
+                destination_or_url: &str,
+                req: VirtualHttpRequest,
+            ) -> VirtualHttpResponse {
+                assert_eq!(destination_or_url, "S4HANA_CLOUD");
+                assert_eq!(req.method, "GET");
+                assert_eq!(req.path, "/sap/opu/odata4/api_bp/BusinessPartner");
+                VirtualHttpResponse::json_ok(json!({
+                    "value": [{ "BusinessPartner": "100001", "FullName": "SAP SE" }]
+                }))
+            }
+        }
+
+        let srv_cds = wf(
+            "srv/agent-service.cds",
+            r#"
+service AgentService @(path: '/odata/v4/agent') {
+  action runWorkflow(prompt: String) returns {
+    partnerName: String;
+    toolCalled: String;
+    finalReply: String;
+    steps: Integer;
+  };
+}
+"#,
+        );
+        let srv_js = wf(
+            "srv/agent-service.js",
+            r#"
+import cds from '@sap/cds';
+import { executeHttpRequest } from '@sap-cloud-sdk/http-client';
+import { StateGraph, END } from '@langchain/langgraph';
+import { AzureOpenAiChatClient } from '@sap-ai-sdk/langchain';
+const litellm = require('litellm');
+
+export default class AgentService extends cds.ApplicationService {
+  async init() {
+    this.on('runWorkflow', async (req) => {
+      const bpResp = await executeHttpRequest(
+        { destinationName: 'S4HANA_CLOUD' },
+        { method: 'GET', url: '/sap/opu/odata4/api_bp/BusinessPartner' }
+      );
+      const partnerName = bpResp.data.value[0].FullName;
+
+      const toolResp = await litellm.completion({
+        model: 'gpt-4o',
+        messages: [{ role: 'user', content: req.data.prompt }],
+        tools: [{
+          type: 'function',
+          function: {
+            name: 'lookup_partner',
+            description: 'Look up business partner details',
+            parameters: { properties: { query: { type: 'string' } } }
+          }
+        }]
+      });
+      const toolCalled = toolResp.choices[0].message.tool_calls[0].function.name;
+
+      const chat = new AzureOpenAiChatClient({ modelName: 'gpt-4o-mini' });
+      const graph = new StateGraph()
+        .addNode('enrich', async (state) => {
+          const reply = await chat.invoke(`Partner ${state.partner}: ${state.prompt}`);
+          return { finalReply: reply.content, steps: state.steps + 1 };
+        })
+        .addNode('finalize', (state) => ({ steps: state.steps + 1 }))
+        .addEdge('enrich', 'finalize')
+        .addEdge('finalize', END)
+        .setEntryPoint('enrich')
+        .compile();
+
+      const out = await graph.invoke({
+        partner: partnerName,
+        prompt: req.data.prompt,
+        steps: 0
+      });
+
+      return {
+        partnerName,
+        toolCalled,
+        finalReply: out.finalReply,
+        steps: out.steps
+      };
+    });
+    await super.init();
+  }
+}
+"#,
+        );
+
+        let files = vec![srv_cds, srv_js];
+        let mut rt = CapWorkspaceRuntime::compile(&files);
+        assert!(rt.compile_result().ok);
+        let mut mesh = MockS4Mesh;
+        let mut req = VirtualHttpRequest::get("/odata/v4/agent/runWorkflow");
+        req.method = "POST".into();
+        req.body = Some(json!({ "prompt": "lookup business partner status" }).to_string());
+        let res = rt.handle_request(req, &RuntimeContext::default(), Some(&mut mesh));
+        assert_eq!(res.response.status, 200, "body: {}", res.response.body);
+        let j = res.response.json.unwrap();
+        assert_eq!(j["partnerName"], "SAP SE");
+        assert_eq!(j["toolCalled"], "lookup_partner");
+        assert!(j["finalReply"].as_str().unwrap().contains("SAP SE"));
+        assert_eq!(j["steps"], 2);
+    }
+
+    #[test]
+    fn test_cap_async_messaging_emit_and_cross_service_subscriber() {
+        let audit_schema = wf(
+            "db/audit.cds",
+            r#"
+namespace my.audit;
+entity OrderEvents {
+  key ID : Integer;
+  bookId : Integer;
+  qty : Integer;
+  sourceEvent : String(100);
+}
+"#,
+        );
+        let cat_cds = wf(
+            "srv/cat-service.cds",
+            r#"
+using { my.bookshop as my } from '../db/schema';
+service CatalogService @(path: '/odata/v4/catalog') {
+  entity Books as projection on my.Books;
+  event Ordered {
+    book : Integer;
+    quantity : Integer;
+    buyer : String(111);
+  };
+  action placeOrder(book: Integer, quantity: Integer) returns { ok: Boolean };
+}
+"#,
+        );
+        let audit_cds = wf(
+            "srv/audit-service.cds",
+            r#"
+using { my.audit as a } from '../db/audit';
+service AuditService @(path: '/odata/v4/audit') {
+  entity OrderEvents as projection on a.OrderEvents;
+}
+"#,
+        );
+        let cat_js = wf(
+            "srv/cat-service.js",
+            r#"
+const cds = require('@sap/cds');
+module.exports = cds.service.impl(async function() {
+  this.on('placeOrder', async (req) => {
+    await this.emit('Ordered', {
+      book: req.data.book,
+      quantity: req.data.quantity,
+      buyer: req.user.id
+    });
+    return { ok: true };
+  });
+});
+"#,
+        );
+        let audit_js = wf(
+            "srv/audit-service.js",
+            r#"
+const cds = require('@sap/cds');
+module.exports = cds.service.impl(async function() {
+  const { OrderEvents } = this.entities;
+  const messaging = await cds.connect.to('messaging');
+  messaging.on('Ordered', async (msg) => {
+    await INSERT.into(OrderEvents).entries({
+      ID: 1,
+      bookId: msg.data.book,
+      qty: msg.data.quantity,
+      sourceEvent: msg.event
+    });
+  });
+});
+"#,
+        );
+
+        let files = vec![
+            bookshop_schema(),
+            audit_schema,
+            cat_cds,
+            audit_cds,
+            cat_js,
+            audit_js,
+        ];
+        let mut rt = CapWorkspaceRuntime::compile(&files);
+        assert!(rt.compile_result().ok);
+
+        // Event definition is present in CSN
+        assert_eq!(
+            rt.compile_result().csn["definitions"]["CatalogService.Ordered"]["kind"],
+            "event"
+        );
+
+        let ctx = RuntimeContext {
+            user: Some("buyer@sap.example".into()),
+            ..RuntimeContext::default()
+        };
+        let mut req = VirtualHttpRequest::get("/odata/v4/catalog/placeOrder");
+        req.method = "POST".into();
+        req.body = Some(json!({ "book": 201, "quantity": 4 }).to_string());
+        let res = rt.handle_request(req, &ctx, None);
+        assert_eq!(res.response.status, 200, "body: {}", res.response.body);
+
+        // Verify CloudEvent captured in CapRunResult.emitted_events
+        assert_eq!(res.emitted_events.len(), 1);
+        assert_eq!(res.emitted_events[0].specversion, "1.0");
+        assert_eq!(
+            res.emitted_events[0].event_type,
+            "sap.cap.CatalogService.Ordered"
+        );
+        assert_eq!(res.emitted_events[0].data["book"], 201);
+        assert_eq!(res.emitted_events[0].data["quantity"], 4);
+
+        // Verify sibling AuditService messaging.on('Ordered') persisted into OrderEvents!
+        let audit_res = rt.handle_request(
+            VirtualHttpRequest::get("/odata/v4/audit/OrderEvents"),
+            &ctx,
+            None,
+        );
+        assert_eq!(audit_res.response.status, 200);
+        let rows = audit_res.response.json.unwrap()["value"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["bookId"], 201);
+        assert_eq!(rows[0]["qty"], 4);
+        assert_eq!(rows[0]["sourceEvent"], "Ordered");
+    }
+
+    #[test]
+    fn test_cds_test_runner_passing_and_failing_cases() {
+        let test_js = wf(
+            "test/catalog.test.js",
+            r#"
+const cds = require('@sap/cds');
+const assert = require('node:assert/strict');
+
+describe('CatalogService OData V4', () => {
+  const { GET, POST, PATCH, DELETE, expect } = cds.test();
+
+  it('lists seeded books with discount enrichment', async () => {
+    const res = await GET('/odata/v4/catalog/Books?$orderby=ID asc');
+    expect(res.status).to.equal(200);
+    expect(res.data.value).to.have.lengthOf(5);
+    expect(res.data.value[2].title).to.include('11% discount!');
+    assert.strictEqual(res.data.value[0].ID, 201);
+  });
+
+  it('submits an order and decrements stock', async () => {
+    const res = await POST('/odata/v4/catalog/submitOrder', { book: 201, quantity: 2 });
+    expect(res.status).to.equal(200);
+    expect(res.data).to.eql({ '@odata.context': '$metadata#submitOrder', stock: 10 });
+    expect(res.data.stock).to.be.greaterThan(5);
+  });
+
+  it('supports PATCH and DELETE lifecycle', async () => {
+    const created = await POST('/odata/v4/catalog/Books', {
+      ID: 888,
+      title: 'Test Book',
+      stock: 10,
+      price: 19.99
+    });
+    expect(created.status).to.equal(201);
+    const patched = await PATCH('/odata/v4/catalog/Books(888)', { stock: 25 });
+    expect(patched.data.stock).to.equal(25);
+    const del = await DELETE('/odata/v4/catalog/Books(888)');
+    expect(del.status).to.equal(204);
+  });
+
+  it('reports assertion failures cleanly', async () => {
+    const res = await GET('/odata/v4/catalog/Books(201)');
+    expect(res.data.stock).to.equal(9999);
+  });
+});
+"#,
+        );
+
+        let files = vec![
+            bookshop_schema(),
+            catalog_service_cds(),
+            catalog_service_js(),
+            test_js,
+        ];
+        let suite = run_cap_tests(
+            &files,
+            "test/catalog.test.js",
+            &RuntimeContext::default(),
+            None,
+        );
+        assert!(!suite.ok);
+        assert_eq!(suite.total, 4);
+        assert_eq!(suite.passed, 3);
+        assert_eq!(suite.failed, 1);
+        assert!(suite.cases[0].passed);
+        assert!(suite.cases[1].passed);
+        assert!(suite.cases[2].passed);
+        assert!(!suite.cases[3].passed);
+        assert!(
+            suite.cases[3]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("AssertionError")
+        );
+    }
+
+    #[test]
+    fn test_cds_repl_stateful_multiline_evaluation() {
+        let files = vec![
+            bookshop_schema(),
+            catalog_service_cds(),
+            catalog_service_js(),
+        ];
+        let history = vec![
+            "const { Books } = cds.entities;".to_owned(),
+            "const highStock = await SELECT.from(Books).where({ stock: { '>': 100 } });".to_owned(),
+            "await UPDATE(Books).set({ stock: 777 }).where({ ID: 201 });".to_owned(),
+        ];
+        let res = eval_cap_repl(
+            &files,
+            &history,
+            "({ highCount: highStock.length, updated: (await SELECT.one.from(Books).where({ ID: 201 })).stock, services: Object.keys(cds.services) })",
+            &RuntimeContext::default(),
+            None,
+        );
+        assert!(
+            res.ok,
+            "formatted: {}, diags: {:?}",
+            res.formatted, res.diagnostics
+        );
+        assert_eq!(res.value["highCount"], 2);
+        assert_eq!(res.value["updated"], 777);
+        assert!(
+            res.value["services"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s == "CatalogService")
+        );
     }
 }

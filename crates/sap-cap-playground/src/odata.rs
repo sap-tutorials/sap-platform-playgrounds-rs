@@ -9,7 +9,8 @@ use crate::db::{CapDatabase, CqlSelect, FilterExpr, OrderBy, UpdateOp};
 use crate::js_vm::{CapJsSession, JsError, JsProgram, JsRequestInput};
 use sap_playground_core::diagnostics::ConsoleBuffer;
 use sap_playground_core::{
-    FuelMeter, RuntimeContext, VirtualHttpRequest, VirtualHttpResponse, VirtualMeshHandler,
+    CloudEvent, FuelMeter, RuntimeContext, VirtualHttpRequest, VirtualHttpResponse,
+    VirtualMeshHandler,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -24,7 +25,34 @@ pub fn dispatch_odata_request<'m>(
     ctx: &RuntimeContext,
     fuel: &mut FuelMeter,
     console: &mut ConsoleBuffer,
+    mesh: Option<&mut (dyn VirtualMeshHandler + 'm)>,
+) -> VirtualHttpResponse {
+    let mut events = Vec::new();
+    dispatch_odata_request_with_events(
+        model,
+        js_bindings,
+        db,
+        req,
+        ctx,
+        fuel,
+        console,
+        mesh,
+        &mut events,
+    )
+}
+
+/// Dispatch a single OData V4 `VirtualHttpRequest`, capturing any emitted `CloudEvent`s.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_odata_request_with_events<'m>(
+    model: &CdsModel,
+    js_bindings: &BTreeMap<String, Vec<JsProgram>>,
+    db: &mut CapDatabase,
+    req: &VirtualHttpRequest,
+    ctx: &RuntimeContext,
+    fuel: &mut FuelMeter,
+    console: &mut ConsoleBuffer,
     mut mesh: Option<&mut (dyn VirtualMeshHandler + 'm)>,
+    emitted_events: &mut Vec<CloudEvent>,
 ) -> VirtualHttpResponse {
     let method = req.method.trim().to_ascii_uppercase();
     let (clean_path, merged_query) = split_path_and_query(&req.path, &req.query);
@@ -94,6 +122,7 @@ pub fn dispatch_odata_request<'m>(
             fuel,
             console,
             mesh,
+            emitted_events,
         );
     }
 
@@ -127,6 +156,7 @@ pub fn dispatch_odata_request<'m>(
                         fuel,
                         console,
                         mesh.as_deref_mut(),
+                        emitted_events,
                     );
                 }
             } else if segments.len() == 3 {
@@ -150,6 +180,7 @@ pub fn dispatch_odata_request<'m>(
                         fuel,
                         console,
                         mesh.as_deref_mut(),
+                        emitted_events,
                     );
                 }
             } else if segments.len() == 2 {
@@ -169,6 +200,7 @@ pub fn dispatch_odata_request<'m>(
                     fuel,
                     console,
                     mesh.as_deref_mut(),
+                    emitted_events,
                 );
             }
         }
@@ -201,6 +233,7 @@ pub fn dispatch_odata_request<'m>(
                 fuel,
                 console,
                 mesh.as_deref_mut(),
+                emitted_events,
             );
         }
 
@@ -222,6 +255,7 @@ pub fn dispatch_odata_request<'m>(
                     fuel,
                     console,
                     mesh.as_deref_mut(),
+                    emitted_events,
                 );
             }
             return handle_entity_collection(
@@ -237,6 +271,7 @@ pub fn dispatch_odata_request<'m>(
                 fuel,
                 console,
                 mesh,
+                emitted_events,
             );
         }
     }
@@ -303,6 +338,7 @@ fn handle_json_batch<'m>(
     fuel: &mut FuelMeter,
     console: &mut ConsoleBuffer,
     mut mesh: Option<&mut (dyn VirtualMeshHandler + 'm)>,
+    emitted_events: &mut Vec<CloudEvent>,
 ) -> VirtualHttpResponse {
     let body_str = req.body.as_deref().unwrap_or("{}");
     let parsed: Value = match serde_json::from_str(body_str) {
@@ -370,7 +406,7 @@ fn handle_json_batch<'m>(
             scopes: effective_ctx.scopes.clone(),
         };
 
-        let sub_resp = dispatch_odata_request(
+        let sub_resp = dispatch_odata_request_with_events(
             model,
             js_bindings,
             db,
@@ -379,6 +415,7 @@ fn handle_json_batch<'m>(
             fuel,
             console,
             mesh.as_deref_mut(),
+            emitted_events,
         );
         let body_json = sub_resp.json.unwrap_or(Value::String(sub_resp.body));
         responses.push(json!({
@@ -410,16 +447,18 @@ fn handle_entity_collection<'m>(
     fuel: &mut FuelMeter,
     console: &mut ConsoleBuffer,
     mesh: Option<&mut (dyn VirtualMeshHandler + 'm)>,
+    emitted_events: &mut Vec<CloudEvent>,
 ) -> VirtualHttpResponse {
     match method {
         "GET" => {
             if let Some(err) = check_rbac(svc, Some(ent), None, "READ", ctx) {
                 return err;
             }
-            let cql = match parse_odata_query(query) {
+            let mut cql = match parse_odata_query(query) {
                 Ok(q) => q,
                 Err(msg) => return VirtualHttpResponse::error(400, "INVALID_QUERY", msg),
             };
+            cql.locale = extract_request_locale(req, query, ctx);
             let include_count = query
                 .get("$count")
                 .is_some_and(|v| v.eq_ignore_ascii_case("true"));
@@ -457,8 +496,17 @@ fn handle_entity_collection<'m>(
                     return Ok((val, cnt));
                 }
 
-                let mut session =
-                    CapJsSession::new(&svc.name, &programs, db, model, fuel, console, ctx, mesh)?;
+                let mut session = CapJsSession::new_with_bindings(
+                    &svc.name,
+                    &programs,
+                    Some(js_bindings),
+                    db,
+                    model,
+                    fuel,
+                    console,
+                    ctx,
+                    mesh,
+                )?;
                 session.run_before(&mut js_input)?;
 
                 let (rows_val, total_count) = if let Some(custom) = session.run_on(&js_input)? {
@@ -492,6 +540,7 @@ fn handle_entity_collection<'m>(
                 };
 
                 let after_val = session.run_after(&js_input, rows_val)?;
+                emitted_events.extend(session.take_emitted_events());
                 Ok((after_val, total_count))
             })();
 
@@ -552,7 +601,7 @@ fn handle_entity_collection<'m>(
             let date = ctx.date.clone().unwrap_or_else(|| "2027-01-01".to_owned());
 
             let final_val = if programs.is_empty() {
-                if let Some(err) = validate_entity_payload(ent, &js_input.data, true) {
+                if let Some(err) = validate_entity_payload(model, ent, &js_input.data, true) {
                     return err;
                 }
                 let row: BTreeMap<String, Value> = match &js_input.data {
@@ -568,8 +617,16 @@ fn handle_entity_collection<'m>(
                     }
                 }
             } else {
-                let mut session = match CapJsSession::new(
-                    &svc.name, &programs, db, model, fuel, console, ctx, mesh,
+                let mut session = match CapJsSession::new_with_bindings(
+                    &svc.name,
+                    &programs,
+                    Some(js_bindings),
+                    db,
+                    model,
+                    fuel,
+                    console,
+                    ctx,
+                    mesh,
                 ) {
                     Ok(s) => s,
                     Err(e) => return js_error_to_http(e),
@@ -577,7 +634,7 @@ fn handle_entity_collection<'m>(
                 if let Err(e) = session.run_before(&mut js_input) {
                     return js_error_to_http(e);
                 }
-                if let Some(err) = validate_entity_payload(ent, &js_input.data, true) {
+                if let Some(err) = validate_entity_payload(model, ent, &js_input.data, true) {
                     return err;
                 }
                 let created_val = match session.run_on(&js_input) {
@@ -607,10 +664,12 @@ fn handle_entity_collection<'m>(
                     }
                     Err(e) => return js_error_to_http(e),
                 };
-                match session.run_after(&js_input, created_val) {
+                let after = match session.run_after(&js_input, created_val) {
                     Ok(v) => v,
                     Err(e) => return js_error_to_http(e),
-                }
+                };
+                emitted_events.extend(session.take_emitted_events());
+                after
             };
 
             VirtualHttpResponse::json(201, with_entity_context(final_val, &ent.short_name))
@@ -645,6 +704,7 @@ fn handle_single_entity<'m>(
     fuel: &mut FuelMeter,
     console: &mut ConsoleBuffer,
     mesh: Option<&mut (dyn VirtualMeshHandler + 'm)>,
+    emitted_events: &mut Vec<CloudEvent>,
 ) -> VirtualHttpResponse {
     let target_table = ent.projection_on.as_deref().unwrap_or(&ent.short_name);
     let programs = programs_for_service(js_bindings, svc);
@@ -664,6 +724,7 @@ fn handle_single_entity<'m>(
                 Ok(q) => q,
                 Err(msg) => return VirtualHttpResponse::error(400, "INVALID_QUERY", msg),
             };
+            cql.locale = extract_request_locale(req, query, ctx);
             cql.filter = Some(FilterExpr::MapMatch(key_map));
             cql.limit = Some(1);
 
@@ -691,8 +752,16 @@ fn handle_single_entity<'m>(
                     Err(e) => return VirtualHttpResponse::error(404, "NOT_FOUND", e.to_string()),
                 }
             } else {
-                let mut session = match CapJsSession::new(
-                    &svc.name, &programs, db, model, fuel, console, ctx, mesh,
+                let mut session = match CapJsSession::new_with_bindings(
+                    &svc.name,
+                    &programs,
+                    Some(js_bindings),
+                    db,
+                    model,
+                    fuel,
+                    console,
+                    ctx,
+                    mesh,
                 ) {
                     Ok(s) => s,
                     Err(e) => return js_error_to_http(e),
@@ -719,10 +788,12 @@ fn handle_single_entity<'m>(
                     },
                     Err(e) => return js_error_to_http(e),
                 };
-                match session.run_after(&js_input, entity_val) {
+                let after = match session.run_after(&js_input, entity_val) {
                     Ok(v) => v,
                     Err(e) => return js_error_to_http(e),
-                }
+                };
+                emitted_events.extend(session.take_emitted_events());
+                after
             };
 
             VirtualHttpResponse::json_ok(with_entity_context(final_val, &ent.short_name))
@@ -753,7 +824,7 @@ fn handle_single_entity<'m>(
             };
 
             let final_val = if programs.is_empty() {
-                if let Some(err) = validate_entity_payload(ent, &js_input.data, false) {
+                if let Some(err) = validate_entity_payload(model, ent, &js_input.data, false) {
                     return err;
                 }
                 let mut patch = BTreeMap::new();
@@ -789,8 +860,16 @@ fn handle_single_entity<'m>(
                     }
                 }
             } else {
-                let mut session = match CapJsSession::new(
-                    &svc.name, &programs, db, model, fuel, console, ctx, mesh,
+                let mut session = match CapJsSession::new_with_bindings(
+                    &svc.name,
+                    &programs,
+                    Some(js_bindings),
+                    db,
+                    model,
+                    fuel,
+                    console,
+                    ctx,
+                    mesh,
                 ) {
                     Ok(s) => s,
                     Err(e) => return js_error_to_http(e),
@@ -798,7 +877,7 @@ fn handle_single_entity<'m>(
                 if let Err(e) = session.run_before(&mut js_input) {
                     return js_error_to_http(e);
                 }
-                if let Some(err) = validate_entity_payload(ent, &js_input.data, false) {
+                if let Some(err) = validate_entity_payload(model, ent, &js_input.data, false) {
                     return err;
                 }
                 let updated_val = match session.run_on(&js_input) {
@@ -844,10 +923,12 @@ fn handle_single_entity<'m>(
                     }
                     Err(e) => return js_error_to_http(e),
                 };
-                match session.run_after(&js_input, updated_val) {
+                let after = match session.run_after(&js_input, updated_val) {
                     Ok(v) => v,
                     Err(e) => return js_error_to_http(e),
-                }
+                };
+                emitted_events.extend(session.take_emitted_events());
+                after
             };
 
             VirtualHttpResponse::json_ok(with_entity_context(final_val, &ent.short_name))
@@ -879,8 +960,16 @@ fn handle_single_entity<'m>(
             };
 
             let handled = if !programs.is_empty() {
-                let mut session = match CapJsSession::new(
-                    &svc.name, &programs, db, model, fuel, console, ctx, mesh,
+                let mut session = match CapJsSession::new_with_bindings(
+                    &svc.name,
+                    &programs,
+                    Some(js_bindings),
+                    db,
+                    model,
+                    fuel,
+                    console,
+                    ctx,
+                    mesh,
                 ) {
                     Ok(s) => s,
                     Err(e) => return js_error_to_http(e),
@@ -888,10 +977,12 @@ fn handle_single_entity<'m>(
                 if let Err(e) = session.run_before(&mut js_input) {
                     return js_error_to_http(e);
                 }
-                match session.run_on(&js_input) {
+                let ran = match session.run_on(&js_input) {
                     Ok(v) => v.is_some(),
                     Err(e) => return js_error_to_http(e),
-                }
+                };
+                emitted_events.extend(session.take_emitted_events());
+                ran
             } else {
                 false
             };
@@ -947,6 +1038,7 @@ fn handle_action_or_function<'m>(
     fuel: &mut FuelMeter,
     console: &mut ConsoleBuffer,
     mesh: Option<&mut (dyn VirtualMeshHandler + 'm)>,
+    emitted_events: &mut Vec<CloudEvent>,
 ) -> VirtualHttpResponse {
     if action.kind == ActionKind::Action && method != "POST" {
         return VirtualHttpResponse::error(
@@ -1005,13 +1097,24 @@ fn handle_action_or_function<'m>(
     }
 
     let result = (|| -> Result<Option<Value>, JsError> {
-        let mut session =
-            CapJsSession::new(&svc.name, &programs, db, model, fuel, console, ctx, mesh)?;
+        let mut session = CapJsSession::new_with_bindings(
+            &svc.name,
+            &programs,
+            Some(js_bindings),
+            db,
+            model,
+            fuel,
+            console,
+            ctx,
+            mesh,
+        )?;
         session.run_before(&mut js_input)?;
         let Some(val) = session.run_on(&js_input)? else {
+            emitted_events.extend(session.take_emitted_events());
             return Ok(None);
         };
         let enriched = session.run_after(&js_input, val)?;
+        emitted_events.extend(session.take_emitted_events());
         Ok(Some(enriched))
     })();
 
@@ -1207,7 +1310,39 @@ fn is_readonly(svc: &CdsService, ent: &CdsEntity) -> bool {
         || annotation_truthy(&ent.annotations, "readonly")
 }
 
+fn extract_request_locale(
+    req: &VirtualHttpRequest,
+    query: &BTreeMap<String, String>,
+    ctx: &RuntimeContext,
+) -> Option<String> {
+    if let Some(loc) = query
+        .get("$locale")
+        .or_else(|| query.get("sap-language"))
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(loc.trim().to_owned());
+    }
+    if let Some(al) = req.header("accept-language") {
+        let primary = al
+            .split(',')
+            .next()
+            .unwrap_or(al)
+            .split(';')
+            .next()
+            .unwrap_or(al)
+            .trim();
+        if !primary.is_empty() && primary != "*" {
+            return Some(primary.to_owned());
+        }
+    }
+    ctx.locale
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn validate_entity_payload(
+    model: &CdsModel,
     ent: &CdsEntity,
     payload: &Value,
     is_create: bool,
@@ -1221,7 +1356,7 @@ fn validate_entity_payload(
     };
 
     for field in &ent.fields {
-        if field.is_many {
+        if field.is_many || field.is_virtual {
             continue;
         }
         let col = field
@@ -1267,6 +1402,41 @@ fn validate_entity_payload(
                         ent.short_name, field.name
                     ),
                 ));
+            }
+        }
+
+        // 3. CDS enum validation (inline `field : String enum { ... }` or `type Status : String enum { ... }`)
+        if let Some(actual_val) = val
+            && !actual_val.is_null()
+        {
+            let enum_map = if !field.enum_values.is_empty() {
+                Some(&field.enum_values)
+            } else {
+                model
+                    .find_type(&field.type_name)
+                    .filter(|td| !td.enum_values.is_empty())
+                    .map(|td| &td.enum_values)
+            };
+            if let Some(emap) = enum_map {
+                let allowed = emap.iter().any(|(k, v)| {
+                    actual_val == v
+                        || actual_val
+                            .as_str()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(k))
+                });
+                if !allowed {
+                    let allowed_keys: Vec<&str> = emap.keys().map(String::as_str).collect();
+                    return Some(VirtualHttpResponse::error(
+                        400,
+                        "ASSERT_ENUM",
+                        format!(
+                            "Value {actual_val} for '{}.{}' is not in allowed enum [{}]",
+                            ent.short_name,
+                            field.name,
+                            allowed_keys.join(", ")
+                        ),
+                    ));
+                }
             }
         }
     }

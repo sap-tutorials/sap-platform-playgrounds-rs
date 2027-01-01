@@ -1,13 +1,20 @@
 //! Pure-Rust, zero-OS, WebAssembly-ready simulator for **SAP Business AI Platform**
-//! account topology, `btp`/`cf`/`mbt` CLIs, `xs-security.json` OAuth 2.0 JWT minting,
+//! account topology, `btp`/`cf`/`mbt`/`curl`/`jq`/`kubectl`/`hana-cli`/`aem` CLIs,
+//! SAP Cloud Management service on SAP platform (CIS) REST APIs, Kyma runtime on SAP platform,
+//! Advanced Event Mesh CloudEvents v1.0 broker, `xs-security.json` OAuth 2.0 JWT minting,
 //! `xs-app.json` Application Router route debugging, `mta.yaml` dependency analysis &
 //! deployment, and Destination Service / Cloud Connector resolution.
 
 #![forbid(unsafe_code)]
 
 pub mod approuter;
+pub mod cis_api;
 pub mod cli;
 pub mod destinations;
+pub mod event_broker;
+pub mod hana_cli;
+pub mod jq;
+pub mod kyma;
 pub mod mta;
 pub mod security;
 pub mod topology;
@@ -16,11 +23,21 @@ pub use approuter::{
     AppRouterEvalResult, RouteMatchStep, XsAppDoc, XsAppRoute, XsAppScope, XsAppScopeValue,
     evaluate_route, evaluate_route_with_topology, parse_and_validate_xs_app,
 };
-pub use cli::{CliCommandResult, execute_cli_commands, split_shell_args};
+pub use cis_api::{CisHttpResponse, exec_curl_cli, handle_cis_request, subaccount_to_cis_json};
+pub use cli::{
+    CliCommandResult, CliOutputLine, CliSessionResult, PlatformCliSession, complete_command,
+    execute_cli_commands, run_cli_session, split_shell_args,
+};
 pub use destinations::{
     DestinationResolution, merge_workspace_destinations, resolve_destination,
     resolve_destination_in_list,
 };
+pub use event_broker::{
+    EventBroker, EventDelivery, EventSubscription, default_event_broker, exec_aem_cli,
+};
+pub use hana_cli::exec_hana_cli;
+pub use jq::{eval_jq, format_jq_output, run_jq_cli};
+pub use kyma::exec_kubectl_cli;
 pub use mta::{
     MtaDocument, MtaGraph, MtaGraphEdge, MtaGraphNode, MtaModule, MtaProvides, MtaRequires,
     MtaResource, parse_and_analyze_mta, simulate_mta_deploy,
@@ -32,8 +49,9 @@ pub use security::{
 pub use topology::{
     AuditLogEntry, CfApp, CfOrg, CfRoute, CfServiceBinding, CfServiceInstance, CfSpace,
     CliTargetState, CloudConnectorMapping, CredStoreEntry, DestinationEntry, Directory,
-    Entitlement, EventMeshTopic, GlobalAccount, KymaDeployment, KymaNamespace, KymaServiceBinding,
-    PlatformTopology, Subaccount, default_topology, service_display_name,
+    Entitlement, EventMeshTopic, GlobalAccount, KymaApiRule, KymaDeployment, KymaNamespace,
+    KymaService, KymaServiceBinding, PlatformTopology, Subaccount, default_topology,
+    deterministic_uuid, service_display_name,
 };
 
 use sap_playground_core::diagnostics::ConsoleBuffer;
@@ -908,5 +926,438 @@ resources:
         let codes: Vec<&str> = bad_diags.iter().map(|d| d.code.as_str()).collect();
         assert!(codes.contains(&"APPROUTER002"));
         assert!(codes.contains(&"APPROUTER003"));
+    }
+
+    #[test]
+    fn btp_format_json_piped_into_jq_filters_and_constructors() {
+        let commands = vec![
+            "btp create accounts/subaccount --display-name \"CodeJam EU\" --region eu10 --subdomain codejam-eu".to_owned(),
+            "btp create accounts/subaccount --display-name \"CodeJam US\" --region us10 --subdomain codejam-us".to_owned(),
+            "btp --format json list accounts/subaccount | jq -r '.subaccounts[] | .displayName'".to_owned(),
+            "btp --format json list accounts/subaccount | jq '[.subaccounts[] | select(.region == \"eu10\") | {id: .guid, name: .displayName}]'".to_owned(),
+            "btp --format json list accounts/subaccount | jq '.subaccounts | length'".to_owned(),
+            "btp --format json list accounts/subaccount | jq -r '.subaccounts[-1].region'".to_owned(),
+            "btp --format json list accounts/subaccount | jq '.subaccounts | map(.region) | first'".to_owned(),
+            "btp --format json list accounts/subaccount | jq '.subaccounts | map(.region) | last'".to_owned(),
+            "btp --format json list accounts/entitlement | jq '.entitledServices | length'".to_owned(),
+        ];
+
+        let sim = run_platform_sim(&[], &commands, None, &RuntimeContext::default());
+        assert!(sim.ok, "btp --format json | jq pipelines should succeed");
+
+        assert_eq!(
+            sim.command_results[2].output,
+            vec!["Developer Sandbox (EU10)", "CodeJam EU", "CodeJam US"]
+        );
+
+        let constructed: serde_json::Value =
+            serde_json::from_str(&sim.command_results[3].output.join("\n"))
+                .expect("constructed JSON array");
+        let arr = constructed.as_array().expect("array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["name"], "Developer Sandbox (EU10)");
+        assert_eq!(arr[1]["name"], "CodeJam EU");
+        assert!(arr[0]["id"].as_str().is_some_and(|s| s.len() == 36));
+
+        assert_eq!(sim.command_results[4].output, vec!["3"]);
+        assert_eq!(sim.command_results[5].output, vec!["us10"]);
+        assert_eq!(sim.command_results[6].output, vec!["\"eu10\""]);
+        assert_eq!(sim.command_results[7].output, vec!["\"us10\""]);
+        let ent_len: usize = sim.command_results[8].output[0].parse().unwrap();
+        assert!(ent_len >= 10);
+
+        // Direct jq builtins: keys, values, type, select(!=), .[0]
+        let sample = serde_json::json!({
+            "items": [
+                {"name": "a", "state": "OK"},
+                {"name": "b", "state": "ERROR"}
+            ]
+        });
+        assert_eq!(
+            eval_jq(".items[] | select(.state != \"ERROR\") | .name", &sample).unwrap(),
+            vec![serde_json::json!("a")]
+        );
+        assert_eq!(
+            eval_jq(".items[0] | keys", &sample).unwrap(),
+            vec![serde_json::json!(["name", "state"])]
+        );
+        assert_eq!(
+            eval_jq(".items | type", &sample).unwrap(),
+            vec![serde_json::json!("array")]
+        );
+        assert_eq!(
+            eval_jq("{\"x\": 1, \"y\": 2} | values | length", &sample).unwrap(),
+            vec![serde_json::json!(2)]
+        );
+    }
+
+    #[test]
+    fn cis_rest_api_curl_post_jq_guid_and_delete_lifecycle() {
+        let mut session = PlatformCliSession::new(&[], &RuntimeContext::default());
+
+        // Mint CIS OAuth token
+        let (ok_tok, tok_lines) = session.exec(
+            "curl -s -X POST https://accounts-service.cfapps.eu10.hana.ondemand.com/oauth/token | jq -r '.token_type'",
+        );
+        assert!(ok_tok);
+        assert_eq!(tok_lines.last().unwrap().text, "bearer");
+
+        // GET globalAccount & entitlements
+        let (ok_ga, ga_lines) = session.exec(
+            "curl -s https://accounts-service.cfapps.eu10.hana.ondemand.com/accounts/v1/globalAccount | jq -r '.guid'",
+        );
+        assert!(ok_ga);
+        assert_eq!(ga_lines.last().unwrap().text, "sap-dev-global");
+
+        let (ok_ent, ent_lines) = session.exec(
+            "curl -s https://entitlements-service.cfapps.eu10.hana.ondemand.com/entitlements/v1/assignments | jq '.entitledServices | length'",
+        );
+        assert!(ok_ent);
+        let ent_count: usize = ent_lines.last().unwrap().text.parse().unwrap();
+        assert!(ent_count >= 10);
+
+        // POST new subaccount and extract generated GUID with jq
+        let (ok_post, post_lines) = session.exec(
+            r#"curl -s -X POST https://accounts-service.cfapps.eu10.hana.ondemand.com/accounts/v1/subaccounts -H "Content-Type: application/json" -d '{"displayName":"CIS API Lab","region":"eu10","subdomain":"cis-api-lab"}' | jq -r '.guid'"#,
+        );
+        assert!(ok_post, "POST subaccount should succeed: {post_lines:?}");
+        let created_guid = post_lines.last().unwrap().text.clone();
+        assert_eq!(created_guid.len(), 36);
+        assert!(
+            session
+                .topology
+                .subaccounts
+                .iter()
+                .any(|s| s.guid() == created_guid && s.display_name == "CIS API Lab")
+        );
+
+        // GET by GUID
+        let (ok_get, get_lines) = session.exec(&format!(
+            "curl -s https://accounts-service.cfapps.eu10.hana.ondemand.com/accounts/v1/subaccounts/{created_guid} | jq -r '.displayName'"
+        ));
+        assert!(ok_get);
+        assert_eq!(get_lines.last().unwrap().text, "CIS API Lab");
+
+        // DELETE by GUID
+        let (ok_del, del_lines) = session.exec(&format!(
+            "curl -s -X DELETE https://accounts-service.cfapps.eu10.hana.ondemand.com/accounts/v1/subaccounts/{created_guid} | jq -r '.state'"
+        ));
+        assert!(ok_del, "DELETE subaccount should succeed: {del_lines:?}");
+        assert_eq!(del_lines.last().unwrap().text, "DELETED");
+        assert!(
+            !session
+                .topology
+                .subaccounts
+                .iter()
+                .any(|s| s.guid() == created_guid)
+        );
+    }
+
+    #[test]
+    fn kyma_kubectl_apply_multidoc_get_json_describe_logs_and_delete() {
+        let kyma_yaml = r#"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kyma-agent
+  namespace: ai-agents
+spec:
+  replicas: 2
+  template:
+    spec:
+      containers:
+        - name: kyma-agent
+          image: ghcr.io/sap-samples/kyma-agent:v0.2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kyma-agent
+  namespace: ai-agents
+spec:
+  type: ClusterIP
+  selector:
+    app: kyma-agent
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.kyma-project.io/v1beta1
+kind: APIRule
+metadata:
+  name: kyma-agent-api
+  namespace: ai-agents
+spec:
+  gateway: kyma-system/kyma-gateway
+  host: kyma-agent
+  service:
+    name: kyma-agent
+    port: 8080
+  rules:
+    - path: /.*
+      methods: ["GET", "POST"]
+      accessStrategies:
+        - handler: jwt
+---
+apiVersion: services.cloud.sap.com/v1
+kind: ServiceBinding
+metadata:
+  name: kyma-agent-xsuaa
+  namespace: ai-agents
+spec:
+  serviceInstanceName: bookshop-xsuaa
+  secretName: kyma-agent-xsuaa-secret
+"#;
+        let files = vec![WorkspaceFile {
+            name: "kyma-agent.yaml".to_owned(),
+            lang: Some("yaml".to_owned()),
+            content: kyma_yaml.to_owned(),
+        }];
+
+        let commands = vec![
+            "kubectl apply -f kyma-agent.yaml".to_owned(),
+            "kubectl get deployments,apirules -n ai-agents -o json".to_owned(),
+            "kubectl get pods -n ai-agents".to_owned(),
+            "kubectl describe apirule kyma-agent-api -n ai-agents".to_owned(),
+            "kubectl logs deployment/kyma-agent -n ai-agents".to_owned(),
+            "kubectl delete apirule kyma-agent-api -n ai-agents".to_owned(),
+        ];
+
+        let sim = run_platform_sim(&files, &commands, None, &RuntimeContext::default());
+        assert!(
+            sim.ok,
+            "kubectl lifecycle should succeed: {:?}",
+            sim.command_results
+        );
+
+        let list_json: serde_json::Value =
+            serde_json::from_str(&sim.command_results[1].output.join("\n"))
+                .expect("kubectl -o json list");
+        let items = list_json["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["kind"], "Deployment");
+        assert_eq!(items[0]["metadata"]["name"], "kyma-agent");
+        assert_eq!(items[1]["kind"], "APIRule");
+        assert_eq!(items[1]["metadata"]["name"], "kyma-agent-api");
+        assert_eq!(
+            items[1]["spec"]["host"],
+            "kyma-agent.sandbox.kyma.ondemand.com"
+        );
+
+        // 2 replica pods rendered
+        assert!(
+            sim.command_results[2]
+                .output
+                .iter()
+                .any(|l| l.contains("kyma-agent-7d9f8c6b5-1"))
+        );
+        // Describe & logs output
+        assert!(
+            sim.command_results[3]
+                .output
+                .iter()
+                .any(|l| l.contains("kyma-agent.sandbox.kyma.ondemand.com"))
+        );
+        assert!(
+            sim.command_results[4]
+                .output
+                .iter()
+                .any(|l| l.contains("Kyma runtime on SAP platform"))
+        );
+        // APIRule deleted from topology
+        let ns = sim
+            .topology
+            .active_subaccount()
+            .unwrap()
+            .kyma_namespaces
+            .iter()
+            .find(|n| n.name == "ai-agents")
+            .expect("ai-agents namespace should exist");
+        assert_eq!(ns.deployments.len(), 1);
+        assert_eq!(ns.services.len(), 1);
+        assert_eq!(ns.service_bindings.len(), 1);
+        assert!(ns.api_rules.is_empty());
+    }
+
+    #[test]
+    fn aem_event_broker_wildcard_subscriptions_and_cloudevent_delivery() {
+        let mut session = PlatformCliSession::new(&[], &RuntimeContext::default());
+
+        let (ok_sub, _) = session.exec("aem subscribe ai-q sap/s4/>");
+        assert!(ok_sub);
+
+        let (ok_pub1, pub1_lines) =
+            session.exec(r#"aem publish sap/s4/order/created '{"orderId":42}'"#);
+        assert!(ok_pub1, "publish should succeed: {pub1_lines:?}");
+        // Single-level topic matches orders-q (`sap/s4/order/*`), ai-grounding-q (`sap/s4/>`), and ai-q (`sap/s4/>`)
+        assert_eq!(session.broker.published_events.len(), 1);
+        assert_eq!(session.broker.published_events[0].specversion, "1.0");
+        assert_eq!(session.broker.published_events[0].data["orderId"], 42);
+        let first_queues: Vec<&str> = session
+            .broker
+            .deliveries
+            .iter()
+            .map(|d| d.queue.as_str())
+            .collect();
+        assert_eq!(first_queues, vec!["orders-q", "ai-grounding-q", "ai-q"]);
+
+        // Multi-level topic `sap/s4/order/created/v1` must match `>` queues ONLY (not `sap/s4/order/*`)
+        let (ok_pub2, _) = session.exec(r#"aem publish sap/s4/order/created/v1 '{"orderId":43}'"#);
+        assert!(ok_pub2);
+        let second_queues: Vec<&str> = session
+            .broker
+            .deliveries
+            .iter()
+            .filter(|d| d.event_id == "evt-0002")
+            .map(|d| d.queue.as_str())
+            .collect();
+        assert_eq!(second_queues, vec!["ai-grounding-q", "ai-q"]);
+
+        // `aem queues --format json | jq` integration
+        let (ok_q, q_lines) = session.exec("aem queues --format json | jq '.queues | length'");
+        assert!(ok_q);
+        assert_eq!(q_lines.last().unwrap().text, "3");
+    }
+
+    #[test]
+    fn hana_cli_tables_inspect_table_and_query_simple() {
+        let commands = vec![
+            "hana-cli version".to_owned(),
+            "hana-cli status".to_owned(),
+            "hana-cli tables".to_owned(),
+            "hana-cli inspectTable /DMO/FLIGHT".to_owned(),
+            "hana-cli inspectTable SAP_DOCS_VECTORS --format json | jq -r '.columns[] | select(.columnName == \"EMBEDDING\") | .dataType'".to_owned(),
+            "hana-cli querySimple \"SELECT CARRIER_ID, PRICE FROM /DMO/FLIGHT WHERE CARRIER_ID = 'LH' ORDER BY PRICE DESC\" --format json | jq '.[0].PRICE'".to_owned(),
+        ];
+
+        let sim = run_platform_sim(&[], &commands, None, &RuntimeContext::default());
+        assert!(
+            sim.ok,
+            "hana-cli commands should succeed: {:?}",
+            sim.command_results
+        );
+
+        assert!(
+            sim.command_results[2]
+                .output
+                .iter()
+                .any(|l| l.contains("/DMO/FLIGHT"))
+        );
+        assert!(
+            sim.command_results[2]
+                .output
+                .iter()
+                .any(|l| l.contains("SAP_DOCS_VECTORS"))
+        );
+        assert!(
+            sim.command_results[2]
+                .output
+                .iter()
+                .any(|l| l.contains("Books"))
+        );
+        assert!(
+            sim.command_results[3]
+                .output
+                .iter()
+                .any(|l| l.contains("CARRIER_ID") && l.contains("NVARCHAR"))
+        );
+        assert_eq!(sim.command_results[4].output, vec!["REAL_VECTOR(8)"]);
+        assert_eq!(sim.command_results[5].output, vec!["745.0"]);
+    }
+
+    #[test]
+    fn stateful_cli_session_replay_chaining_builtins_autocomplete_and_branding() {
+        let files = vec![WorkspaceFile {
+            name: "kyma-agent.yaml".to_owned(),
+            lang: Some("yaml".to_owned()),
+            content: "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: demo-ns\n".to_owned(),
+        }];
+
+        let history = vec![
+            "btp create accounts/subaccount --display-name \"Session Lab\" --region eu10 --subdomain session-lab && cf push session-api -m 256M".to_owned(),
+            "aem subscribe ai-q sap/s4/> && aem publish sap/s4/order/created '{\"id\":99}'".to_owned(),
+        ];
+
+        let res = run_cli_session(
+            &files,
+            &history,
+            Some("ls && pwd && echo $SUBACCOUNT && cat kyma-agent.yaml && env"),
+            Some("cf env session"),
+            &RuntimeContext::default(),
+        );
+        assert!(res.ok, "run_cli_session should succeed: {:?}", res.lines);
+        assert_eq!(res.cwd, "/workspace");
+        assert!(res.prompt.contains("/workspace$"));
+        assert!(
+            res.topology
+                .subaccounts
+                .iter()
+                .any(|s| s.id == "session-lab")
+        );
+        assert!(
+            res.topology
+                .active_space()
+                .unwrap()
+                .apps
+                .iter()
+                .any(|a| a.name == "session-api")
+        );
+        assert_eq!(res.events.len(), 1);
+        assert!(!res.audit_log.is_empty());
+        assert!(res.lines.iter().any(|l| l.text == "kyma-agent.yaml"));
+        assert!(res.lines.iter().any(|l| l.text == "/workspace"));
+        assert!(
+            res.lines
+                .iter()
+                .any(|l| l.text.starts_with("VCAP_SERVICES="))
+        );
+
+        // Tab auto-completion checks
+        assert_eq!(res.completions, vec!["cf env session-api"]);
+        assert!(
+            complete_command("kubectl apply -f ky", &files, &res.topology)
+                .contains(&"kubectl apply -f kyma-agent.yaml".to_owned())
+        );
+        assert!(
+            complete_command("btp target --subaccount sess", &files, &res.topology)
+                .contains(&"btp target --subaccount session-lab".to_owned())
+        );
+        assert!(
+            complete_command("hana-cli inspectTable /DMO/F", &files, &res.topology)
+                .contains(&"hana-cli inspectTable /DMO/FLIGHT".to_owned())
+        );
+        assert!(
+            complete_command(
+                "btp --format json list accounts/subaccount | j",
+                &files,
+                &res.topology
+            )
+            .contains(&"btp --format json list accounts/subaccount | jq".to_owned())
+        );
+
+        // Verify branding rule: zero "BTP" in any new CLI help/display output
+        let help_sim = run_platform_sim(
+            &files,
+            &[
+                "help".to_owned(),
+                "btp --help".to_owned(),
+                "cf --help".to_owned(),
+                "curl --help".to_owned(),
+                "jq --help".to_owned(),
+                "kubectl --help".to_owned(),
+                "hana-cli --help".to_owned(),
+                "aem --help".to_owned(),
+            ],
+            None,
+            &RuntimeContext::default(),
+        );
+        assert!(help_sim.ok);
+        for entry in &help_sim.console {
+            assert!(
+                !entry.text.contains("BTP"),
+                "Display copy must use 'SAP Business AI Platform', never 'BTP': {}",
+                entry.text
+            );
+        }
     }
 }

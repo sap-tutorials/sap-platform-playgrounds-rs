@@ -9,20 +9,24 @@
 
 #![forbid(unsafe_code)]
 
-use sap_cap_playground::run_cap_request;
+use sap_cap_playground::{
+    ActionKind, CdsAction, CdsEntity, CdsField, CdsModel, CdsParam, CdsService,
+    compile_cap_workspace, run_cap_request,
+};
 use sap_platform_sim::{
     DestinationEntry, PlatformTopology, SimulatedJwt, default_topology,
-    evaluate_route_with_topology, merge_workspace_destinations, mint_simulated_jwt,
-    parse_and_analyze_mta, parse_and_validate_xs_app, parse_and_validate_xs_security,
-    resolve_destination, simulate_mta_deploy,
+    evaluate_route_with_topology, event_broker::default_event_broker, merge_workspace_destinations,
+    mint_simulated_jwt, parse_and_analyze_mta, parse_and_validate_xs_app,
+    parse_and_validate_xs_security, resolve_destination, simulate_mta_deploy,
 };
 use sap_playground_core::diagnostics::ConsoleBuffer;
 use sap_playground_core::{
-    ConsoleEntry, ConsoleLevel, DiagnosticSeverity, MeshTrace, PlaygroundDiagnostic,
-    RuntimeContext, SeedTable, VirtualHttpRequest, VirtualHttpResponse, VirtualMeshHandler,
-    WorkspaceFile, dmo_seed_tables, validate_workspace,
+    CloudEvent, ConsoleEntry, ConsoleLevel, DiagnosticSeverity, MeshTrace, NotebookCellInput,
+    NotebookCellKind, PlaygroundDiagnostic, RuntimeContext, SeedTable, VirtualHttpRequest,
+    VirtualHttpResponse, VirtualMeshHandler, WorkspaceFile, dmo_seed_tables, topic_matches,
+    validate_workspace,
 };
-use sap_python_playground::run_python_workspace;
+use sap_python_playground::{run_python_notebook, run_python_workspace};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +48,74 @@ pub struct MeshRunResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwt: Option<serde_json::Value>,
     pub fuel_used: u64,
+}
+
+fn default_event_type() -> String {
+    "com.sap.platform.event.v1".to_owned()
+}
+
+/// Inbound CloudEvent payload for the Active Event Mesh real-time grounding pipeline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventPipelineInput {
+    pub topic: String,
+    #[serde(default = "default_event_type")]
+    pub event_type: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    pub data: serde_json::Value,
+}
+
+/// Execution record for a single subscriber matched by the Active Event Mesh broker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriberExecution {
+    pub name: String,
+    pub runtime: String,
+    pub topic_pattern: String,
+    pub status: u16,
+    pub console: Vec<ConsoleEntry>,
+    pub detail: String,
+}
+
+/// Complete result of running an event through SAP Integration Suite, advanced event mesh
+/// and optional stateful SAP HANA Cloud Vector Engine RAG verification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventMeshPipelineResult {
+    pub ok: bool,
+    pub event: CloudEvent,
+    pub matched_subscribers: Vec<SubscriberExecution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rag_result: Option<serde_json::Value>,
+    pub trace: MeshTrace,
+    pub diagnostics: Vec<PlaygroundDiagnostic>,
+}
+
+/// Model Context Protocol (MCP) tool definition synthesized from a CAP CDS OData V4 service.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGatewayTool {
+    pub name: String,
+    pub description: String,
+    pub service_name: String,
+    pub service_path: String,
+    pub http_method: String,
+    pub path_template: String,
+    pub input_schema: serde_json::Value,
+}
+
+/// Result returned by [`run_mcp_gateway`] for `tools/list` or `tools/call`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGatewayResult {
+    pub ok: bool,
+    pub method: String,
+    pub tools: Vec<McpGatewayTool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    pub trace: MeshTrace,
+    pub diagnostics: Vec<PlaygroundDiagnostic>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +265,60 @@ pub fn run_mesh_request(
 
     let method = normalize_method(&req.method);
     let (clean_path, merged_query) = split_path_and_query(&req.path, &req.query);
+
+    // 2b. A2A Agent Discovery (/.well-known/agent.json)
+    if clean_path
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+        .ends_with("/.well-known/agent.json")
+    {
+        let (card, source_kind) = resolve_a2a_agent_card(
+            files,
+            &clean_path,
+            &downstream_ctx,
+            &vcap_services,
+            &mut console,
+            &mut diagnostics,
+            &mut fuel_used,
+        );
+        let agent_name = card
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("SAP Business AI Platform Agent")
+            .to_owned();
+        let skill_count = card
+            .get("skills")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+
+        trace.record(
+            "A2A Agent Discovery",
+            "mesh",
+            format!("{method} {clean_path}"),
+            "/.well-known/agent.json",
+            200,
+            format!(
+                "Resolved A2A AgentCard '{agent_name}' ({skill_count} skill(s), source={source_kind}) on SAP Business AI Platform."
+            ),
+            Some(json!({
+                "agentName": agent_name,
+                "skillCount": skill_count,
+                "source": source_kind,
+                "wellKnownPath": "/.well-known/agent.json",
+            })),
+        );
+
+        return MeshRunResult {
+            ok: true,
+            response: VirtualHttpResponse::json_ok(card),
+            trace,
+            console: console.into_entries(),
+            diagnostics,
+            vcap_services,
+            jwt: jwt_json,
+            fuel_used,
+        };
+    }
 
     // 3. Evaluate xs-app.json AppRouter route if present
     let mut dispatch_dest = String::new();
@@ -1235,6 +1361,1681 @@ fn value_as_plain_string(val: &Value) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// A2A Agent Discovery (/.well-known/agent.json)
+// ---------------------------------------------------------------------------
+
+fn resolve_a2a_agent_card(
+    files: &[WorkspaceFile],
+    clean_path: &str,
+    ctx: &RuntimeContext,
+    vcap_services: &Value,
+    console: &mut ConsoleBuffer,
+    diagnostics: &mut Vec<PlaygroundDiagnostic>,
+    fuel_used: &mut u64,
+) -> (Value, &'static str) {
+    // 1. Explicit static agent card file in workspace
+    if let Some(static_card) =
+        find_file(files, ".well-known/agent.json").or_else(|| find_file(files, "agent.json"))
+        && let Ok(parsed) = serde_json::from_str::<Value>(&static_card.content)
+        && parsed.is_object()
+    {
+        return (parsed, "static");
+    }
+
+    // 2. Python file constructing an A2A AgentCard
+    if let Some(py_agent) = files.iter().find(|f| {
+        let lower = f.name.to_ascii_lowercase();
+        lower.ends_with(".py")
+            && (f.content.contains("AgentCard")
+                || f.content.contains("to_well_known_json")
+                || f.content.contains("from a2a"))
+    }) {
+        let mut py_ctx = ctx.clone();
+        py_ctx.env.insert(
+            "MESH_REQUEST_JSON".to_owned(),
+            json!({ "method": "GET", "path": clean_path }).to_string(),
+        );
+        let py_res = run_python_workspace(
+            files,
+            Some(&py_agent.name),
+            &py_ctx,
+            Some(vcap_services),
+            None,
+        );
+        *fuel_used = fuel_used.saturating_add(py_res.fuel_used);
+        let mut lines = Vec::new();
+        for entry in py_res.console {
+            if entry.level != ConsoleLevel::Error {
+                lines.push(entry.text.clone());
+            }
+            console.push_with_data(entry.level, entry.text, entry.data);
+        }
+        for diag in py_res.diagnostics {
+            if !diagnostics.contains(&diag) {
+                diagnostics.push(diag);
+            }
+        }
+        if py_res.ok
+            && let Some(val) = extract_json_from_lines(&lines)
+            && val.is_object()
+            && val.get("name").is_some()
+            && (val.get("skills").is_some()
+                || val.get("wellKnownPath").is_some()
+                || val.get("url").is_some())
+        {
+            return (val, "python");
+        }
+    }
+
+    // 3. Synthesize A2A AgentCard from CAP CDS services and/or Python @tool functions
+    let mut skills: Vec<Value> = Vec::new();
+    let mut agent_name = "SAP Business AI Platform Mesh Agent".to_owned();
+    let mut agent_desc =
+        "Agent-to-Agent (A2A) endpoint synthesized on SAP Business AI Platform.".to_owned();
+
+    let has_cds = files
+        .iter()
+        .any(|f| f.name.to_ascii_lowercase().ends_with(".cds"));
+    if has_cds {
+        let compiled = compile_cap_workspace(files);
+        if let Some(first_svc) = compiled.model.services.values().next() {
+            agent_name = format!("{} A2A Agent", first_svc.short_name);
+            agent_desc = format!(
+                "CAP OData V4 A2A agent for {} on SAP Business AI Platform.",
+                first_svc.name
+            );
+        }
+        for svc in compiled.model.services.values() {
+            for ent in &svc.entities {
+                skills.push(json!({
+                    "id": format!("query-{}", ent.short_name.to_ascii_lowercase()),
+                    "name": format!("Query {}", ent.short_name),
+                    "description": format!(
+                        "Read and filter {} records via {} ({})",
+                        ent.short_name, svc.short_name, svc.path
+                    ),
+                    "tags": ["cap", "odata-v4", ent.short_name.to_ascii_lowercase()],
+                }));
+            }
+            for act in &svc.actions {
+                skills.push(json!({
+                    "id": format!("invoke-{}", act.name.to_ascii_lowercase()),
+                    "name": act.name,
+                    "description": format!(
+                        "Invoke CAP {} '{}' on {}",
+                        if act.kind == ActionKind::Action { "action" } else { "function" },
+                        act.name,
+                        svc.short_name
+                    ),
+                    "tags": ["cap", "odata-v4", act.name.to_ascii_lowercase()],
+                }));
+            }
+        }
+    }
+
+    for f in files {
+        if !f.name.to_ascii_lowercase().ends_with(".py") {
+            continue;
+        }
+        let py_lines: Vec<&str> = f.content.lines().collect();
+        for idx in 0..py_lines.len() {
+            if py_lines[idx].trim_start().starts_with("@tool")
+                && let Some(next_line) = py_lines.get(idx + 1)
+                && let Some(after_def) = next_line.trim_start().strip_prefix("def ")
+                && let Some(fn_name) = after_def.split('(').next().map(str::trim)
+                && !fn_name.is_empty()
+            {
+                skills.push(json!({
+                    "id": fn_name.replace('_', "-"),
+                    "name": fn_name,
+                    "description": format!("Python agent tool '{}' from {}", fn_name, f.name),
+                    "tags": ["python", "agent-tool"],
+                }));
+            }
+        }
+    }
+
+    if skills.is_empty() {
+        skills.push(json!({
+            "id": "sap-platform-query",
+            "name": "SAP Business AI Platform Mesh Query",
+            "description": "Invoke services routed across the Virtual SAP Business AI Platform Mesh.",
+            "tags": ["sap", "mesh"],
+        }));
+    }
+
+    let card = json!({
+        "name": agent_name,
+        "description": agent_desc,
+        "url": "https://agent.sandbox.sap.internal/a2a",
+        "version": "1.0.0",
+        "protocolVersion": "0.2.0",
+        "wellKnownPath": "/.well-known/agent.json",
+        "provider": {
+            "organization": "SAP Business AI Platform",
+            "url": "https://developers.sap.com"
+        },
+        "capabilities": {
+            "streaming": false,
+            "pushNotifications": false,
+            "stateTransitionHistory": true
+        },
+        "defaultInputModes": ["application/json", "text/plain"],
+        "defaultOutputModes": ["application/json", "text/plain"],
+        "skills": skills,
+    });
+
+    (card, "synthesized")
+}
+
+// ---------------------------------------------------------------------------
+// Active Event Mesh Real-Time Grounding Pipeline
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct CustomEventSubscription {
+    queue: String,
+    pattern: String,
+    file: Option<String>,
+    runtime: Option<String>,
+}
+
+/// Publishes a CloudEvent v1.0 through the **SAP Integration Suite, advanced event mesh**
+/// broker, executes matching workspace subscribers (passing `EVENT_JSON` into Python
+/// subscriber `ctx.env`), and optionally runs a follow-up RAG query in the SAME stateful
+/// SAP HANA Cloud Vector Engine database via a 2-cell Python notebook!
+pub fn run_event_mesh_pipeline(
+    files: &[WorkspaceFile],
+    input: EventPipelineInput,
+    query_after: Option<&str>,
+    ctx: &RuntimeContext,
+) -> EventMeshPipelineResult {
+    let mut trace = MeshTrace::default();
+    let mut diagnostics = Vec::new();
+    let mut matched_subscribers = Vec::new();
+
+    if let Err(err) = validate_workspace(files) {
+        let msg = err.to_string();
+        diagnostics.push(PlaygroundDiagnostic {
+            code: "SANDBOX001".to_owned(),
+            severity: DiagnosticSeverity::Error,
+            message: msg,
+            file: "workspace".to_owned(),
+            line: 1,
+            column: 1,
+            end_line: None,
+            end_column: None,
+            quick_fix: None,
+        });
+        let event = CloudEvent::new(
+            "evt-0000",
+            input
+                .source
+                .unwrap_or_else(|| "sap.platform.sandbox/aem".to_owned()),
+            input.event_type,
+            input.topic,
+            input.data,
+        );
+        return EventMeshPipelineResult {
+            ok: false,
+            event,
+            matched_subscribers,
+            rag_result: None,
+            trace,
+            diagnostics,
+        };
+    }
+
+    let mut topology = default_topology();
+    topology.target.user = ctx.effective_user().to_owned();
+    merge_workspace_destinations(files, &mut topology, &mut diagnostics);
+    let vcap_services = topology.generate_vcap_services(None);
+
+    let mut broker = default_event_broker();
+    let custom_subs = parse_workspace_event_subscriptions(files, &mut diagnostics);
+    for sub in &custom_subs {
+        broker.subscribe(&sub.queue, &sub.pattern);
+    }
+
+    // Also allow lightweight `# subscribe: <topic/pattern>` annotations inside Python files
+    let mut py_inline_subs: Vec<CustomEventSubscription> = Vec::new();
+    for f in files {
+        if !f.name.to_ascii_lowercase().ends_with(".py") {
+            continue;
+        }
+        for line in f.content.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed
+                .strip_prefix("# subscribe:")
+                .or_else(|| trimmed.strip_prefix("#subscribe:"))
+            {
+                let pattern = rest.trim();
+                if !pattern.is_empty() {
+                    let stem = f
+                        .name
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&f.name)
+                        .trim_end_matches(".py");
+                    let queue = format!("{stem}-q");
+                    broker.subscribe(&queue, pattern);
+                    py_inline_subs.push(CustomEventSubscription {
+                        queue,
+                        pattern: pattern.to_owned(),
+                        file: Some(f.name.clone()),
+                        runtime: Some("python".to_owned()),
+                    });
+                }
+            }
+        }
+    }
+
+    let all_custom_subs: Vec<CustomEventSubscription> =
+        custom_subs.into_iter().chain(py_inline_subs).collect();
+
+    let (mut event, deliveries) = broker.publish(&input.topic, input.data, input.source.as_deref());
+    if !input.event_type.trim().is_empty() {
+        event.event_type = input.event_type;
+    }
+
+    trace.record(
+        "SAP Integration Suite, advanced event mesh",
+        "platform",
+        "publish_cloudevent",
+        event.topic.clone(),
+        200,
+        format!(
+            "Published CloudEvent '{}' (type='{}') to topic '{}'; matched {} subscription(s).",
+            event.id,
+            event.event_type,
+            event.topic,
+            deliveries.len()
+        ),
+        Some(json!({
+            "eventId": event.id,
+            "eventType": event.event_type,
+            "topic": event.topic,
+            "matchedQueues": deliveries.iter().map(|d| d.queue.clone()).collect::<Vec<_>>(),
+        })),
+    );
+
+    let event_json = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_owned());
+    let event_data_json = serde_json::to_string(&event.data).unwrap_or_else(|_| "{}".to_owned());
+    let vcap_json = serde_json::to_string(&vcap_services).unwrap_or_else(|_| "{}".to_owned());
+
+    let py_files: Vec<&WorkspaceFile> = files
+        .iter()
+        .filter(|f| f.name.to_ascii_lowercase().ends_with(".py"))
+        .collect();
+    let default_py_file = select_event_python_subscriber(&py_files);
+
+    let cleaned_query = query_after.map(str::trim).filter(|q| !q.is_empty());
+    let mut rag_result: Option<Value> = None;
+    let mut executed_py_files: BTreeSet<String> = BTreeSet::new();
+
+    // Decide whether a dedicated AI/grounding queue exists among the matched deliveries
+    let has_dedicated_ai_queue = deliveries.iter().any(|d| {
+        let q = d.queue.to_ascii_lowercase();
+        q.contains("ai") || q.contains("grounding") || q.contains("rag") || q.contains("vector")
+    });
+
+    for delivery in &deliveries {
+        let custom_match = all_custom_subs
+            .iter()
+            .find(|s| s.queue == delivery.queue && topic_matches(&s.pattern, &event.topic));
+
+        let mapped_py_file: Option<&WorkspaceFile> = if let Some(cm) = custom_match {
+            if cm
+                .runtime
+                .as_deref()
+                .is_some_and(|r| !r.eq_ignore_ascii_case("python"))
+            {
+                None
+            } else if let Some(ref fname) = cm.file {
+                files
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case(fname))
+                    .or(default_py_file)
+            } else {
+                default_py_file
+            }
+        } else {
+            let q_lower = delivery.queue.to_ascii_lowercase();
+            let is_ai_queue = q_lower.contains("ai")
+                || q_lower.contains("grounding")
+                || q_lower.contains("rag")
+                || q_lower.contains("vector")
+                || q_lower.contains("py");
+            if let Some(py) = default_py_file
+                && (is_ai_queue
+                    || (!has_dedicated_ai_queue && !executed_py_files.contains(&py.name)))
+            {
+                Some(py)
+            } else {
+                None
+            }
+        };
+
+        if let Some(py_file) = mapped_py_file {
+            if executed_py_files.contains(&py_file.name) && custom_match.is_none() {
+                matched_subscribers.push(SubscriberExecution {
+                    name: delivery.queue.clone(),
+                    runtime: "platform".to_owned(),
+                    topic_pattern: delivery.matched_pattern.clone(),
+                    status: 200,
+                    console: Vec::new(),
+                    detail: format!(
+                        "Delivered CloudEvent '{}' to queue '{}' (pattern '{}').",
+                        event.id, delivery.queue, delivery.matched_pattern
+                    ),
+                });
+                continue;
+            }
+            executed_py_files.insert(py_file.name.clone());
+
+            let mut py_ctx = ctx.clone();
+            py_ctx
+                .env
+                .insert("EVENT_JSON".to_owned(), event_json.clone());
+            py_ctx
+                .env
+                .insert("EVENT_TOPIC".to_owned(), event.topic.clone());
+            py_ctx
+                .env
+                .insert("EVENT_DATA_JSON".to_owned(), event_data_json.clone());
+            py_ctx
+                .env
+                .insert("VCAP_SERVICES".to_owned(), vcap_json.clone());
+
+            if let Some(rag_query) = cleaned_query
+                && rag_result.is_none()
+            {
+                let cells = vec![
+                    NotebookCellInput {
+                        id: "event-subscriber".to_owned(),
+                        kind: NotebookCellKind::Code,
+                        source: py_file.content.clone(),
+                    },
+                    NotebookCellInput {
+                        id: "rag-grounding-verify".to_owned(),
+                        kind: NotebookCellKind::Code,
+                        source: build_rag_query_cell(rag_query),
+                    },
+                ];
+                let nb_res =
+                    run_python_notebook(files, &cells, None, &py_ctx, Some(&vcap_services), None);
+                for diag in nb_res.diagnostics {
+                    if !diagnostics.contains(&diag) {
+                        diagnostics.push(diag);
+                    }
+                }
+
+                let cell1 = nb_res.cells.first();
+                let sub_ok = cell1.is_some_and(|c| c.ok);
+                let mut sub_console: Vec<ConsoleEntry> = cell1
+                    .map(|c| {
+                        c.stdout
+                            .iter()
+                            .map(|line| ConsoleEntry {
+                                level: ConsoleLevel::Info,
+                                text: line.clone(),
+                                data: None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(err_txt) = cell1.and_then(|c| c.error.clone()) {
+                    sub_console.push(ConsoleEntry {
+                        level: ConsoleLevel::Error,
+                        text: err_txt,
+                        data: None,
+                    });
+                }
+
+                let sub_status = if sub_ok { 200 } else { 500 };
+                let sub_detail = if sub_ok {
+                    format!(
+                        "Python subscriber '{}' processed CloudEvent '{}' via queue '{}' in stateful SAP HANA Cloud session.",
+                        py_file.name, event.id, delivery.queue
+                    )
+                } else {
+                    format!(
+                        "Python subscriber '{}' failed on CloudEvent '{}': {}",
+                        py_file.name,
+                        event.id,
+                        cell1
+                            .and_then(|c| c.error.as_deref())
+                            .unwrap_or("runtime error")
+                    )
+                };
+
+                trace.record(
+                    "Python Event Subscriber (SAP HANA Cloud)",
+                    "python",
+                    format!("consume {}", delivery.queue),
+                    py_file.name.clone(),
+                    sub_status,
+                    sub_detail.clone(),
+                    Some(json!({
+                        "queue": delivery.queue,
+                        "pattern": delivery.matched_pattern,
+                        "fuelUsed": cell1.map_or(0, |c| c.fuel_used),
+                    })),
+                );
+
+                matched_subscribers.push(SubscriberExecution {
+                    name: format!("{} ({})", delivery.queue, py_file.name),
+                    runtime: "python".to_owned(),
+                    topic_pattern: delivery.matched_pattern.clone(),
+                    status: sub_status,
+                    console: sub_console,
+                    detail: sub_detail,
+                });
+
+                if let Some(cell2) = nb_res.cells.get(1) {
+                    if cell2.ok
+                        && let Some(parsed) = extract_json_from_lines(&cell2.stdout)
+                    {
+                        let top_title = parsed
+                            .get("topDocuments")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.first())
+                            .and_then(|d| d.get("title"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("N/A");
+                        trace.record(
+                            "SAP HANA Cloud Vector Engine RAG",
+                            "python",
+                            "grounding_query",
+                            "SAP_DOCS_VECTORS",
+                            200,
+                            format!(
+                                "Executed real-time RAG grounding query '{}' against live SAP_DOCS_VECTORS (top match: '{}').",
+                                rag_query, top_title
+                            ),
+                            Some(json!({
+                                "query": rag_query,
+                                "topTitle": top_title,
+                                "fuelUsed": cell2.fuel_used,
+                            })),
+                        );
+                        rag_result = Some(parsed);
+                    } else {
+                        let rag_err = cell2.error.clone().unwrap_or_else(|| {
+                            "RAG verification query produced no JSON".to_owned()
+                        });
+                        trace.record(
+                            "SAP HANA Cloud Vector Engine RAG",
+                            "python",
+                            "grounding_query",
+                            "SAP_DOCS_VECTORS",
+                            500,
+                            rag_err,
+                            None,
+                        );
+                    }
+                }
+            } else {
+                let py_res = run_python_workspace(
+                    files,
+                    Some(&py_file.name),
+                    &py_ctx,
+                    Some(&vcap_services),
+                    None,
+                );
+                for diag in py_res.diagnostics {
+                    if !diagnostics.contains(&diag) {
+                        diagnostics.push(diag);
+                    }
+                }
+                let sub_status = if py_res.ok { 200 } else { 500 };
+                let sub_detail = if py_res.ok {
+                    format!(
+                        "Python subscriber '{}' processed CloudEvent '{}' via queue '{}' ({} VM steps).",
+                        py_file.name, event.id, delivery.queue, py_res.fuel_used
+                    )
+                } else {
+                    format!(
+                        "Python subscriber '{}' failed on CloudEvent '{}': {}",
+                        py_file.name,
+                        event.id,
+                        py_res.error.as_deref().unwrap_or("runtime error")
+                    )
+                };
+
+                trace.record(
+                    "Python Event Subscriber (SAP HANA Cloud)",
+                    "python",
+                    format!("consume {}", delivery.queue),
+                    py_file.name.clone(),
+                    sub_status,
+                    sub_detail.clone(),
+                    Some(json!({
+                        "queue": delivery.queue,
+                        "pattern": delivery.matched_pattern,
+                        "fuelUsed": py_res.fuel_used,
+                    })),
+                );
+
+                matched_subscribers.push(SubscriberExecution {
+                    name: format!("{} ({})", delivery.queue, py_file.name),
+                    runtime: "python".to_owned(),
+                    topic_pattern: delivery.matched_pattern.clone(),
+                    status: sub_status,
+                    console: py_res.console,
+                    detail: sub_detail,
+                });
+            }
+        } else {
+            let detail = format!(
+                "Delivered CloudEvent '{}' to queue '{}' matching pattern '{}'.",
+                event.id, delivery.queue, delivery.matched_pattern
+            );
+            trace.record(
+                "Event Mesh Queue Delivery",
+                "platform",
+                format!("deliver {}", delivery.queue),
+                delivery.matched_pattern.clone(),
+                200,
+                detail.clone(),
+                Some(json!({
+                    "queue": delivery.queue,
+                    "pattern": delivery.matched_pattern,
+                })),
+            );
+            matched_subscribers.push(SubscriberExecution {
+                name: delivery.queue.clone(),
+                runtime: "platform".to_owned(),
+                topic_pattern: delivery.matched_pattern.clone(),
+                status: 200,
+                console: Vec::new(),
+                detail,
+            });
+        }
+    }
+
+    // If caller requested a follow-up RAG query even when no Python subscriber matched, run it cleanly
+    if let Some(rag_query) = cleaned_query
+        && rag_result.is_none()
+    {
+        let cells = vec![NotebookCellInput {
+            id: "rag-grounding-verify".to_owned(),
+            kind: NotebookCellKind::Code,
+            source: build_rag_query_cell(rag_query),
+        }];
+        let nb_res = run_python_notebook(files, &cells, None, ctx, Some(&vcap_services), None);
+        for diag in nb_res.diagnostics {
+            if !diagnostics.contains(&diag) {
+                diagnostics.push(diag);
+            }
+        }
+        if let Some(cell) = nb_res.cells.first()
+            && cell.ok
+            && let Some(parsed) = extract_json_from_lines(&cell.stdout)
+        {
+            trace.record(
+                "SAP HANA Cloud Vector Engine RAG",
+                "python",
+                "grounding_query",
+                "SAP_DOCS_VECTORS",
+                200,
+                format!("Executed RAG query '{rag_query}' against SAP_DOCS_VECTORS."),
+                Some(json!({ "query": rag_query, "fuelUsed": cell.fuel_used })),
+            );
+            rag_result = Some(parsed);
+        }
+    }
+
+    let has_errors = diagnostics
+        .iter()
+        .any(|d| d.severity == DiagnosticSeverity::Error);
+    let all_subs_ok = matched_subscribers.iter().all(|s| s.status < 400);
+
+    EventMeshPipelineResult {
+        ok: !has_errors && all_subs_ok,
+        event,
+        matched_subscribers,
+        rag_result,
+        trace,
+        diagnostics,
+    }
+}
+
+fn parse_workspace_event_subscriptions(
+    files: &[WorkspaceFile],
+    diagnostics: &mut Vec<PlaygroundDiagnostic>,
+) -> Vec<CustomEventSubscription> {
+    let Some(file) = find_file(files, "event-mesh.json") else {
+        return Vec::new();
+    };
+    let parsed: Value = match serde_json::from_str(&file.content) {
+        Ok(v) => v,
+        Err(err) => {
+            diagnostics.push(PlaygroundDiagnostic {
+                code: "EVENT_MESH_JSON_INVALID".to_owned(),
+                severity: DiagnosticSeverity::Warning,
+                message: format!("Invalid event-mesh.json: {err}"),
+                file: file.name.clone(),
+                line: 1,
+                column: 1,
+                end_line: None,
+                end_column: None,
+                quick_fix: None,
+            });
+            return Vec::new();
+        }
+    };
+
+    let arr = if let Some(a) = parsed.as_array() {
+        a.as_slice()
+    } else if let Some(a) = parsed.get("subscriptions").and_then(Value::as_array) {
+        a.as_slice()
+    } else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(pattern) = item
+            .get("pattern")
+            .or_else(|| item.get("topicPattern"))
+            .or_else(|| item.get("topic"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let queue = item
+            .get("queue")
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("custom-sub-{}", idx + 1));
+        let file_ref = item
+            .get("file")
+            .or_else(|| item.get("handler"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let runtime = item
+            .get("runtime")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        out.push(CustomEventSubscription {
+            queue,
+            pattern: pattern.to_owned(),
+            file: file_ref,
+            runtime,
+        });
+    }
+    out
+}
+
+fn select_event_python_subscriber<'a>(py_files: &[&'a WorkspaceFile]) -> Option<&'a WorkspaceFile> {
+    for preferred in [
+        "subscriber.py",
+        "grounding.py",
+        "consumer.py",
+        "main.py",
+        "app.py",
+    ] {
+        if let Some(found) = py_files.iter().find(|f| {
+            let base = f
+                .name
+                .replace('\\', "/")
+                .rsplit('/')
+                .next()
+                .unwrap_or(&f.name)
+                .to_ascii_lowercase();
+            base == preferred
+        }) {
+            return Some(*found);
+        }
+    }
+    py_files.first().copied()
+}
+
+fn build_rag_query_cell(query: &str) -> String {
+    let q_lit = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".to_owned());
+    format!(
+        r#"import json
+from hdbcli import dbapi
+from gen_ai_hub.proxy.native.openai import embeddings, chat
+
+__rag_query = {q_lit}
+__emb = embeddings.create(model_name="text-embedding-3-small", input=__rag_query).data[0].embedding
+with dbapi.connect(address="sandbox.hana.cloud.sap.internal", port=443, user="DBADMIN", password="pw") as __conn:
+    __cur = __conn.cursor()
+    __cur.execute(
+        "SELECT TITLE, CONTENT, COSINE_SIMILARITY(EMBEDDING, TO_REAL_VECTOR(?)) AS SCORE "
+        "FROM SAP_DOCS_VECTORS ORDER BY SCORE DESC LIMIT 3",
+        (json.dumps(__emb),),
+    )
+    __hits = __cur.fetchall()
+
+__top_docs = [{{"title": t, "content": c, "score": round(float(s), 4)}} for t, c, s in __hits]
+__ctx = "\n".join([f"- {{d['title']}} (score={{d['score']}}): {{d['content']}}" for d in __top_docs])
+__completion = chat.completions.create(
+    model_name="gpt-4o",
+    messages=[
+        {{"role": "system", "content": "Answer concisely using the grounded SAP HANA Cloud Vector Engine context."}},
+        {{"role": "user", "content": f"Context:\n{{__ctx}}\n\nQuestion: {{__rag_query}}"}},
+    ],
+    temperature=0.0,
+)
+print(json.dumps({{
+    "query": __rag_query,
+    "topDocuments": __top_docs,
+    "answer": __completion.choices[0].message.content,
+}}))
+"#
+    )
+}
+
+// ---------------------------------------------------------------------------
+// MCP Gateway Simulator (CAP CDS Services -> Model Context Protocol Tools)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum GatewayToolBinding {
+    ListEntity {
+        service_path: String,
+        entity_name: String,
+    },
+    GetEntity {
+        service_path: String,
+        entity_name: String,
+        key_field: String,
+        key_is_string: bool,
+    },
+    CreateEntity {
+        service_path: String,
+        entity_name: String,
+    },
+    UnboundAction {
+        service_path: String,
+        action_name: String,
+        kind: ActionKind,
+        params: Vec<CdsParam>,
+    },
+    BoundAction {
+        service_path: String,
+        entity_name: String,
+        key_field: String,
+        key_is_string: bool,
+        action_name: String,
+        kind: ActionKind,
+        params: Vec<CdsParam>,
+    },
+}
+
+/// Simulates a Model Context Protocol (MCP) Gateway exposing CAP CDS OData V4 services
+/// as MCP tools (`tools/list` & `tools/call`) on **SAP Business AI Platform**.
+pub fn run_mcp_gateway(
+    files: &[WorkspaceFile],
+    method: &str,
+    tool_name: Option<&str>,
+    arguments: Option<&serde_json::Value>,
+    persona: Option<&str>,
+    ctx: &RuntimeContext,
+) -> McpGatewayResult {
+    let mut trace = MeshTrace::default();
+    let normalized_method = {
+        let m = method.trim();
+        if m.is_empty() {
+            "tools/list".to_owned()
+        } else {
+            m.to_owned()
+        }
+    };
+
+    if let Err(err) = validate_workspace(files) {
+        return McpGatewayResult {
+            ok: false,
+            method: normalized_method,
+            tools: Vec::new(),
+            result: None,
+            trace,
+            diagnostics: vec![PlaygroundDiagnostic {
+                code: "SANDBOX001".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                message: err.to_string(),
+                file: "workspace".to_owned(),
+                line: 1,
+                column: 1,
+                end_line: None,
+                end_column: None,
+                quick_fix: None,
+            }],
+        };
+    }
+
+    let compiled = compile_cap_workspace(files);
+    let mut diagnostics = compiled.diagnostics.clone();
+
+    let (tools, bindings) = synthesize_mcp_tools_from_model(&compiled.model);
+
+    if normalized_method.eq_ignore_ascii_case("tools/list") {
+        trace.record(
+            "MCP Gateway Simulator",
+            "mesh",
+            "tools/list",
+            "CAP OData V4 Services",
+            200,
+            format!(
+                "Synthesized {} MCP tool(s) from {} CAP CDS service(s) on SAP Business AI Platform.",
+                tools.len(),
+                compiled.model.services.len()
+            ),
+            Some(json!({
+                "serviceCount": compiled.model.services.len(),
+                "toolCount": tools.len(),
+            })),
+        );
+
+        let mcp_tools: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "inputSchema": t.input_schema,
+                })
+            })
+            .collect();
+
+        return McpGatewayResult {
+            ok: compiled.ok,
+            method: "tools/list".to_owned(),
+            tools,
+            result: Some(json!({ "tools": mcp_tools })),
+            trace,
+            diagnostics,
+        };
+    }
+
+    if !normalized_method.eq_ignore_ascii_case("tools/call") {
+        let msg = format!(
+            "Unsupported MCP Gateway method '{normalized_method}'. Expected 'tools/list' or 'tools/call'."
+        );
+        diagnostics.push(PlaygroundDiagnostic {
+            code: "MCP_UNSUPPORTED_METHOD".to_owned(),
+            severity: DiagnosticSeverity::Error,
+            message: msg.clone(),
+            file: String::new(),
+            line: 1,
+            column: 1,
+            end_line: None,
+            end_column: None,
+            quick_fix: None,
+        });
+        trace.record(
+            "MCP Gateway Simulator",
+            "mesh",
+            normalized_method.clone(),
+            "gateway",
+            400,
+            msg,
+            None,
+        );
+        return McpGatewayResult {
+            ok: false,
+            method: normalized_method,
+            tools,
+            result: None,
+            trace,
+            diagnostics,
+        };
+    }
+
+    let wanted = tool_name.map(str::trim).unwrap_or("");
+    let matched_idx = tools.iter().position(|t| t.name == wanted).or_else(|| {
+        tools
+            .iter()
+            .position(|t| t.name.eq_ignore_ascii_case(wanted))
+    });
+
+    let Some(idx) = matched_idx else {
+        let msg = format!(
+            "MCP tool '{wanted}' not found in synthesized CAP CDS catalog. Available tools: [{}].",
+            tools
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        diagnostics.push(PlaygroundDiagnostic {
+            code: "MCP_TOOL_NOT_FOUND".to_owned(),
+            severity: DiagnosticSeverity::Error,
+            message: msg.clone(),
+            file: String::new(),
+            line: 1,
+            column: 1,
+            end_line: None,
+            end_column: None,
+            quick_fix: None,
+        });
+        trace.record(
+            "MCP Gateway Simulator",
+            "mesh",
+            format!("tools/call {wanted}"),
+            "gateway",
+            404,
+            msg,
+            None,
+        );
+        return McpGatewayResult {
+            ok: false,
+            method: "tools/call".to_owned(),
+            tools,
+            result: None,
+            trace,
+            diagnostics,
+        };
+    };
+
+    let matched_tool = &tools[idx];
+    let binding = &bindings[idx];
+    let args_val = arguments.cloned().unwrap_or_else(|| json!({}));
+
+    let http_req = match translate_mcp_call_to_http(binding, &args_val) {
+        Ok(r) => r,
+        Err(err_msg) => {
+            diagnostics.push(PlaygroundDiagnostic {
+                code: "MCP_INVALID_ARGUMENTS".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                message: err_msg.clone(),
+                file: String::new(),
+                line: 1,
+                column: 1,
+                end_line: None,
+                end_column: None,
+                quick_fix: None,
+            });
+            trace.record(
+                "MCP Gateway Simulator",
+                "mesh",
+                format!("tools/call {}", matched_tool.name),
+                matched_tool.path_template.clone(),
+                400,
+                err_msg,
+                None,
+            );
+            return McpGatewayResult {
+                ok: false,
+                method: "tools/call".to_owned(),
+                tools,
+                result: None,
+                trace,
+                diagnostics,
+            };
+        }
+    };
+
+    let req_method = http_req.method.clone();
+    let req_path = http_req.path.clone();
+
+    trace.record(
+        "MCP Gateway Simulator",
+        "mesh",
+        format!("tools/call {}", matched_tool.name),
+        format!("{req_method} {req_path}"),
+        200,
+        format!(
+            "Translated MCP tool '{}' into CAP OData V4 request {} {} on SAP Business AI Platform.",
+            matched_tool.name, req_method, req_path
+        ),
+        Some(json!({
+            "tool": matched_tool.name,
+            "httpMethod": req_method,
+            "httpPath": req_path,
+        })),
+    );
+
+    // If workspace has no xs-app.json (or xs-app.json matches the OData path), dispatch
+    // through run_mesh_request so OAuth 2.0 + CAP + nested hops are traced end-to-end.
+    // Otherwise (xs-app.json only maps a custom frontend prefix), strip xs-app.json when
+    // routing the direct CAP OData V4 request so the gateway still mints the persona JWT
+    // and supports nested CAP -> ABAP/Python mesh calls cleanly.
+    let mesh_res = if find_file(files, "xs-app.json").is_none() {
+        run_mesh_request(files, http_req, persona, ctx)
+    } else {
+        let probe_topology = default_topology();
+        let matches_approuter = find_file(files, "xs-app.json")
+            .and_then(|f| {
+                parse_and_validate_xs_app(&f.name, &f.content, &probe_topology.destinations).0
+            })
+            .is_some_and(|doc| {
+                let (clean, _) = split_path_and_query(&http_req.path, &http_req.query);
+                let eval = evaluate_route_with_topology(
+                    &doc,
+                    &http_req.method,
+                    &clean,
+                    None,
+                    &probe_topology,
+                );
+                eval.matched_route_index.is_some()
+            });
+        if matches_approuter {
+            run_mesh_request(files, http_req, persona, ctx)
+        } else {
+            let direct_files: Vec<WorkspaceFile> = files
+                .iter()
+                .filter(|f| {
+                    let lower = f.name.to_ascii_lowercase();
+                    !(lower == "xs-app.json" || lower.ends_with("/xs-app.json"))
+                })
+                .cloned()
+                .collect();
+            run_mesh_request(&direct_files, http_req, persona, ctx)
+        }
+    };
+
+    for hop in mesh_res.trace.hops {
+        trace.record(
+            hop.component,
+            hop.runtime,
+            hop.action,
+            hop.target,
+            hop.status,
+            hop.detail,
+            hop.metadata,
+        );
+    }
+    for diag in mesh_res.diagnostics {
+        if !diagnostics.contains(&diag) {
+            diagnostics.push(diag);
+        }
+    }
+
+    let structured = mesh_res
+        .response
+        .json
+        .clone()
+        .unwrap_or_else(|| json!({ "body": mesh_res.response.body }));
+    let is_error = mesh_res.response.status >= 400;
+    let call_result = json!({
+        "toolName": matched_tool.name,
+        "httpMethod": req_method,
+        "httpPath": req_path,
+        "status": mesh_res.response.status,
+        "content": [{ "type": "text", "text": mesh_res.response.body }],
+        "structuredContent": structured,
+        "isError": is_error,
+    });
+
+    McpGatewayResult {
+        ok: mesh_res.ok && !is_error,
+        method: "tools/call".to_owned(),
+        tools,
+        result: Some(call_result),
+        trace,
+        diagnostics,
+    }
+}
+
+fn synthesize_mcp_tools_from_model(
+    model: &CdsModel,
+) -> (Vec<McpGatewayTool>, Vec<GatewayToolBinding>) {
+    let mut tools = Vec::new();
+    let mut bindings = Vec::new();
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
+
+    for svc in model.services.values() {
+        let base_path = svc.path.trim_end_matches('/');
+        for entity in &svc.entities {
+            let fields = resolve_entity_fields(model, entity);
+            let (key_field, key_is_string) = resolve_primary_key(&fields);
+            let is_readonly = entity
+                .annotations
+                .get("readonly")
+                .is_some_and(|v| v == &Value::Bool(true));
+
+            // 1. list_<Entity>
+            let list_name = unique_tool_name(
+                &mut used_names,
+                &format!("list_{}", entity.short_name),
+                &svc.short_name,
+            );
+            tools.push(McpGatewayTool {
+                name: list_name,
+                description: format!(
+                    "List {} records from CAP service {} ({}) with optional OData V4 query parameters.",
+                    entity.short_name, svc.short_name, svc.path
+                ),
+                service_name: svc.name.clone(),
+                service_path: svc.path.clone(),
+                http_method: "GET".to_owned(),
+                path_template: format!("{base_path}/{}", entity.short_name),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "top": { "type": "integer", "description": "OData $top limit" },
+                        "skip": { "type": "integer", "description": "OData $skip offset" },
+                        "filter": { "type": "string", "description": "OData $filter expression" },
+                        "orderby": { "type": "string", "description": "OData $orderby clause" },
+                        "select": { "type": "string", "description": "Comma-separated OData $select fields" },
+                        "expand": { "type": "string", "description": "OData $expand navigation properties" },
+                        "search": { "type": "string", "description": "Free-text OData $search term" }
+                    }
+                }),
+            });
+            bindings.push(GatewayToolBinding::ListEntity {
+                service_path: base_path.to_owned(),
+                entity_name: entity.short_name.clone(),
+            });
+
+            // 2. get_<Entity>
+            let get_name = unique_tool_name(
+                &mut used_names,
+                &format!("get_{}", entity.short_name),
+                &svc.short_name,
+            );
+            let key_json_type = if key_is_string { "string" } else { "integer" };
+            tools.push(McpGatewayTool {
+                name: get_name,
+                description: format!(
+                    "Fetch a single {} entity by key '{}' from CAP service {}.",
+                    entity.short_name, key_field, svc.short_name
+                ),
+                service_name: svc.name.clone(),
+                service_path: svc.path.clone(),
+                http_method: "GET".to_owned(),
+                path_template: format!("{base_path}/{}({{{key_field}}})", entity.short_name),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        &key_field: { "type": key_json_type, "description": format!("Primary key '{key_field}'") },
+                        "expand": { "type": "string", "description": "Optional OData $expand navigation properties" }
+                    },
+                    "required": [&key_field]
+                }),
+            });
+            bindings.push(GatewayToolBinding::GetEntity {
+                service_path: base_path.to_owned(),
+                entity_name: entity.short_name.clone(),
+                key_field: key_field.clone(),
+                key_is_string,
+            });
+
+            // 3. create_<Entity> (for writable non-view entities)
+            if !is_readonly && !entity.is_view {
+                let create_name = unique_tool_name(
+                    &mut used_names,
+                    &format!("create_{}", entity.short_name),
+                    &svc.short_name,
+                );
+                let (props, required) = build_create_entity_schema(&fields);
+                tools.push(McpGatewayTool {
+                    name: create_name,
+                    description: format!(
+                        "Create a new {} record in CAP service {} via HTTP POST.",
+                        entity.short_name, svc.short_name
+                    ),
+                    service_name: svc.name.clone(),
+                    service_path: svc.path.clone(),
+                    http_method: "POST".to_owned(),
+                    path_template: format!("{base_path}/{}", entity.short_name),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": props,
+                        "required": required,
+                    }),
+                });
+                bindings.push(GatewayToolBinding::CreateEntity {
+                    service_path: base_path.to_owned(),
+                    entity_name: entity.short_name.clone(),
+                });
+            }
+
+            // 4. Bound actions / functions on the entity
+            for action in &entity.actions {
+                push_action_tool(
+                    &mut tools,
+                    &mut bindings,
+                    &mut used_names,
+                    svc,
+                    Some((entity, &key_field, key_is_string)),
+                    action,
+                );
+            }
+        }
+
+        // 5. Unbound service actions & functions
+        for action in &svc.actions {
+            push_action_tool(
+                &mut tools,
+                &mut bindings,
+                &mut used_names,
+                svc,
+                None,
+                action,
+            );
+        }
+    }
+
+    (tools, bindings)
+}
+
+fn push_action_tool(
+    tools: &mut Vec<McpGatewayTool>,
+    bindings: &mut Vec<GatewayToolBinding>,
+    used_names: &mut BTreeSet<String>,
+    svc: &CdsService,
+    bound: Option<(&CdsEntity, &str, bool)>,
+    action: &CdsAction,
+) {
+    let base_path = svc.path.trim_end_matches('/');
+    let http_method = match action.kind {
+        ActionKind::Action => "POST",
+        ActionKind::Function => "GET",
+    };
+
+    let mut props = Map::new();
+    let mut required = Vec::new();
+    if let Some((_, key_field, key_is_string)) = bound {
+        props.insert(
+            key_field.to_owned(),
+            json!({
+                "type": if key_is_string { "string" } else { "integer" },
+                "description": format!("Bound entity key '{key_field}'")
+            }),
+        );
+        required.push(json!(key_field));
+    }
+    for param in &action.params {
+        props.insert(param.name.clone(), cds_param_to_json_schema(param));
+        required.push(json!(param.name));
+    }
+
+    if let Some((entity, key_field, key_is_string)) = bound {
+        let name = unique_tool_name(
+            used_names,
+            &format!("{}_{}", entity.short_name, action.name),
+            &svc.short_name,
+        );
+        tools.push(McpGatewayTool {
+            name,
+            description: format!(
+                "Invoke bound CAP {} '{}' on {} in service {}.",
+                if action.kind == ActionKind::Action {
+                    "action"
+                } else {
+                    "function"
+                },
+                action.name,
+                entity.short_name,
+                svc.short_name
+            ),
+            service_name: svc.name.clone(),
+            service_path: svc.path.clone(),
+            http_method: http_method.to_owned(),
+            path_template: format!(
+                "{base_path}/{}({{{key_field}}})/{}",
+                entity.short_name, action.name
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": props,
+                "required": required,
+            }),
+        });
+        bindings.push(GatewayToolBinding::BoundAction {
+            service_path: base_path.to_owned(),
+            entity_name: entity.short_name.clone(),
+            key_field: key_field.to_owned(),
+            key_is_string,
+            action_name: action.name.clone(),
+            kind: action.kind,
+            params: action.params.clone(),
+        });
+    } else {
+        let name = unique_tool_name(used_names, &action.name, &svc.short_name);
+        tools.push(McpGatewayTool {
+            name,
+            description: format!(
+                "Invoke CAP {} '{}' on service {} ({}).",
+                if action.kind == ActionKind::Action {
+                    "action"
+                } else {
+                    "function"
+                },
+                action.name,
+                svc.short_name,
+                svc.path
+            ),
+            service_name: svc.name.clone(),
+            service_path: svc.path.clone(),
+            http_method: http_method.to_owned(),
+            path_template: format!("{base_path}/{}", action.name),
+            input_schema: json!({
+                "type": "object",
+                "properties": props,
+                "required": required,
+            }),
+        });
+        bindings.push(GatewayToolBinding::UnboundAction {
+            service_path: base_path.to_owned(),
+            action_name: action.name.clone(),
+            kind: action.kind,
+            params: action.params.clone(),
+        });
+    }
+}
+
+fn unique_tool_name(used: &mut BTreeSet<String>, preferred: &str, svc_prefix: &str) -> String {
+    if used.insert(preferred.to_owned()) {
+        return preferred.to_owned();
+    }
+    let prefixed = format!("{svc_prefix}_{preferred}");
+    if used.insert(prefixed.clone()) {
+        return prefixed;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{prefixed}_{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn resolve_entity_fields(model: &CdsModel, entity: &CdsEntity) -> Vec<CdsField> {
+    if !entity.fields.is_empty() {
+        return entity.fields.clone();
+    }
+    if let Some(ref target) = entity.projection_on {
+        if let Some(found) = model.entities.get(target) {
+            return found.fields.clone();
+        }
+        if let Some(found) = model
+            .entities
+            .values()
+            .find(|e| e.short_name.eq_ignore_ascii_case(target))
+        {
+            return found.fields.clone();
+        }
+    }
+    Vec::new()
+}
+
+fn resolve_primary_key(fields: &[CdsField]) -> (String, bool) {
+    if let Some(kf) = fields.iter().find(|f| f.is_key) {
+        let is_str = is_string_cds_type(&kf.type_name);
+        return (kf.name.clone(), is_str);
+    }
+    if let Some(id_f) = fields.iter().find(|f| f.name.eq_ignore_ascii_case("ID")) {
+        return (id_f.name.clone(), is_string_cds_type(&id_f.type_name));
+    }
+    ("ID".to_owned(), false)
+}
+
+fn is_string_cds_type(type_name: &str) -> bool {
+    let lower = type_name.to_ascii_lowercase();
+    lower.contains("string")
+        || lower.contains("uuid")
+        || lower.contains("date")
+        || lower.contains("time")
+}
+
+fn build_create_entity_schema(fields: &[CdsField]) -> (Map<String, Value>, Vec<Value>) {
+    let mut props = Map::new();
+    let mut required = Vec::new();
+    for field in fields {
+        if field.is_virtual || field.is_many {
+            continue;
+        }
+        let lower_t = field.type_name.to_ascii_lowercase();
+        if lower_t.contains("association") || lower_t.contains("composition") {
+            let fk = format!("{}_ID", field.name);
+            props.insert(fk, json!({ "type": "string", "description": format!("Foreign key for {}", field.name) }));
+            continue;
+        }
+        props.insert(
+            field.name.clone(),
+            cds_type_to_json_schema(&field.type_name),
+        );
+        if (field.not_null || field.is_key)
+            && field.default_value.is_none()
+            && !lower_t.contains("uuid")
+        {
+            required.push(json!(field.name));
+        }
+    }
+    (props, required)
+}
+
+fn cds_param_to_json_schema(param: &CdsParam) -> Value {
+    let base = cds_type_to_json_schema(&param.type_name);
+    if param.is_array {
+        json!({ "type": "array", "items": base })
+    } else {
+        base
+    }
+}
+
+fn cds_type_to_json_schema(type_name: &str) -> Value {
+    let lower = type_name.trim().to_ascii_lowercase();
+    let short = lower.strip_prefix("cds.").unwrap_or(&lower);
+    match short {
+        "integer" | "int16" | "int32" | "int64" | "uint8" => json!({ "type": "integer" }),
+        "decimal" | "double" | "number" => json!({ "type": "number" }),
+        "boolean" => json!({ "type": "boolean" }),
+        "vector" => json!({ "type": "array", "items": { "type": "number" } }),
+        _ => json!({ "type": "string" }),
+    }
+}
+
+fn translate_mcp_call_to_http(
+    binding: &GatewayToolBinding,
+    args: &Value,
+) -> Result<VirtualHttpRequest, String> {
+    let obj = args.as_object();
+    match binding {
+        GatewayToolBinding::ListEntity {
+            service_path,
+            entity_name,
+        } => {
+            let mut query = BTreeMap::new();
+            if let Some(map) = obj {
+                for (k, v) in map {
+                    let Some(s) = value_as_plain_string(v) else {
+                        continue;
+                    };
+                    let odata_key = match k.as_str() {
+                        "top" | "$top" => "$top",
+                        "skip" | "$skip" => "$skip",
+                        "filter" | "$filter" => "$filter",
+                        "orderby" | "$orderby" => "$orderby",
+                        "select" | "$select" => "$select",
+                        "expand" | "$expand" => "$expand",
+                        "search" | "$search" => "$search",
+                        "count" | "$count" => "$count",
+                        other => other,
+                    };
+                    query.insert(odata_key.to_owned(), s);
+                }
+            }
+            let path = reconstruct_path(&format!("{service_path}/{entity_name}"), &query);
+            Ok(VirtualHttpRequest {
+                method: "GET".to_owned(),
+                path,
+                headers: BTreeMap::new(),
+                query,
+                body: None,
+                user: None,
+                roles: Vec::new(),
+                scopes: Vec::new(),
+            })
+        }
+        GatewayToolBinding::GetEntity {
+            service_path,
+            entity_name,
+            key_field,
+            key_is_string,
+        } => {
+            let key_val = extract_key_arg(obj, key_field)?;
+            let formatted_key = format_odata_key_literal(&key_val, *key_is_string);
+            let mut query = BTreeMap::new();
+            if let Some(expand) = obj
+                .and_then(|m| m.get("expand").or_else(|| m.get("$expand")))
+                .and_then(Value::as_str)
+            {
+                query.insert("$expand".to_owned(), expand.to_owned());
+            }
+            let base = format!("{service_path}/{entity_name}({formatted_key})");
+            let path = reconstruct_path(&base, &query);
+            Ok(VirtualHttpRequest {
+                method: "GET".to_owned(),
+                path,
+                headers: BTreeMap::new(),
+                query,
+                body: None,
+                user: None,
+                roles: Vec::new(),
+                scopes: Vec::new(),
+            })
+        }
+        GatewayToolBinding::CreateEntity {
+            service_path,
+            entity_name,
+        } => Ok(VirtualHttpRequest {
+            method: "POST".to_owned(),
+            path: format!("{service_path}/{entity_name}"),
+            headers: BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+            query: BTreeMap::new(),
+            body: Some(args.to_string()),
+            user: None,
+            roles: Vec::new(),
+            scopes: Vec::new(),
+        }),
+        GatewayToolBinding::UnboundAction {
+            service_path,
+            action_name,
+            kind,
+            params,
+        } => match kind {
+            ActionKind::Action => Ok(VirtualHttpRequest {
+                method: "POST".to_owned(),
+                path: format!("{service_path}/{action_name}"),
+                headers: BTreeMap::from([(
+                    "content-type".to_owned(),
+                    "application/json".to_owned(),
+                )]),
+                query: BTreeMap::new(),
+                body: Some(args.to_string()),
+                user: None,
+                roles: Vec::new(),
+                scopes: Vec::new(),
+            }),
+            ActionKind::Function => {
+                let param_str = format_odata_function_params(params, obj);
+                Ok(VirtualHttpRequest::get(format!(
+                    "{service_path}/{action_name}({param_str})"
+                )))
+            }
+        },
+        GatewayToolBinding::BoundAction {
+            service_path,
+            entity_name,
+            key_field,
+            key_is_string,
+            action_name,
+            kind,
+            params,
+        } => {
+            let key_val = extract_key_arg(obj, key_field)?;
+            let formatted_key = format_odata_key_literal(&key_val, *key_is_string);
+            match kind {
+                ActionKind::Action => {
+                    let mut body_map = obj.cloned().unwrap_or_default();
+                    body_map.remove(key_field);
+                    Ok(VirtualHttpRequest {
+                        method: "POST".to_owned(),
+                        path: format!(
+                            "{service_path}/{entity_name}({formatted_key})/{action_name}"
+                        ),
+                        headers: BTreeMap::from([(
+                            "content-type".to_owned(),
+                            "application/json".to_owned(),
+                        )]),
+                        query: BTreeMap::new(),
+                        body: Some(Value::Object(body_map).to_string()),
+                        user: None,
+                        roles: Vec::new(),
+                        scopes: Vec::new(),
+                    })
+                }
+                ActionKind::Function => {
+                    let param_str = format_odata_function_params(params, obj);
+                    Ok(VirtualHttpRequest::get(format!(
+                        "{service_path}/{entity_name}({formatted_key})/{action_name}({param_str})"
+                    )))
+                }
+            }
+        }
+    }
+}
+
+fn extract_key_arg(obj: Option<&Map<String, Value>>, key_field: &str) -> Result<Value, String> {
+    let Some(map) = obj else {
+        return Err(format!("Missing required key argument '{key_field}'."));
+    };
+    if let Some(v) = map
+        .get(key_field)
+        .or_else(|| map.get("id"))
+        .or_else(|| map.get("ID"))
+        .or_else(|| {
+            map.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key_field))
+                .map(|(_, v)| v)
+        })
+        && !v.is_null()
+    {
+        return Ok(v.clone());
+    }
+    Err(format!("Missing required key argument '{key_field}'."))
+}
+
+fn format_odata_key_literal(val: &Value, is_string: bool) -> String {
+    match val {
+        Value::Number(n) if !is_string => n.to_string(),
+        Value::String(s) => {
+            if !is_string && s.parse::<i64>().is_ok() {
+                s.clone()
+            } else {
+                format!("'{}'", s.replace('\'', "''"))
+            }
+        }
+        other => format!("'{}'", other.to_string().replace('\'', "''")),
+    }
+}
+
+fn format_odata_function_params(params: &[CdsParam], obj: Option<&Map<String, Value>>) -> String {
+    let Some(map) = obj else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for p in params {
+        if let Some(val) = map.get(&p.name)
+            && !val.is_null()
+        {
+            let lit = format_odata_key_literal(val, is_string_cds_type(&p.type_name));
+            parts.push(format!("{}={lit}", p.name));
+        }
+    }
+    parts.join(",")
+}
+
+// ---------------------------------------------------------------------------
 // End-to-End Virtual SAP Business AI Platform Mesh Unit Tests
 // ---------------------------------------------------------------------------
 
@@ -1521,5 +3322,270 @@ print(json.dumps(summary))
                 .iter()
                 .any(|h| h.component.contains("localDir"))
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // v0.2.0 Unit Tests: A2A Discovery, Event Mesh Grounding, MCP Gateway
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a2a_well_known_agent_json_discovery_from_python_and_synthesized_cap() {
+        // 1. Python AgentCard execution
+        let py_agent = wf(
+            "agent.py",
+            r#"
+from a2a import AgentCard, AgentSkill
+
+card = AgentCard(
+    name="SAP Flight Concierge",
+    description="Answers flight queries on SAP Business AI Platform",
+    url="https://flight-agent.sandbox.sap.internal/a2a",
+    skills=[
+        AgentSkill(
+            id="flight-lookup",
+            name="Flight Lookup",
+            description="Search /DMO/FLIGHT records",
+            tags=["hana", "flight"],
+        )
+    ],
+)
+print(card.to_well_known_json())
+"#,
+        );
+        let py_res = run_mesh_request(
+            &[py_agent],
+            VirtualHttpRequest::get("/.well-known/agent.json"),
+            Some("developer"),
+            &RuntimeContext::default(),
+        );
+        assert!(py_res.ok, "body: {}", py_res.response.body);
+        assert_eq!(py_res.response.status, 200);
+        let py_card = py_res.response.json.expect("JSON agent card");
+        assert_eq!(py_card["name"], "SAP Flight Concierge");
+        assert_eq!(py_card["wellKnownPath"], "/.well-known/agent.json");
+        assert_eq!(py_card["skills"].as_array().unwrap().len(), 1);
+        assert!(
+            py_res
+                .trace
+                .hops
+                .iter()
+                .any(|h| h.component == "A2A Agent Discovery" && h.status == 200)
+        );
+
+        // 2. Synthesized AgentCard from CAP workspace
+        let cap_files = side_by_side_mesh_workspace();
+        let cap_res = run_mesh_request(
+            &cap_files,
+            VirtualHttpRequest::get("/api/.well-known/agent.json"),
+            Some("admin"),
+            &RuntimeContext::default(),
+        );
+        assert!(cap_res.ok);
+        assert_eq!(cap_res.response.status, 200);
+        let cap_card = cap_res.response.json.expect("synthesized JSON card");
+        assert_eq!(cap_card["name"], "CatalogService A2A Agent");
+        let skill_ids: Vec<&str> = cap_card["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["id"].as_str())
+            .collect();
+        assert!(skill_ids.contains(&"query-books"));
+        assert!(skill_ids.contains(&"invoke-getflights"));
+        assert!(!cap_res.response.body.contains("BTP"));
+    }
+
+    #[test]
+    fn event_mesh_realtime_grounding_pipeline_upserts_vector_and_answers_rag_query() {
+        let subscriber_py = wf(
+            "subscriber.py",
+            r#"
+import json
+import os
+from hdbcli import dbapi
+from gen_ai_hub.proxy.native.openai import embeddings
+
+evt = json.loads(os.getenv("EVENT_JSON", "{}"))
+data = evt.get("data", {})
+title = data.get("title", "Realtime Event")
+content = data.get("content", "")
+vec = embeddings.create(model_name="text-embedding-3-small", input=f"{title} {content}").data[0].embedding
+
+with dbapi.connect(address="sandbox.hana.cloud.sap.internal", port=443, user="DBADMIN", password="pw") as conn:
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO SAP_DOCS_VECTORS (ID, TITLE, CONTENT, EMBEDDING) VALUES (?, ?, ?, ?)",
+        (99, title, content, json.dumps(vec)),
+    )
+print("GROUNDED_EVENT:", evt.get("id"), title)
+"#,
+        );
+
+        let res = run_event_mesh_pipeline(
+            &[subscriber_py],
+            EventPipelineInput {
+                topic: "sap/s4/order/created".to_owned(),
+                event_type: "com.sap.s4.order.created.v1".to_owned(),
+                source: Some("sap.s4.sandbox".to_owned()),
+                data: json!({
+                    "orderId": "SO-9001",
+                    "title": "Fiori UI5 Horizon Order UX Notice",
+                    "content": "Fiori UI5 Horizon frontend table annotation guide for order SO-9001 UX."
+                }),
+            },
+            Some("Fiori UI5 Horizon frontend table annotation UX"),
+            &RuntimeContext::default(),
+        );
+
+        assert!(
+            res.ok,
+            "pipeline failed: diags={:?}, subs={:?}",
+            res.diagnostics, res.matched_subscribers
+        );
+        assert_eq!(res.event.specversion, "1.0");
+        assert_eq!(res.event.topic, "sap/s4/order/created");
+        assert!(
+            res.matched_subscribers
+                .iter()
+                .any(|s| s.runtime == "python" && s.status == 200)
+        );
+        let rag = res.rag_result.expect("rag_result must be populated");
+        let top_docs = rag["topDocuments"].as_array().expect("topDocuments array");
+        assert_eq!(top_docs[0]["title"], "Fiori UI5 Horizon Order UX Notice");
+        assert!(
+            rag["answer"]
+                .as_str()
+                .unwrap()
+                .contains("SAP Generative AI Hub")
+        );
+        assert!(
+            res.trace
+                .hops
+                .iter()
+                .any(|h| h.component.contains("advanced event mesh"))
+        );
+        assert!(
+            res.trace
+                .hops
+                .iter()
+                .any(|h| h.component == "SAP HANA Cloud Vector Engine RAG")
+        );
+    }
+
+    #[test]
+    fn mcp_gateway_synthesizes_cap_tools_and_executes_tools_call() {
+        let mut files = side_by_side_mesh_workspace();
+        files.push(wf(
+            "srv/cat-service.cds",
+            r#"
+using { my.bookshop as my } from '../db/schema';
+service CatalogService @(path: '/odata/v4/catalog') {
+  entity Books as projection on my.Books;
+  action submitOrder(book: Integer, quantity: Integer) returns { ok: Boolean, book: Integer, quantity: Integer };
+  function getFlights(carrier: String) returns array of {
+    CARRIER_ID : String;
+    CONNECTION_ID : String;
+    PRICE : Decimal(9,2);
+  };
+}
+"#,
+        ));
+        files.push(wf(
+            "srv/cat-service.js",
+            r#"
+const cds = require('@sap/cds');
+module.exports = cds.service.impl(async function() {
+  this.on('submitOrder', async (req) => {
+    return { ok: true, book: req.data.book, quantity: req.data.quantity };
+  });
+  this.on('getFlights', async (req) => {
+    const abap = await cds.connect.to('abap-flight-rap');
+    const carrier = req.data.carrier || 'LH';
+    const flights = await abap.get(`/odata/v4/ZUI_FLIGHT/Flights?$filter=CARRIER_ID eq '${carrier}'&$top=2`);
+    return flights.value;
+  });
+});
+"#,
+        ));
+        // Keep only the updated cat-service.cds and cat-service.js
+        let clean_files: Vec<WorkspaceFile> = vec![
+            files[0].clone(),
+            files[1].clone(),
+            files[2].clone(),
+            files[5].clone(),
+            files[6].clone(),
+        ];
+
+        // 1. tools/list
+        let list_res = run_mcp_gateway(
+            &clean_files,
+            "tools/list",
+            None,
+            None,
+            Some("admin"),
+            &RuntimeContext::default(),
+        );
+        assert!(list_res.ok, "diags: {:?}", list_res.diagnostics);
+        let names: Vec<&str> = list_res.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"list_Books"), "names: {names:?}");
+        assert!(names.contains(&"get_Books"), "names: {names:?}");
+        assert!(names.contains(&"create_Books"), "names: {names:?}");
+        assert!(names.contains(&"submitOrder"), "names: {names:?}");
+        assert!(names.contains(&"getFlights"), "names: {names:?}");
+
+        // 2. tools/call list_Books
+        let call_list = run_mcp_gateway(
+            &clean_files,
+            "tools/call",
+            Some("list_Books"),
+            Some(&json!({ "top": 2, "orderby": "ID asc" })),
+            Some("admin"),
+            &RuntimeContext::default(),
+        );
+        assert!(call_list.ok, "call_list: {:?}", call_list.result);
+        let list_payload = call_list.result.unwrap();
+        assert_eq!(list_payload["status"], 200);
+        assert_eq!(
+            list_payload["structuredContent"]["value"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // 3. tools/call submitOrder (POST action)
+        let call_act = run_mcp_gateway(
+            &clean_files,
+            "tools/call",
+            Some("submitOrder"),
+            Some(&json!({ "book": 201, "quantity": 3 })),
+            Some("admin"),
+            &RuntimeContext::default(),
+        );
+        assert!(call_act.ok, "call_act: {:?}", call_act.result);
+        let act_payload = call_act.result.unwrap();
+        assert_eq!(act_payload["status"], 200);
+        assert_eq!(act_payload["structuredContent"]["ok"], true);
+        assert_eq!(act_payload["structuredContent"]["quantity"], 3);
+
+        // 4. tools/call getFlights -> verifies nested CAP -> ABAP Cloud mesh trace!
+        let call_fn = run_mcp_gateway(
+            &clean_files,
+            "tools/call",
+            Some("getFlights"),
+            Some(&json!({ "carrier": "LH" })),
+            Some("admin"),
+            &RuntimeContext::default(),
+        );
+        assert!(call_fn.ok, "call_fn: {:?}", call_fn.result);
+        assert!(
+            call_fn
+                .trace
+                .hops
+                .iter()
+                .any(|h| h.component == "MCP Gateway Simulator")
+        );
+        assert!(call_fn.trace.hops.iter().any(|h| h.runtime == "cap"));
+        assert!(call_fn.trace.hops.iter().any(|h| h.runtime == "abap"));
     }
 }

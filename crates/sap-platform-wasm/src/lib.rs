@@ -11,13 +11,20 @@ pub mod starters;
 #[allow(unsafe_code)]
 pub mod wasm;
 
-use sap_cap_playground::{CapWorkspaceRuntime, compile_cap_workspace};
-use sap_platform_mesh::run_mesh_request;
-use sap_platform_sim::{AppRouterEvalResult, MtaGraph, RouteEvalInput, run_platform_sim};
-use sap_playground_core::{
-    RuntimeContext, VirtualHttpRequest, WorkspaceFile, highlight_generic_source,
+use sap_cap_playground::{
+    CapWorkspaceRuntime, compile_cap_workspace, eval_cap_repl, import_external_service,
+    run_cap_tests,
 };
-use sap_python_playground::run_python_workspace;
+use sap_platform_mesh::{
+    EventPipelineInput, run_event_mesh_pipeline, run_mcp_gateway, run_mesh_request,
+};
+use sap_platform_sim::{
+    AppRouterEvalResult, MtaGraph, RouteEvalInput, run_cli_session, run_platform_sim,
+};
+use sap_playground_core::{
+    NotebookCellInput, RuntimeContext, VirtualHttpRequest, WorkspaceFile, highlight_generic_source,
+};
+use sap_python_playground::{parse_ipynb, run_python_notebook, run_python_workspace};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -871,6 +878,467 @@ pub fn get_starter_templates_json() -> String {
 }
 
 // ---------------------------------------------------------------------------
+// 8. runPlatformCliSessionJson
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunPlatformCliSessionRequest {
+    #[serde(default)]
+    files: Vec<WorkspaceFile>,
+    #[serde(default)]
+    history: Vec<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    complete_prefix: Option<String>,
+    #[serde(default)]
+    context: RuntimeContext,
+    #[serde(default)]
+    persona: Option<PersonaInput>,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+}
+
+/// Execute a stateful interactive CLI session (`btp`, `cf`, `mbt`, `curl`, `jq`, `kubectl`,
+/// `hana-cli`, `aem`, and shell builtins) with optional Tab auto-completion.
+///
+/// Response shape:
+/// `{ ok, cwd, prompt, lines: [{ text, ansiKind }], completions, topology, vcapServices, vcapApplication, mtaGraph, events, auditLog }`
+#[must_use]
+pub fn run_platform_cli_session_json(req_json: &str) -> String {
+    let req: RunPlatformCliSessionRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid runPlatformCliSession request JSON: {e}")),
+    };
+
+    let ctx = merge_context(
+        req.context,
+        req.persona.as_ref(),
+        req.user,
+        req.roles,
+        req.scopes,
+        None,
+    );
+
+    let res = run_cli_session(
+        &req.files,
+        &req.history,
+        req.command.as_deref(),
+        req.complete_prefix.as_deref(),
+        &ctx,
+    );
+
+    let mta_graph_json = res.mta_graph.as_ref().map(format_mta_graph_json);
+    let payload = json!({
+        "ok": res.ok,
+        "cwd": res.cwd,
+        "prompt": res.prompt,
+        "lines": res.lines,
+        "completions": res.completions,
+        "topology": res.topology,
+        "vcapServices": res.vcap_services,
+        "vcapApplication": res.vcap_application,
+        "mtaGraph": mta_graph_json,
+        "events": res.events,
+        "auditLog": res.audit_log,
+    });
+    serde_json::to_string(&payload).unwrap_or_else(|e| err_json(e.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// 9. runPythonNotebookJson
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunPythonNotebookRequest {
+    #[serde(default)]
+    files: Vec<WorkspaceFile>,
+    #[serde(default)]
+    cells: Vec<NotebookCellInput>,
+    #[serde(default)]
+    ipynb: Option<String>,
+    #[serde(default)]
+    run_up_to_index: Option<usize>,
+    #[serde(default)]
+    context: RuntimeContext,
+    #[serde(default)]
+    vcap_services: Option<Value>,
+    #[serde(default)]
+    persona: Option<PersonaInput>,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    max_fuel: Option<u64>,
+}
+
+/// Execute a stateful Jupyter-style Python 3 notebook (SPARQL 1.1 Knowledge Graph,
+/// Vector Engine, hana_ml PAL & UnifiedReport, CrewAI, LangGraph, SAP RPT-1, A2A)
+/// against a single persistent sandbox VM.
+///
+/// Response shape:
+/// `{ ok, cells, totalFuelUsed, diagnostics }`
+#[must_use]
+pub fn run_python_notebook_json(req_json: &str) -> String {
+    let req: RunPythonNotebookRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid runPythonNotebook request JSON: {e}")),
+    };
+
+    let cells = if !req.cells.is_empty() {
+        req.cells
+    } else if let Some(ref raw_ipynb) = req.ipynb {
+        match parse_ipynb(raw_ipynb) {
+            Ok(c) => c,
+            Err(e) => return err_json(e),
+        }
+    } else if let Some(nb_file) = req
+        .files
+        .iter()
+        .find(|f| f.name.to_ascii_lowercase().ends_with(".ipynb"))
+    {
+        match parse_ipynb(&nb_file.content) {
+            Ok(c) => c,
+            Err(e) => return err_json(e),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let ctx = merge_context(
+        req.context,
+        req.persona.as_ref(),
+        req.user,
+        req.roles,
+        req.scopes,
+        req.max_fuel,
+    );
+
+    let res = run_python_notebook(
+        &req.files,
+        &cells,
+        req.run_up_to_index,
+        &ctx,
+        req.vcap_services.as_ref(),
+        None,
+    );
+
+    let payload = json!({
+        "ok": res.ok,
+        "cells": res.cells,
+        "totalFuelUsed": res.total_fuel_used,
+        "diagnostics": res.diagnostics,
+    });
+    serde_json::to_string(&payload).unwrap_or_else(|e| err_json(e.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// 10. runCapTestSuiteJson
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunCapTestSuiteRequest {
+    #[serde(default)]
+    files: Vec<WorkspaceFile>,
+    #[serde(default)]
+    test_file: Option<String>,
+    #[serde(default)]
+    context: RuntimeContext,
+    #[serde(default)]
+    persona: Option<PersonaInput>,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    max_fuel: Option<u64>,
+}
+
+/// Execute a CAP `cds.test()` suite (`test/*.test.js`) against a compiled CAP workspace.
+///
+/// Response shape:
+/// `{ ok, testFile, total, passed, failed, cases, console, diagnostics, fuelUsed }`
+#[must_use]
+pub fn run_cap_test_suite_json(req_json: &str) -> String {
+    let req: RunCapTestSuiteRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid runCapTestSuite request JSON: {e}")),
+    };
+
+    let ctx = merge_context(
+        req.context,
+        req.persona.as_ref(),
+        req.user,
+        req.roles,
+        req.scopes,
+        req.max_fuel,
+    );
+
+    let res = run_cap_tests(
+        &req.files,
+        req.test_file.as_deref().unwrap_or(""),
+        &ctx,
+        None,
+    );
+
+    let payload = json!({
+        "ok": res.ok,
+        "testFile": res.test_file,
+        "total": res.total,
+        "passed": res.passed,
+        "failed": res.failed,
+        "cases": res.cases,
+        "console": res.console,
+        "diagnostics": res.diagnostics,
+        "fuelUsed": res.fuel_used,
+    });
+    serde_json::to_string(&payload).unwrap_or_else(|e| err_json(e.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// 11. runCapReplJson
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunCapReplRequest {
+    #[serde(default)]
+    files: Vec<WorkspaceFile>,
+    #[serde(default)]
+    history: Vec<String>,
+    #[serde(default)]
+    line: String,
+    #[serde(default)]
+    context: RuntimeContext,
+    #[serde(default)]
+    persona: Option<PersonaInput>,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    max_fuel: Option<u64>,
+}
+
+/// Evaluate an interactive `cds repl` expression/statement (replaying `history`) against a CAP workspace.
+///
+/// Response shape:
+/// `{ ok, output, value, console, diagnostics, fuelUsed }`
+#[must_use]
+pub fn run_cap_repl_json(req_json: &str) -> String {
+    let req: RunCapReplRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid runCapRepl request JSON: {e}")),
+    };
+
+    let ctx = merge_context(
+        req.context,
+        req.persona.as_ref(),
+        req.user,
+        req.roles,
+        req.scopes,
+        req.max_fuel,
+    );
+
+    let res = eval_cap_repl(&req.files, &req.history, &req.line, &ctx, None);
+
+    let payload = json!({
+        "ok": res.ok,
+        "output": res.formatted,
+        "value": res.value,
+        "console": res.console,
+        "diagnostics": res.diagnostics,
+        "fuelUsed": res.fuel_used,
+    });
+    serde_json::to_string(&payload).unwrap_or_else(|e| err_json(e.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// 12. importCapExternalJson
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportCapExternalRequest {
+    file_name: String,
+    content: String,
+}
+
+/// Convert an external OData V2/V4 EDMX XML or OpenAPI 3.x JSON specification into a CAP CDS
+/// external service definition (`srv/external/<Name>.cds`).
+///
+/// Response shape:
+/// `{ ok, cdsFileName, cdsContent, entities, diagnostics }`
+#[must_use]
+pub fn import_cap_external_json(req_json: &str) -> String {
+    let req: ImportCapExternalRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid importCapExternal request JSON: {e}")),
+    };
+
+    let res = import_external_service(&req.file_name, &req.content);
+    let payload = json!({
+        "ok": res.ok,
+        "cdsFileName": res.cds_file_name,
+        "cdsContent": res.cds_content,
+        "entities": res.entities,
+        "diagnostics": res.diagnostics,
+    });
+    serde_json::to_string(&payload).unwrap_or_else(|e| err_json(e.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// 13. runMcpGatewayJson
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunMcpGatewayRequest {
+    #[serde(default)]
+    files: Vec<WorkspaceFile>,
+    #[serde(default = "default_tools_list")]
+    method: String,
+    #[serde(default)]
+    tool_name: Option<String>,
+    #[serde(default)]
+    arguments: Option<Value>,
+    #[serde(default)]
+    persona: Option<PersonaInput>,
+    #[serde(default)]
+    context: RuntimeContext,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    max_fuel: Option<u64>,
+}
+
+fn default_tools_list() -> String {
+    "tools/list".to_owned()
+}
+
+/// Simulate a Model Context Protocol (MCP) Gateway exposing CAP CDS OData V4 services as MCP tools.
+///
+/// Response shape:
+/// `{ ok, tools, result, trace, diagnostics }`
+#[must_use]
+pub fn run_mcp_gateway_json(req_json: &str) -> String {
+    let req: RunMcpGatewayRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid runMcpGateway request JSON: {e}")),
+    };
+
+    let persona_id = req
+        .persona
+        .as_ref()
+        .and_then(PersonaInput::id)
+        .map(str::to_owned);
+    let ctx = merge_context(
+        req.context,
+        req.persona.as_ref(),
+        req.user,
+        req.roles,
+        req.scopes,
+        req.max_fuel,
+    );
+
+    let res = run_mcp_gateway(
+        &req.files,
+        &req.method,
+        req.tool_name.as_deref(),
+        req.arguments.as_ref(),
+        persona_id.as_deref(),
+        &ctx,
+    );
+
+    let payload = json!({
+        "ok": res.ok,
+        "tools": res.tools,
+        "result": res.result,
+        "trace": res.trace,
+        "diagnostics": res.diagnostics,
+    });
+    serde_json::to_string(&payload).unwrap_or_else(|e| err_json(e.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// 14. runEventMeshPipelineJson
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunEventMeshPipelineRequest {
+    #[serde(default)]
+    files: Vec<WorkspaceFile>,
+    event: EventPipelineInput,
+    #[serde(default)]
+    query_after: Option<String>,
+    #[serde(default)]
+    context: RuntimeContext,
+    #[serde(default)]
+    persona: Option<PersonaInput>,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    max_fuel: Option<u64>,
+}
+
+/// Publish a CloudEvent v1.0 through SAP Integration Suite, advanced event mesh, execute
+/// matching workspace subscribers, and optionally verify live SAP HANA Cloud Vector Engine grounding.
+///
+/// Response shape:
+/// `{ ok, event, matchedSubscribers, ragResult, trace, diagnostics }`
+#[must_use]
+pub fn run_event_mesh_pipeline_json(req_json: &str) -> String {
+    let req: RunEventMeshPipelineRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid runEventMeshPipeline request JSON: {e}")),
+    };
+
+    let ctx = merge_context(
+        req.context,
+        req.persona.as_ref(),
+        req.user,
+        req.roles,
+        req.scopes,
+        req.max_fuel,
+    );
+
+    let res = run_event_mesh_pipeline(&req.files, req.event, req.query_after.as_deref(), &ctx);
+
+    let payload = json!({
+        "ok": res.ok,
+        "event": res.event,
+        "matchedSubscribers": res.matched_subscribers,
+        "ragResult": res.rag_result,
+        "trace": res.trace,
+        "diagnostics": res.diagnostics,
+    });
+    serde_json::to_string(&payload).unwrap_or_else(|e| err_json(e.to_string()))
+}
+
+// ---------------------------------------------------------------------------
 // Comprehensive Unit Tests
 // ---------------------------------------------------------------------------
 
@@ -1076,11 +1544,184 @@ mod tests {
             run_platform_sim_json("{"),
             run_mesh_request_json("["),
             highlight_source_json("not json"),
+            run_platform_cli_session_json("{"),
+            run_python_notebook_json("bad"),
+            run_cap_test_suite_json("{"),
+            run_cap_repl_json("{"),
+            import_cap_external_json("{"),
+            run_mcp_gateway_json("{"),
+            run_event_mesh_pipeline_json("{"),
         ] {
             let parsed: Value =
                 serde_json::from_str(&raw).expect("error response must be valid JSON");
             assert_eq!(parsed["ok"], false);
             assert!(parsed["error"].as_str().is_some_and(|s| !s.is_empty()));
         }
+    }
+
+    #[test]
+    fn v02_all_14_starters_and_all_7_new_json_facades_work_end_to_end() {
+        let starters = starters::get_starter_templates();
+        assert_eq!(starters.len(), 14, "expected 14 total starter templates");
+
+        // 1. cap-ai-orchestration -> runCapTestSuiteJson + runCapReplJson + runMcpGatewayJson
+        let ai_cap = starters
+            .iter()
+            .find(|s| s.id == "cap-ai-orchestration")
+            .expect("cap-ai-orchestration starter");
+        let suite: Value = serde_json::from_str(&run_cap_test_suite_json(
+            &json!({ "files": ai_cap.files, "testFile": "test/service.test.js" }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(
+            suite["ok"], true,
+            "cap-ai-orchestration tests failed: {suite}"
+        );
+        assert_eq!(suite["total"], 2);
+        assert_eq!(suite["passed"], 2);
+        assert_eq!(suite["failed"], 0);
+
+        let repl: Value = serde_json::from_str(&run_cap_repl_json(
+            &json!({
+                "files": ai_cap.files,
+                "history": ["const { KnowledgeDocs } = cds.entities;"],
+                "line": "(await SELECT.from(KnowledgeDocs)).length"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(repl["ok"], true, "repl failed: {repl}");
+        assert_eq!(repl["value"], 3);
+        assert!(repl["output"].is_string());
+
+        let gw_list: Value = serde_json::from_str(&run_mcp_gateway_json(
+            &json!({ "files": ai_cap.files, "method": "tools/list" }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(gw_list["ok"], true);
+        assert!(gw_list["tools"].as_array().unwrap().len() >= 4);
+
+        let gw_call: Value = serde_json::from_str(&run_mcp_gateway_json(
+            &json!({
+                "files": ai_cap.files,
+                "method": "tools/call",
+                "toolName": "semanticSearch",
+                "arguments": { "query": "hana vector cosine similarity" },
+                "persona": "developer"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(gw_call["ok"], true, "gw_call failed: {gw_call}");
+        assert_eq!(gw_call["result"]["status"], 200);
+
+        // 2. cap-fiori-elements -> compileCapCdsJson + runCapWorkspaceJson
+        let fiori = starters
+            .iter()
+            .find(|s| s.id == "cap-fiori-elements")
+            .expect("cap-fiori-elements starter");
+        let fiori_run: Value = serde_json::from_str(&run_cap_workspace_json(
+            &json!({
+                "files": fiori.files,
+                "method": "GET",
+                "path": "/odata/v4/fiori-catalog/BookInventory?$orderby=inventoryValue desc"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(fiori_run["ok"], true, "fiori starter failed: {fiori_run}");
+        assert_eq!(fiori_run["response"]["status"], 200);
+        assert!(
+            fiori_run["csn"]["definitions"]["FioriCatalogService.Books"]["@UI.HeaderInfo"]
+                .is_object()
+        );
+
+        // 3. importCapExternalJson
+        let imp: Value = serde_json::from_str(&import_cap_external_json(
+            &json!({
+                "fileName": "partner.json",
+                "content": r#"{"openapi":"3.0.3","info":{"title":"Partner API"},"components":{"schemas":{"Partner":{"type":"object","required":["id"],"properties":{"id":{"type":"string","format":"uuid"},"name":{"type":"string"}}}}}}"#
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(imp["ok"], true, "import failed: {imp}");
+        assert_eq!(imp["entities"], json!(["Partner"]));
+        assert!(
+            imp["cdsContent"]
+                .as_str()
+                .unwrap()
+                .contains("entity Partner")
+        );
+
+        // 4. All 3 new Python Jupyter notebook starters via runPythonNotebookJson
+        for starter_id in [
+            "python-hana-knowledge-graph",
+            "python-code-based-agents",
+            "python-hana-ml-eda",
+        ] {
+            let nb_starter = starters
+                .iter()
+                .find(|s| s.id == starter_id)
+                .unwrap_or_else(|| panic!("missing starter {starter_id}"));
+            let nb_res: Value = serde_json::from_str(&run_python_notebook_json(
+                &json!({ "files": nb_starter.files }).to_string(),
+            ))
+            .unwrap();
+            assert_eq!(
+                nb_res["ok"], true,
+                "notebook starter '{starter_id}' failed: {nb_res}"
+            );
+            assert!(nb_res["totalFuelUsed"].as_u64().unwrap() > 0);
+        }
+
+        // 5. platform-cli-cis-kyma -> runPlatformCliSessionJson with Tab completion
+        let cli_starter = starters
+            .iter()
+            .find(|s| s.id == "platform-cli-cis-kyma")
+            .expect("platform-cli-cis-kyma starter");
+        let cli_res: Value = serde_json::from_str(&run_platform_cli_session_json(
+            &json!({
+                "files": cli_starter.files,
+                "command": cli_starter.default_command,
+                "completePrefix": "kubectl apply -f ky"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(cli_res["ok"], true, "cli starter failed: {cli_res}");
+        assert!(
+            cli_res["completions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "kubectl apply -f kyma-agent.yaml")
+        );
+        assert!(!cli_res["events"].as_array().unwrap().is_empty());
+
+        // 6. runEventMeshPipelineJson
+        let ev_res: Value = serde_json::from_str(&run_event_mesh_pipeline_json(
+            &json!({
+                "files": [{
+                    "name": "subscriber.py",
+                    "content": "import json, os\nfrom hdbcli import dbapi\nfrom gen_ai_hub.proxy.native.openai import embeddings\ne = json.loads(os.getenv('EVENT_JSON', '{}'))\nd = e.get('data', {})\nv = embeddings.create(input=d['title'] + ' ' + d['content']).data[0].embedding\nwith dbapi.connect() as c:\n    cur = c.cursor()\n    cur.execute('INSERT INTO SAP_DOCS_VECTORS (ID, TITLE, CONTENT, EMBEDDING) VALUES (?, ?, ?, ?)', (101, d['title'], d['content'], json.dumps(v)))\nprint('OK', d['title'])\n"
+                }],
+                "event": {
+                    "topic": "sap/s4/order/created",
+                    "data": {
+                        "title": "Event Mesh Destination Connector Guide",
+                        "content": "Realtime event mesh destination connector onpremise integration api pipeline."
+                    }
+                },
+                "queryAfter": "event mesh destination connector onpremise integration api"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(ev_res["ok"], true, "event mesh pipeline failed: {ev_res}");
+        assert_eq!(
+            ev_res["ragResult"]["topDocuments"][0]["title"],
+            "Event Mesh Destination Connector Guide"
+        );
     }
 }

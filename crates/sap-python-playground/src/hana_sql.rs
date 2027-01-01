@@ -1,5 +1,6 @@
 //! In-memory SAP HANA Cloud SQL + Vector Engine supporting `hdbcli` and `hana_ml`.
 
+use crate::knowledge_graph::KnowledgeGraph;
 use sap_playground_core::{
     MAX_DB_TABLE_ROWS, SeedTable, bookshop_seed_tables, cosine_similarity, dmo_seed_tables,
     hana_vector_seed_table, l2_distance,
@@ -135,6 +136,7 @@ pub struct SqlResult {
 #[derive(Debug, Clone)]
 pub struct HanaDatabase {
     tables: BTreeMap<String, SeedTable>,
+    kg: KnowledgeGraph,
 }
 
 impl Default for HanaDatabase {
@@ -143,10 +145,13 @@ impl Default for HanaDatabase {
     }
 }
 
+type MaterializedSource = (Vec<String>, Vec<BTreeMap<String, SqlValue>>);
+
 impl HanaDatabase {
     pub fn new_seeded() -> Self {
         let mut db = Self {
             tables: BTreeMap::new(),
+            kg: KnowledgeGraph::new_seeded(),
         };
         for t in dmo_seed_tables() {
             db.insert_seed_table(t);
@@ -156,6 +161,14 @@ impl HanaDatabase {
         }
         db.insert_seed_table(hana_vector_seed_table());
         db
+    }
+
+    pub fn knowledge_graph(&self) -> &KnowledgeGraph {
+        &self.kg
+    }
+
+    pub fn knowledge_graph_mut(&mut self) -> &mut KnowledgeGraph {
+        &mut self.kg
     }
 
     fn insert_seed_table(&mut self, table: SeedTable) {
@@ -181,7 +194,7 @@ impl HanaDatabase {
         let mut parser = SqlParser::new(tokens, params);
         let stmt = parser.parse_stmt()?;
         match stmt {
-            SqlStmt::Select(sel) => self.exec_select(sel),
+            SqlStmt::Select(sel) => self.exec_select(*sel),
             SqlStmt::CreateTable {
                 name,
                 if_not_exists,
@@ -202,7 +215,30 @@ impl HanaDatabase {
                 table,
                 where_clause,
             } => self.exec_delete(&table, where_clause),
+            SqlStmt::Call { proc_name, args } => self.exec_call(&proc_name, args),
         }
+    }
+
+    fn exec_call(&mut self, proc_name: &str, args: Vec<SqlValue>) -> Result<SqlResult, String> {
+        let base = strip_quotes_and_schema(proc_name).to_ascii_uppercase();
+        if base == "SPARQL_EXECUTE" {
+            let sparql = args
+                .first()
+                .map(SqlValue::display_str)
+                .ok_or_else(|| {
+                    "SAP HANA Cloud Knowledge Graph Engine: SYS.SPARQL_EXECUTE requires a SPARQL query string"
+                        .to_owned()
+                })?;
+            let res = self.kg.execute(&sparql)?;
+            return Ok(SqlResult {
+                columns: res.columns,
+                rows: res.rows,
+                rowcount: res.affected,
+            });
+        }
+        Err(format!(
+            "Unsupported SAP HANA Cloud stored procedure '{proc_name}'"
+        ))
     }
 
     fn exec_create_table(
@@ -378,17 +414,22 @@ impl HanaDatabase {
         })
     }
 
-    fn exec_select(&self, sel: SelectStmt) -> Result<SqlResult, String> {
-        // Build source rows (supporting optional FROM DUMMY / no FROM / single table / JOIN)
-        let (base_columns, mut rows_env) = if let Some(from) = &sel.from {
-            let key = normalize_table_name(&from.table);
-            if key == "DUMMY" {
-                (Vec::new(), vec![BTreeMap::new()])
-            } else {
-                let table = self.tables.get(&key).ok_or_else(|| {
-                    format!("SAP HANA Cloud SQL error: unknown table '{}'", from.table)
-                })?;
-                let prefix = from.alias.as_deref().unwrap_or(&table.name);
+    fn materialize_source(
+        &mut self,
+        source: &TableSource,
+        alias: Option<&str>,
+    ) -> Result<MaterializedSource, String> {
+        match source {
+            TableSource::Named(name) => {
+                let key = normalize_table_name(name);
+                if key == "DUMMY" {
+                    return Ok((Vec::new(), vec![BTreeMap::new()]));
+                }
+                let table = self
+                    .tables
+                    .get(&key)
+                    .ok_or_else(|| format!("SAP HANA Cloud SQL error: unknown table '{name}'"))?;
+                let prefix = alias.unwrap_or(&table.name);
                 let mut envs = Vec::with_capacity(table.rows.len());
                 for r in &table.rows {
                     let mut env = json_row_to_sql_env(r);
@@ -400,8 +441,30 @@ impl HanaDatabase {
                     }
                     envs.push(env);
                 }
-                (table.columns.clone(), envs)
+                Ok((table.columns.clone(), envs))
             }
+            TableSource::SparqlTable(sparql) => {
+                let res = self.kg.execute(sparql)?;
+                let prefix = alias.unwrap_or("SPARQL_TABLE");
+                let mut envs = Vec::with_capacity(res.rows.len());
+                for row in res.rows {
+                    let mut env = BTreeMap::new();
+                    for (col, val) in res.columns.iter().zip(row) {
+                        let ucol = col.to_ascii_uppercase();
+                        env.insert(ucol.clone(), val.clone());
+                        env.insert(format!("{}.{}", prefix.to_ascii_uppercase(), ucol), val);
+                    }
+                    envs.push(env);
+                }
+                Ok((res.columns, envs))
+            }
+        }
+    }
+
+    fn exec_select(&mut self, sel: SelectStmt) -> Result<SqlResult, String> {
+        // Build source rows (supporting optional FROM DUMMY / no FROM / single table / SPARQL_TABLE / JOIN)
+        let (base_columns, mut rows_env) = if let Some(from) = &sel.from {
+            self.materialize_source(&from.source, from.alias.as_deref())?
         } else {
             (Vec::new(), vec![BTreeMap::new()])
         };
@@ -409,12 +472,12 @@ impl HanaDatabase {
         // Handle JOINs if any
         let mut all_columns = base_columns;
         for join in &sel.joins {
-            let jkey = normalize_table_name(&join.table);
-            let jtable = self.tables.get(&jkey).ok_or_else(|| {
-                format!("SAP HANA Cloud SQL error: unknown table '{}'", join.table)
-            })?;
-            let jprefix = join.alias.as_deref().unwrap_or(&jtable.name);
-            for col in &jtable.columns {
+            let (jcols, jrows) = self.materialize_source(&join.source, join.alias.as_deref())?;
+            let jprefix = join.alias.as_deref().unwrap_or(match &join.source {
+                TableSource::Named(n) => n.as_str(),
+                TableSource::SparqlTable(_) => "SPARQL_TABLE",
+            });
+            for col in &jcols {
                 if !all_columns.iter().any(|c| c.eq_ignore_ascii_case(col)) {
                     all_columns.push(col.clone());
                 }
@@ -422,21 +485,16 @@ impl HanaDatabase {
             let mut joined = Vec::new();
             for left_env in &rows_env {
                 let mut matched_any = false;
-                for jr in &jtable.rows {
+                for jr in &jrows {
                     let mut combined = left_env.clone();
-                    for (k, v) in jr {
-                        let sv = SqlValue::from_json(v);
-                        combined
-                            .entry(k.to_ascii_uppercase())
-                            .or_insert_with(|| sv.clone());
-                        combined.insert(
-                            format!(
-                                "{}.{}",
-                                jprefix.to_ascii_uppercase(),
-                                k.to_ascii_uppercase()
-                            ),
-                            sv,
-                        );
+                    for (k, sv) in jr {
+                        combined.entry(k.clone()).or_insert_with(|| sv.clone());
+                        if !k.contains('.') {
+                            combined.insert(
+                                format!("{}.{}", jprefix.to_ascii_uppercase(), k),
+                                sv.clone(),
+                            );
+                        }
                     }
                     let cond_ok = match &join.on {
                         Some(on_expr) => eval_expr(on_expr, &combined)?.as_bool(),
@@ -449,7 +507,7 @@ impl HanaDatabase {
                 }
                 if join.is_left && !matched_any {
                     let mut combined = left_env.clone();
-                    for col in &jtable.columns {
+                    for col in &jcols {
                         combined
                             .entry(col.to_ascii_uppercase())
                             .or_insert(SqlValue::Null);
@@ -1393,7 +1451,7 @@ fn lex_sql(sql: &str) -> Result<Vec<SqlTok>, String> {
 
 #[derive(Debug, Clone)]
 enum SqlStmt {
-    Select(SelectStmt),
+    Select(Box<SelectStmt>),
     CreateTable {
         name: String,
         if_not_exists: bool,
@@ -1417,6 +1475,16 @@ enum SqlStmt {
         table: String,
         where_clause: Option<SqlExpr>,
     },
+    Call {
+        proc_name: String,
+        args: Vec<SqlValue>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum TableSource {
+    Named(String),
+    SparqlTable(String),
 }
 
 #[derive(Debug, Clone)]
@@ -1436,14 +1504,14 @@ struct SelectStmt {
 
 #[derive(Debug, Clone)]
 struct TableRef {
-    table: String,
+    source: TableSource,
     alias: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 struct JoinClause {
     is_left: bool,
-    table: String,
+    source: TableSource,
     alias: Option<String>,
     on: Option<SqlExpr>,
 }
@@ -1625,7 +1693,7 @@ impl<'a> SqlParser<'a> {
 
     fn parse_stmt(&mut self) -> Result<SqlStmt, String> {
         let stmt = if self.check_kw("SELECT") {
-            SqlStmt::Select(self.parse_select()?)
+            SqlStmt::Select(Box::new(self.parse_select()?))
         } else if self.check_kw("CREATE") {
             self.parse_create_table()?
         } else if self.check_kw("DROP") {
@@ -1636,6 +1704,8 @@ impl<'a> SqlParser<'a> {
             self.parse_update()?
         } else if self.check_kw("DELETE") {
             self.parse_delete()?
+        } else if self.check_kw("CALL") {
+            self.parse_call()?
         } else {
             return Err(format!(
                 "Unsupported SQL statement starting with {:?}",
@@ -1646,6 +1716,68 @@ impl<'a> SqlParser<'a> {
             self.advance();
         }
         Ok(stmt)
+    }
+
+    fn parse_call(&mut self) -> Result<SqlStmt, String> {
+        self.expect_kw("CALL")?;
+        let proc_name = self.parse_ident_name()?;
+        let mut args = Vec::new();
+        if matches!(self.peek(), SqlTok::LParen) {
+            self.advance();
+            while !matches!(self.peek(), SqlTok::RParen | SqlTok::Eof) {
+                let val = match self.peek().clone() {
+                    SqlTok::Param => {
+                        self.advance();
+                        // Allow unbound trailing OUT parameter placeholders (e.g. CALL SYS.SPARQL_EXECUTE('...', '', ?, ?))
+                        if self.param_idx < self.params.len() {
+                            let v = self.params[self.param_idx].clone();
+                            self.param_idx += 1;
+                            v
+                        } else {
+                            SqlValue::Null
+                        }
+                    }
+                    _ => {
+                        let expr = self.parse_expr()?;
+                        eval_expr(&expr, &BTreeMap::new())?
+                    }
+                };
+                args.push(val);
+                if matches!(self.peek(), SqlTok::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if !matches!(self.advance(), SqlTok::RParen) {
+                return Err(format!("Expected ')' after CALL {proc_name}"));
+            }
+        }
+        Ok(SqlStmt::Call { proc_name, args })
+    }
+
+    fn parse_table_source(&mut self) -> Result<TableSource, String> {
+        if self.check_kw("SPARQL_TABLE") {
+            self.advance();
+            if !matches!(self.advance(), SqlTok::LParen) {
+                return Err("Expected '(' after SPARQL_TABLE".to_owned());
+            }
+            let query = match self.advance() {
+                SqlTok::Str(s) => s,
+                SqlTok::Param => self.next_param()?.display_str(),
+                other => {
+                    return Err(format!(
+                        "SPARQL_TABLE() expects a SPARQL string argument, found {other:?}"
+                    ));
+                }
+            };
+            if !matches!(self.advance(), SqlTok::RParen) {
+                return Err("Expected ')' after SPARQL_TABLE query".to_owned());
+            }
+            Ok(TableSource::SparqlTable(query))
+        } else {
+            Ok(TableSource::Named(self.parse_ident_name()?))
+        }
     }
 
     fn parse_select(&mut self) -> Result<SelectStmt, String> {
@@ -1682,7 +1814,7 @@ impl<'a> SqlParser<'a> {
         }
 
         let from = if self.match_kw("FROM") {
-            let table = self.parse_ident_name()?;
+            let source = self.parse_table_source()?;
             let alias = if self.match_kw("AS")
                 || matches!(self.peek(), SqlTok::Ident(s) if !is_clause_kw(s))
                 || matches!(self.peek(), SqlTok::QuotedIdent(_))
@@ -1691,7 +1823,7 @@ impl<'a> SqlParser<'a> {
             } else {
                 None
             };
-            Some(TableRef { table, alias })
+            Some(TableRef { source, alias })
         } else {
             None
         };
@@ -1710,7 +1842,7 @@ impl<'a> SqlParser<'a> {
             } else {
                 break;
             };
-            let table = self.parse_ident_name()?;
+            let source = self.parse_table_source()?;
             let alias = if self.match_kw("AS")
                 || matches!(self.peek(), SqlTok::Ident(s) if !is_clause_kw(s))
                 || matches!(self.peek(), SqlTok::QuotedIdent(_))
@@ -1726,7 +1858,7 @@ impl<'a> SqlParser<'a> {
             };
             joins.push(JoinClause {
                 is_left,
-                table,
+                source,
                 alias,
                 on,
             });

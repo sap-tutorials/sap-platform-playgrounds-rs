@@ -351,7 +351,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tools_list_exposes_all_ten_tools_with_valid_schemas_and_branding() {
+    async fn tools_list_exposes_all_sixteen_tools_with_valid_schemas_and_branding() {
         let app = build_router(test_state());
         let (status, resp) = post_json(
             &app,
@@ -361,20 +361,26 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         let tools = resp["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 16);
 
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
             "cap_compile_cds",
             "cap_odata_request",
             "cap_check_workspace",
+            "cap_run_tests",
+            "cap_import_external",
             "python_run_workspace",
             "python_check_workspace",
+            "python_run_notebook",
             "platform_sim_run_cli",
             "platform_sim_eval_route",
             "platform_sim_lint_mta",
             "platform_mesh_request",
             "platform_list_starters",
+            "platform_cli_session",
+            "platform_mcp_gateway",
+            "platform_event_mesh_pipeline",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
@@ -574,6 +580,120 @@ mod tests {
             mesh_res["structuredContent"]["trace"]["hops"]
                 .as_array()
                 .is_some_and(|h| !h.is_empty())
+        );
+    }
+
+    #[test]
+    fn v02_six_new_mcp_tools_execute_end_to_end() {
+        // 1. cap_run_tests
+        let cap_files = json!([
+            {
+                "name": "db/schema.cds",
+                "content": "namespace my.shop;\nentity Books { key ID: Integer; title: String(100); stock: Integer; }\n"
+            },
+            {
+                "name": "srv/cat-service.cds",
+                "content": "using { my.shop as my } from '../db/schema';\nservice CatalogService @(path: '/odata/v4/catalog') { entity Books as projection on my.Books; }\n"
+            },
+            {
+                "name": "db/data/my.shop-Books.csv",
+                "content": "ID;title;stock\n1;Clean Core CAP;25\n"
+            },
+            {
+                "name": "test/catalog.test.js",
+                "content": "const cds = require('@sap/cds');\ndescribe('Catalog', () => {\n  const { GET, expect } = cds.test();\n  it('lists books', async () => {\n    const r = await GET('/odata/v4/catalog/Books');\n    expect(r.status).to.equal(200);\n    expect(r.data.value).to.have.lengthOf(1);\n  });\n});\n"
+            }
+        ]);
+        let test_res = tools::dispatch_tool("cap_run_tests", &json!({ "files": cap_files }));
+        assert_eq!(test_res["isError"], false);
+        assert_eq!(test_res["structuredContent"]["ok"], true);
+        assert_eq!(test_res["structuredContent"]["passed"], 1);
+
+        // 2. cap_import_external
+        let imp_res = tools::dispatch_tool(
+            "cap_import_external",
+            &json!({
+                "fileName": "orders.json",
+                "content": "{\"openapi\":\"3.0.3\",\"info\":{\"title\":\"Orders API\"},\"components\":{\"schemas\":{\"Order\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"amount\":{\"type\":\"number\"}}}}}}"
+            }),
+        );
+        assert_eq!(imp_res["isError"], false);
+        assert_eq!(imp_res["structuredContent"]["ok"], true);
+        assert_eq!(imp_res["structuredContent"]["entities"], json!(["Order"]));
+
+        // 3. python_run_notebook
+        let nb_res = tools::dispatch_tool(
+            "python_run_notebook",
+            &json!({
+                "cells": [
+                    { "id": "c1", "kind": "code", "source": "x = 21\nprint('set', x)" },
+                    { "id": "c2", "kind": "code", "source": "x * 2" }
+                ]
+            }),
+        );
+        assert_eq!(nb_res["isError"], false);
+        assert_eq!(nb_res["structuredContent"]["ok"], true);
+        assert_eq!(nb_res["structuredContent"]["cells"][1]["resultText"], "42");
+
+        // 4. platform_cli_session
+        let cli_res = tools::dispatch_tool(
+            "platform_cli_session",
+            &json!({
+                "command": "btp --format json list accounts/subaccount | jq '.subaccounts | length'",
+                "completePrefix": "hana-cli inspectTable /DMO/F"
+            }),
+        );
+        assert_eq!(cli_res["isError"], false);
+        assert_eq!(cli_res["structuredContent"]["ok"], true);
+        assert!(
+            cli_res["structuredContent"]["completions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "hana-cli inspectTable /DMO/FLIGHT")
+        );
+
+        // 5. platform_mcp_gateway
+        let gw_res = tools::dispatch_tool(
+            "platform_mcp_gateway",
+            &json!({
+                "files": cap_files,
+                "method": "tools/call",
+                "toolName": "list_Books",
+                "arguments": { "top": 1 },
+                "persona": "developer"
+            }),
+        );
+        assert_eq!(gw_res["isError"], false);
+        assert_eq!(gw_res["structuredContent"]["ok"], true);
+        assert_eq!(
+            gw_res["structuredContent"]["result"]["structuredContent"]["value"][0]["title"],
+            "Clean Core CAP"
+        );
+
+        // 6. platform_event_mesh_pipeline
+        let ev_res = tools::dispatch_tool(
+            "platform_event_mesh_pipeline",
+            &json!({
+                "files": [{
+                    "name": "subscriber.py",
+                    "content": "import json, os\nfrom hdbcli import dbapi\nfrom gen_ai_hub.proxy.native.openai import embeddings\ne = json.loads(os.getenv('EVENT_JSON', '{}'))\nd = e['data']\nv = embeddings.create(input=d['title'] + ' ' + d['content']).data[0].embedding\nwith dbapi.connect() as c:\n    cur = c.cursor()\n    cur.execute('INSERT INTO SAP_DOCS_VECTORS (ID, TITLE, CONTENT, EMBEDDING) VALUES (?, ?, ?, ?)', (105, d['title'], d['content'], json.dumps(v)))\nprint('INGESTED', d['title'])\n"
+                }],
+                "event": {
+                    "topic": "sap/s4/order/created",
+                    "data": {
+                        "title": "Fiori UI5 Horizon Table Bulletin",
+                        "content": "Fiori UI5 Horizon frontend annotation table UX bulletin for live orders."
+                    }
+                },
+                "queryAfter": "Fiori UI5 Horizon frontend annotation table UX"
+            }),
+        );
+        assert_eq!(ev_res["isError"], false);
+        assert_eq!(ev_res["structuredContent"]["ok"], true);
+        assert_eq!(
+            ev_res["structuredContent"]["ragResult"]["topDocuments"][0]["title"],
+            "Fiori UI5 Horizon Table Bulletin"
         );
     }
 }

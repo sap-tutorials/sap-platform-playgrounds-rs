@@ -20,6 +20,101 @@ pub struct CdsModel {
     pub aspects: BTreeMap<String, CdsAspect>,
     pub types: BTreeMap<String, CdsTypeDef>,
     pub services: BTreeMap<String, CdsService>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub events: BTreeMap<String, CdsEvent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CdsBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Concat,
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CdsUnaryOp {
+    Neg,
+    Not,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CdsExpr {
+    Literal(Value),
+    Path(Vec<String>),
+    Binary {
+        op: CdsBinOp,
+        left: Box<CdsExpr>,
+        right: Box<CdsExpr>,
+    },
+    Unary {
+        op: CdsUnaryOp,
+        expr: Box<CdsExpr>,
+    },
+    Case {
+        whens: Vec<(CdsExpr, CdsExpr)>,
+        else_expr: Option<Box<CdsExpr>>,
+    },
+    Aggregate {
+        func: String,
+        arg: Option<Box<CdsExpr>>,
+    },
+    Call {
+        name: String,
+        args: Vec<CdsExpr>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdsViewColumn {
+    pub expr: CdsExpr,
+    pub alias: String,
+    #[serde(default)]
+    pub is_key: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdsViewDef {
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_alias: Option<String>,
+    #[serde(default)]
+    pub select_all: bool,
+    #[serde(default)]
+    pub columns: Vec<CdsViewColumn>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluding: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub where_expr: Option<CdsExpr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub having_expr: Option<CdsExpr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mixin_fields: Vec<CdsField>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdsEvent {
+    pub name: String,
+    pub fields: Vec<CdsField>,
+    pub annotations: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -34,6 +129,21 @@ pub struct CdsEntity {
     pub projection_on: Option<String>,
     pub actions: Vec<CdsAction>,
     pub source_file: String,
+    #[serde(default)]
+    pub is_view: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_def: Option<CdsViewDef>,
+}
+
+impl CdsEntity {
+    pub fn is_external_persistence(&self) -> bool {
+        annotation_truthy(&self.annotations, "cds.persistence.exists")
+            || annotation_truthy(&self.annotations, "cds.persistence.calcview")
+    }
+
+    pub fn has_localized_fields(&self) -> bool {
+        self.fields.iter().any(|f| f.is_localized)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -49,6 +159,14 @@ pub struct CdsField {
     pub target: Option<String>,
     pub on_condition: Option<String>,
     pub annotations: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub is_localized: bool,
+    #[serde(default)]
+    pub is_virtual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirected_to: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub enum_values: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -67,6 +185,8 @@ pub struct CdsTypeDef {
     pub type_args: Vec<String>,
     pub fields: Vec<CdsField>,
     pub annotations: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub enum_values: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -77,6 +197,8 @@ pub struct CdsService {
     pub path: String,
     pub entities: Vec<CdsEntity>,
     pub actions: Vec<CdsAction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<CdsEvent>,
     pub annotations: BTreeMap<String, Value>,
     pub source_file: String,
 }
@@ -214,6 +336,33 @@ impl CdsModel {
         })
     }
 
+    pub fn find_type(&self, name: &str) -> Option<&CdsTypeDef> {
+        if let Some(t) = self.types.get(name) {
+            return Some(t);
+        }
+        let lower = name.to_ascii_lowercase();
+        let short = name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase();
+        self.types.values().find(|t| {
+            let tshort = t
+                .name
+                .rsplit('.')
+                .next()
+                .unwrap_or(&t.name)
+                .to_ascii_lowercase();
+            t.name.to_ascii_lowercase() == lower || tshort == short
+        })
+    }
+
+    fn resolve_field_primitive_type<'a>(&'a self, field: &'a CdsField) -> (&'a str, &'a [String]) {
+        if !is_primitive_cds_type(&field.type_name)
+            && let Some(td) = self.find_type(&field.type_name)
+            && !td.base_type.is_empty()
+        {
+            return (&td.base_type, &td.type_args);
+        }
+        (&field.type_name, &field.type_args)
+    }
+
     /// Generate CAP CSN v2-style JSON.
     pub fn to_csn_json(&self) -> Value {
         let mut defs = Map::new();
@@ -223,6 +372,9 @@ impl CdsModel {
             obj.insert("kind".into(), json!("type"));
             if !td.base_type.is_empty() {
                 obj.insert("type".into(), json!(cds_type_name(&td.base_type)));
+            }
+            if !td.enum_values.is_empty() {
+                obj.insert("enum".into(), enum_map_to_csn(&td.enum_values));
             }
             if !td.fields.is_empty() {
                 obj.insert("elements".into(), fields_to_csn(&td.fields));
@@ -239,8 +391,15 @@ impl CdsModel {
             defs.insert(name.clone(), Value::Object(obj));
         }
 
+        for (name, ev) in &self.events {
+            defs.insert(name.clone(), event_to_csn(ev));
+        }
+
         for (name, ent) in &self.entities {
             defs.insert(name.clone(), entity_to_csn(ent));
+            if !ent.is_view && ent.projection_on.is_none() && ent.has_localized_fields() {
+                defs.insert(format!("{name}.texts"), localized_texts_entity_to_csn(ent));
+            }
         }
 
         for (name, svc) in &self.services {
@@ -257,6 +416,10 @@ impl CdsModel {
                 let full_name = format!("{}.{}", svc.name, ent.short_name);
                 defs.insert(full_name, entity_to_csn(ent));
             }
+            for ev in &svc.events {
+                let full_name = format!("{}.{}", svc.name, ev.name);
+                defs.insert(full_name, event_to_csn(ev));
+            }
         }
 
         json!({
@@ -268,7 +431,7 @@ impl CdsModel {
         })
     }
 
-    /// Generate SQLite DDL statements for all concrete entities.
+    /// Generate SQLite DDL statements for all concrete entities (plus `<Entity>_texts` for localized fields).
     pub fn to_sqlite_ddl(&self) -> String {
         let tables = self.concrete_entities();
         let mut out = Vec::new();
@@ -278,7 +441,7 @@ impl CdsModel {
             let mut pks = Vec::new();
 
             for field in &ent.fields {
-                if field.is_many {
+                if field.is_many || field.is_virtual {
                     continue;
                 }
                 let (col_name, sql_type) = if let Some(fk) = field.foreign_key_col() {
@@ -289,10 +452,8 @@ impl CdsModel {
                     };
                     (fk, fk_type)
                 } else {
-                    (
-                        field.name.clone(),
-                        sqlite_type(&field.type_name, &field.type_args),
-                    )
+                    let (tname, targs) = self.resolve_field_primitive_type(field);
+                    (field.name.clone(), sqlite_type(tname, targs))
                 };
 
                 let mut def = format!("  {col_name} {sql_type}");
@@ -316,11 +477,40 @@ impl CdsModel {
                 "CREATE TABLE {table_name} (\n{}\n);",
                 col_defs.join(",\n")
             ));
+
+            if ent.has_localized_fields() {
+                let texts_table = format!("{table_name}_texts");
+                let mut tcols = vec!["  locale VARCHAR(14) NOT NULL".to_owned()];
+                let mut tpks = vec!["locale".to_owned()];
+                for field in &ent.fields {
+                    if field.is_key && !field.is_many && !field.is_virtual {
+                        let col = field
+                            .foreign_key_col()
+                            .unwrap_or_else(|| field.name.clone());
+                        let (tname, targs) = self.resolve_field_primitive_type(field);
+                        let st = sqlite_type(tname, targs);
+                        tcols.push(format!("  {col} {st} NOT NULL"));
+                        tpks.push(col);
+                    }
+                }
+                for field in &ent.fields {
+                    if field.is_localized && !field.is_virtual {
+                        let (tname, targs) = self.resolve_field_primitive_type(field);
+                        let st = sqlite_type(tname, targs);
+                        tcols.push(format!("  {} {st}", field.name));
+                    }
+                }
+                tcols.push(format!("  PRIMARY KEY ({})", tpks.join(", ")));
+                out.push(format!(
+                    "CREATE TABLE {texts_table} (\n{}\n);",
+                    tcols.join(",\n")
+                ));
+            }
         }
         out.join("\n\n")
     }
 
-    /// Generate SAP HANA Cloud DDL statements for all concrete entities.
+    /// Generate SAP HANA Cloud DDL statements for all concrete entities (plus `<ENTITY>_TEXTS` for localized fields).
     pub fn to_hana_ddl(&self) -> String {
         let tables = self.concrete_entities();
         let mut out = Vec::new();
@@ -330,7 +520,7 @@ impl CdsModel {
             let mut pks = Vec::new();
 
             for field in &ent.fields {
-                if field.is_many {
+                if field.is_many || field.is_virtual {
                     continue;
                 }
                 let (col_name, sql_type) = if let Some(fk) = field.foreign_key_col() {
@@ -341,10 +531,8 @@ impl CdsModel {
                     };
                     (fk, fk_type)
                 } else {
-                    (
-                        field.name.clone(),
-                        hana_type(&field.type_name, &field.type_args),
-                    )
+                    let (tname, targs) = self.resolve_field_primitive_type(field);
+                    (field.name.clone(), hana_type(tname, targs))
                 };
 
                 let col_ident = format!("\"{}\"", col_name.to_ascii_uppercase());
@@ -369,6 +557,37 @@ impl CdsModel {
                 "CREATE COLUMN TABLE \"{table_name}\" (\n{}\n);",
                 col_defs.join(",\n")
             ));
+
+            if ent.has_localized_fields() {
+                let texts_table = format!("{table_name}_TEXTS");
+                let mut tcols = vec!["  \"LOCALE\" NVARCHAR(14) NOT NULL".to_owned()];
+                let mut tpks = vec!["\"LOCALE\"".to_owned()];
+                for field in &ent.fields {
+                    if field.is_key && !field.is_many && !field.is_virtual {
+                        let col = field
+                            .foreign_key_col()
+                            .unwrap_or_else(|| field.name.clone());
+                        let (tname, targs) = self.resolve_field_primitive_type(field);
+                        let st = hana_type(tname, targs);
+                        let ident = format!("\"{}\"", col.to_ascii_uppercase());
+                        tcols.push(format!("  {ident} {st} NOT NULL"));
+                        tpks.push(ident);
+                    }
+                }
+                for field in &ent.fields {
+                    if field.is_localized && !field.is_virtual {
+                        let (tname, targs) = self.resolve_field_primitive_type(field);
+                        let st = hana_type(tname, targs);
+                        let ident = format!("\"{}\"", field.name.to_ascii_uppercase());
+                        tcols.push(format!("  {ident} {st}"));
+                    }
+                }
+                tcols.push(format!("  PRIMARY KEY ({})", tpks.join(", ")));
+                out.push(format!(
+                    "CREATE COLUMN TABLE \"{texts_table}\" (\n{}\n);",
+                    tcols.join(",\n")
+                ));
+            }
         }
         out.join("\n\n")
     }
@@ -446,9 +665,9 @@ impl CdsModel {
 
             for field in &ent.fields {
                 if field.is_association_or_composition() {
-                    let target_short = field
-                        .target
-                        .as_deref()
+                    let effective_target =
+                        field.redirected_to.as_deref().or(field.target.as_deref());
+                    let target_short = effective_target
                         .map(|t| t.rsplit('.').next().unwrap_or(t))
                         .unwrap_or("Entity");
                     let nav_type = if field.is_many {
@@ -464,7 +683,7 @@ impl CdsModel {
                         let fk_edm = if fk.ends_with("_code") {
                             "Edm.String".to_owned()
                         } else {
-                            self.resolve_target_key_edm_type(field.target.as_deref())
+                            self.resolve_target_key_edm_type(effective_target)
                         };
                         xml.push_str(&format!(
                             "        <Property Name=\"{}\" Type=\"{fk_edm}\"/>\n",
@@ -480,21 +699,22 @@ impl CdsModel {
                         xml_escape(&fk)
                     ));
                 } else {
-                    let edm = edm_type(&field.type_name);
+                    let (tname, targs) = self.resolve_field_primitive_type(field);
+                    let edm = edm_type(tname);
                     let mut attrs = format!("Name=\"{}\" Type=\"{edm}\"", xml_escape(&field.name));
                     if field.is_key || field.is_mandatory() {
                         attrs.push_str(" Nullable=\"false\"");
                     }
-                    if field.type_name.eq_ignore_ascii_case("String")
-                        && let Some(len) = field.type_args.first()
+                    if tname.eq_ignore_ascii_case("String")
+                        && let Some(len) = targs.first()
                     {
                         attrs.push_str(&format!(" MaxLength=\"{}\"", xml_escape(len)));
                     }
-                    if field.type_name.eq_ignore_ascii_case("Decimal") {
-                        if let Some(p) = field.type_args.first() {
+                    if tname.eq_ignore_ascii_case("Decimal") {
+                        if let Some(p) = targs.first() {
                             attrs.push_str(&format!(" Precision=\"{}\"", xml_escape(p)));
                         }
-                        if let Some(s) = field.type_args.get(1) {
+                        if let Some(s) = targs.get(1) {
                             attrs.push_str(&format!(" Scale=\"{}\"", xml_escape(s)));
                         }
                     }
@@ -546,12 +766,14 @@ impl CdsModel {
         let mut list: Vec<&CdsEntity> = self
             .entities
             .values()
-            .filter(|e| e.projection_on.is_none())
+            .filter(|e| e.projection_on.is_none() && !e.is_view && !e.is_external_persistence())
             .collect();
         if list.is_empty() {
             for svc in self.services.values() {
                 for ent in &svc.entities {
-                    list.push(ent);
+                    if !ent.is_view && !ent.is_external_persistence() {
+                        list.push(ent);
+                    }
                 }
             }
         }
@@ -665,12 +887,67 @@ fn entity_to_csn(ent: &CdsEntity) -> Value {
     if let Some(proj) = &ent.projection_on {
         obj.insert("projection".into(), json!({ "from": { "ref": [proj] } }));
     }
+    if let Some(vd) = &ent.view_def {
+        obj.insert(
+            "query".into(),
+            json!({
+                "SELECT": {
+                    "from": { "ref": [vd.source] },
+                    "columns": vd.columns.iter().map(|c| c.alias.clone()).collect::<Vec<_>>(),
+                    "groupBy": vd.group_by
+                }
+            }),
+        );
+    }
     obj.insert("elements".into(), fields_to_csn(&ent.fields));
     if !ent.actions.is_empty() {
         obj.insert("actions".into(), actions_to_csn(&ent.actions));
     }
     insert_annotations(&mut obj, &ent.annotations);
     Value::Object(obj)
+}
+
+fn event_to_csn(ev: &CdsEvent) -> Value {
+    let mut obj = Map::new();
+    obj.insert("kind".into(), json!("event"));
+    obj.insert("elements".into(), fields_to_csn(&ev.fields));
+    insert_annotations(&mut obj, &ev.annotations);
+    Value::Object(obj)
+}
+
+fn localized_texts_entity_to_csn(ent: &CdsEntity) -> Value {
+    let mut fields = vec![CdsField {
+        name: "locale".to_owned(),
+        is_key: true,
+        type_name: "String".to_owned(),
+        type_args: vec!["14".to_owned()],
+        not_null: true,
+        ..CdsField::default()
+    }];
+    for f in &ent.fields {
+        if f.is_key && !f.is_many && !f.is_virtual {
+            fields.push(f.clone());
+        }
+    }
+    for f in &ent.fields {
+        if f.is_localized && !f.is_virtual {
+            let mut copy = f.clone();
+            copy.is_localized = false;
+            fields.push(copy);
+        }
+    }
+    let mut obj = Map::new();
+    obj.insert("kind".into(), json!("entity"));
+    obj.insert("elements".into(), fields_to_csn(&fields));
+    Value::Object(obj)
+}
+
+fn enum_map_to_csn(enum_values: &BTreeMap<String, Value>) -> Value {
+    let mut map = Map::new();
+    for (k, v) in enum_values {
+        map.insert(k.clone(), json!({ "val": v }));
+    }
+    Value::Object(map)
 }
 
 fn fields_to_csn(fields: &[CdsField]) -> Value {
@@ -680,12 +957,18 @@ fn fields_to_csn(fields: &[CdsField]) -> Value {
         if f.is_key {
             fo.insert("key".into(), json!(true));
         }
+        if f.is_virtual {
+            fo.insert("virtual".into(), json!(true));
+        }
+        if f.is_localized {
+            fo.insert("localized".into(), json!(true));
+        }
         if f.is_association_or_composition() {
             fo.insert("type".into(), json!(format!("cds.{}", f.type_name)));
             if f.is_many {
                 fo.insert("cardinality".into(), json!({ "max": "*" }));
             }
-            if let Some(t) = &f.target {
+            if let Some(t) = f.redirected_to.as_ref().or(f.target.as_ref()) {
                 fo.insert("target".into(), json!(t));
             }
             if let Some(on) = &f.on_condition {
@@ -698,6 +981,11 @@ fn fields_to_csn(fields: &[CdsField]) -> Value {
             {
                 fo.insert("length".into(), json!(len));
             }
+            if f.type_name.eq_ignore_ascii_case("Vector")
+                && let Some(dim) = f.type_args.first().and_then(|s| s.parse::<u64>().ok())
+            {
+                fo.insert("dimensions".into(), json!(dim));
+            }
             if f.type_name.eq_ignore_ascii_case("Decimal") {
                 if let Some(p) = f.type_args.first().and_then(|s| s.parse::<u64>().ok()) {
                     fo.insert("precision".into(), json!(p));
@@ -706,6 +994,9 @@ fn fields_to_csn(fields: &[CdsField]) -> Value {
                     fo.insert("scale".into(), json!(s));
                 }
             }
+        }
+        if !f.enum_values.is_empty() {
+            fo.insert("enum".into(), enum_map_to_csn(&f.enum_values));
         }
         if f.not_null {
             fo.insert("notNull".into(), json!(true));
@@ -802,6 +1093,7 @@ fn is_primitive_cds_type(t: &str) -> bool {
             | "timestamp"
             | "binary"
             | "largebinary"
+            | "vector"
     )
 }
 
@@ -827,7 +1119,7 @@ fn sqlite_type(t: &str, args: &[String]) -> String {
                 "VARCHAR(255)".to_owned()
             }
         }
-        "largestring" => "TEXT".to_owned(),
+        "largestring" | "vector" => "TEXT".to_owned(),
         "timestamp" | "datetime" => "TIMESTAMP".to_owned(),
         "date" => "DATE".to_owned(),
         "time" => "TIME".to_owned(),
@@ -860,6 +1152,13 @@ fn hana_type(t: &str, args: &[String]) -> String {
             }
         }
         "largestring" => "NCLOB".to_owned(),
+        "vector" => {
+            if let Some(dim) = args.first() {
+                format!("REAL_VECTOR({dim})")
+            } else {
+                "REAL_VECTOR".to_owned()
+            }
+        }
         "timestamp" | "datetime" => "TIMESTAMP".to_owned(),
         "date" => "DATE".to_owned(),
         "time" => "TIME".to_owned(),
@@ -939,7 +1238,17 @@ enum TokenKind {
     Comma,
     Dot,
     Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Plus,
+    Minus,
     Star,
+    Slash,
+    Percent,
+    PipePipe,
     Hash,
     Eof,
 }
@@ -1090,11 +1399,61 @@ impl<'a> Lexer<'a> {
                 }
                 b'=' => {
                     self.advance();
+                    if self.peek() == Some(b'=') {
+                        self.advance();
+                    }
                     TokenKind::Eq
+                }
+                b'!' if self.peek2() == Some(b'=') => {
+                    self.advance();
+                    self.advance();
+                    TokenKind::Ne
+                }
+                b'<' => {
+                    self.advance();
+                    if self.peek() == Some(b'=') {
+                        self.advance();
+                        TokenKind::Le
+                    } else if self.peek() == Some(b'>') {
+                        self.advance();
+                        TokenKind::Ne
+                    } else {
+                        TokenKind::Lt
+                    }
+                }
+                b'>' => {
+                    self.advance();
+                    if self.peek() == Some(b'=') {
+                        self.advance();
+                        TokenKind::Ge
+                    } else {
+                        TokenKind::Gt
+                    }
+                }
+                b'+' => {
+                    self.advance();
+                    TokenKind::Plus
+                }
+                b'-' => {
+                    self.advance();
+                    TokenKind::Minus
                 }
                 b'*' => {
                     self.advance();
                     TokenKind::Star
+                }
+                b'/' => {
+                    self.advance();
+                    TokenKind::Slash
+                }
+                b'%' => {
+                    self.advance();
+                    TokenKind::Percent
+                }
+                b'|' if self.peek2() == Some(b'|') => {
+                    self.advance();
+                    self.advance();
+                    TokenKind::PipePipe
                 }
                 b'#' => {
                     self.advance();
@@ -1126,18 +1485,6 @@ impl<'a> Lexer<'a> {
                         }
                     }
                     TokenKind::String(s)
-                }
-                b'-' if self.peek2().is_some_and(|n| n.is_ascii_digit()) => {
-                    let mut num = String::new();
-                    num.push(self.advance().unwrap() as char);
-                    while let Some(c) = self.peek() {
-                        if c.is_ascii_digit() || c == b'.' {
-                            num.push(self.advance().unwrap() as char);
-                        } else {
-                            break;
-                        }
-                    }
-                    TokenKind::Number(num)
                 }
                 c if c.is_ascii_digit() => {
                     let mut num = String::new();
@@ -1300,13 +1647,24 @@ impl FileParser {
         raw.to_owned()
     }
 
+    fn parse_annotation_key(&mut self) -> Option<String> {
+        let mut key = self.parse_dotted_name()?;
+        if self.eat_kind(&TokenKind::Hash)
+            && let Some(qual) = self.parse_dotted_name()
+        {
+            key.push('#');
+            key.push_str(&qual);
+        }
+        Some(key)
+    }
+
     fn parse_annotations(&mut self) -> BTreeMap<String, Value> {
         let mut anns = BTreeMap::new();
         while self.eat_kind(&TokenKind::At) {
             if self.eat_kind(&TokenKind::LParen) {
                 // @(key: value, key2: value2)
                 while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RParen) {
-                    if let Some(key) = self.parse_dotted_name() {
+                    if let Some(key) = self.parse_annotation_key() {
                         let val = if self.eat_kind(&TokenKind::Colon) {
                             self.parse_annotation_value()
                         } else {
@@ -1319,7 +1677,7 @@ impl FileParser {
                     self.eat_kind(&TokenKind::Comma);
                 }
                 self.eat_kind(&TokenKind::RParen);
-            } else if let Some(key) = self.parse_dotted_name() {
+            } else if let Some(key) = self.parse_annotation_key() {
                 let val = if self.eat_kind(&TokenKind::Colon) {
                     self.parse_annotation_value()
                 } else {
@@ -1336,6 +1694,22 @@ impl FileParser {
             TokenKind::String(s) => {
                 self.advance();
                 Value::String(s)
+            }
+            TokenKind::Minus => {
+                self.advance();
+                if let TokenKind::Number(n) = self.peek_kind().clone() {
+                    self.advance();
+                    let neg = format!("-{n}");
+                    if let Ok(i) = neg.parse::<i64>() {
+                        json!(i)
+                    } else if let Ok(f) = neg.parse::<f64>() {
+                        json!(f)
+                    } else {
+                        Value::String(neg)
+                    }
+                } else {
+                    Value::String("-".to_owned())
+                }
             }
             TokenKind::Number(n) => {
                 self.advance();
@@ -1366,7 +1740,7 @@ impl FileParser {
                 self.advance();
                 let mut map = Map::new();
                 while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RBrace) {
-                    if let Some(k) = self.parse_dotted_name() {
+                    if let Some(k) = self.parse_annotation_key() {
                         let v = if self.eat_kind(&TokenKind::Colon) {
                             self.parse_annotation_value()
                         } else {
@@ -1429,8 +1803,20 @@ impl FileParser {
             } else if self.eat_ident("using") {
                 self.parse_using();
             } else if self.eat_ident("entity") {
-                if let Some(ent) = self.parse_entity(leading_anns, false) {
+                if let Some(ent) = self.parse_entity(leading_anns, false, false) {
                     model.entities.insert(ent.name.clone(), ent);
+                }
+            } else if self.eat_ident("view") {
+                if let Some(ent) = self.parse_entity(leading_anns, false, true) {
+                    model.entities.insert(ent.name.clone(), ent);
+                }
+            } else if self.eat_ident("event") {
+                if let Some(ev) = self.parse_event(leading_anns, false) {
+                    model.events.insert(ev.name.clone(), ev);
+                }
+            } else if self.eat_ident("enum") {
+                if let Some(td) = self.parse_standalone_enum(leading_anns) {
+                    model.types.insert(td.name.clone(), td);
                 }
             } else if self.eat_ident("aspect") {
                 if let Some(asp) = self.parse_aspect(leading_anns) {
@@ -1512,6 +1898,7 @@ impl FileParser {
         &mut self,
         mut anns: BTreeMap<String, Value>,
         inside_service: bool,
+        force_view: bool,
     ) -> Option<CdsEntity> {
         let raw_name = self.parse_dotted_name()?;
         anns.extend(self.parse_annotations());
@@ -1527,36 +1914,57 @@ impl FileParser {
         let mut projection_on = None;
         let mut fields = Vec::new();
         let mut actions = Vec::new();
+        let mut is_view = force_view;
+        let mut view_def = None;
 
         // Check `as projection on ...` or `as select from ...`
         if self.eat_ident("as") {
-            if self.eat_ident("projection") {
+            let is_select = if self.eat_ident("projection") {
                 self.eat_ident("on");
+                false
             } else if self.eat_ident("select") {
                 self.eat_ident("from");
-            }
-            if let Some(target) = self.parse_dotted_name() {
-                projection_on = Some(self.resolve_ref(&target));
-            }
-            anns.extend(self.parse_annotations());
-            // Optional projection list `{ ... }`
-            if self.eat_kind(&TokenKind::LBrace) {
-                fields = self.parse_projection_fields();
-            }
-            // Optional `excluding { ... }`
-            if self.eat_ident("excluding") && self.eat_kind(&TokenKind::LBrace) {
-                while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RBrace) {
-                    self.advance();
+                true
+            } else {
+                force_view
+            };
+
+            if is_select {
+                is_view = true;
+                let vd = self.parse_select_view_body(&mut anns);
+                for col in &vd.columns {
+                    fields.push(CdsField {
+                        name: col.alias.clone(),
+                        is_key: col.is_key,
+                        type_name: infer_expr_cds_type(&col.expr),
+                        ..CdsField::default()
+                    });
                 }
-                self.eat_kind(&TokenKind::RBrace);
-            }
-            // Optional `where ...` up to `actions` or `;`
-            if self.eat_ident("where") {
-                while !self.is_eof()
-                    && !matches!(self.peek_kind(), TokenKind::Semi | TokenKind::RBrace)
-                    && !self.check_ident("actions")
-                {
-                    self.advance();
+                for mf in &vd.mixin_fields {
+                    if !fields.iter().any(|f| f.name == mf.name) {
+                        fields.push(mf.clone());
+                    }
+                }
+                view_def = Some(vd);
+            } else {
+                if let Some(target) = self.parse_dotted_name() {
+                    projection_on = Some(self.resolve_ref(&target));
+                }
+                anns.extend(self.parse_annotations());
+                // Optional projection list `{ ... }`
+                if self.eat_kind(&TokenKind::LBrace) {
+                    fields = self.parse_projection_fields();
+                }
+                // Optional `excluding { ... }`
+                if self.eat_ident("excluding") && self.eat_kind(&TokenKind::LBrace) {
+                    while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RBrace) {
+                        self.advance();
+                    }
+                    self.eat_kind(&TokenKind::RBrace);
+                }
+                // Optional `where ...` up to `actions` or `;`
+                if self.eat_ident("where") {
+                    let _ = self.parse_cds_expr();
                 }
             }
         } else {
@@ -1594,7 +2002,447 @@ impl FileParser {
             projection_on,
             actions,
             source_file: self.file_name.clone(),
+            is_view,
+            view_def,
         })
+    }
+
+    fn parse_select_view_body(&mut self, anns: &mut BTreeMap<String, Value>) -> CdsViewDef {
+        let raw_source = self.parse_dotted_name().unwrap_or_default();
+        let source = self.resolve_ref(&raw_source);
+        let source_alias = if self.eat_ident("as")
+            || (!self.check_ident("mixin")
+                && !self.check_ident("where")
+                && !self.check_ident("group")
+                && !self.check_ident("having")
+                && !self.check_ident("excluding")
+                && !self.check_ident("actions")
+                && matches!(self.peek_kind(), TokenKind::Ident(_)))
+        {
+            self.parse_ident_name()
+        } else {
+            None
+        };
+
+        anns.extend(self.parse_annotations());
+
+        let mut mixin_fields = Vec::new();
+        // Optional `mixin { ... } into` BEFORE `{ ... }`
+        if self.eat_ident("mixin") && self.eat_kind(&TokenKind::LBrace) {
+            mixin_fields.extend(self.parse_field_block());
+            self.eat_ident("into");
+        }
+
+        let mut select_all = false;
+        let mut columns = Vec::new();
+
+        if self.eat_kind(&TokenKind::LBrace) {
+            while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RBrace) {
+                let _col_anns = self.parse_annotations();
+                if matches!(self.peek_kind(), TokenKind::RBrace) {
+                    break;
+                }
+                if self.eat_kind(&TokenKind::Star) {
+                    select_all = true;
+                    self.eat_kind(&TokenKind::Comma);
+                    self.eat_kind(&TokenKind::Semi);
+                    continue;
+                }
+                let is_key = self.eat_ident("key");
+                if let Some(expr) = self.parse_cds_expr() {
+                    let alias = if self.eat_ident("as") {
+                        self.parse_ident_name()
+                            .unwrap_or_else(|| default_expr_alias(&expr))
+                    } else {
+                        default_expr_alias(&expr)
+                    };
+                    let _trailing = self.parse_annotations();
+                    columns.push(CdsViewColumn {
+                        expr,
+                        alias,
+                        is_key,
+                    });
+                } else {
+                    self.advance();
+                }
+                self.eat_kind(&TokenKind::Comma);
+                self.eat_kind(&TokenKind::Semi);
+            }
+            self.eat_kind(&TokenKind::RBrace);
+        }
+
+        // Also support `mixin { ... }` after `{ ... }`
+        if self.eat_ident("mixin") && self.eat_kind(&TokenKind::LBrace) {
+            mixin_fields.extend(self.parse_field_block());
+        }
+
+        // Optional `excluding { ... }`
+        let mut excluding = Vec::new();
+        if self.eat_ident("excluding") && self.eat_kind(&TokenKind::LBrace) {
+            while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RBrace) {
+                if let Some(ex) = self.parse_ident_name() {
+                    excluding.push(ex);
+                } else {
+                    self.advance();
+                }
+                self.eat_kind(&TokenKind::Comma);
+            }
+            self.eat_kind(&TokenKind::RBrace);
+        }
+
+        // Optional `where <expr>`
+        let where_expr = if self.eat_ident("where") {
+            self.parse_cds_expr()
+        } else {
+            None
+        };
+
+        // Optional `group by <col>, ...`
+        let mut group_by = Vec::new();
+        if self.eat_ident("group") {
+            self.eat_ident("by");
+            while !self.is_eof()
+                && !matches!(self.peek_kind(), TokenKind::Semi | TokenKind::RBrace)
+                && !self.check_ident("having")
+                && !self.check_ident("order")
+                && !self.check_ident("actions")
+            {
+                if let Some(gb) = self.parse_dotted_name() {
+                    group_by.push(gb);
+                } else {
+                    break;
+                }
+                if !self.eat_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+
+        // Optional `having <expr>`
+        let having_expr = if self.eat_ident("having") {
+            self.parse_cds_expr()
+        } else {
+            None
+        };
+
+        CdsViewDef {
+            source,
+            source_alias,
+            select_all,
+            columns,
+            excluding,
+            where_expr,
+            group_by,
+            having_expr,
+            mixin_fields,
+        }
+    }
+
+    fn parse_event(
+        &mut self,
+        mut anns: BTreeMap<String, Value>,
+        inside_service: bool,
+    ) -> Option<CdsEvent> {
+        let raw_name = self.parse_dotted_name()?;
+        anns.extend(self.parse_annotations());
+        let name = if inside_service {
+            raw_name.rsplit('.').next().unwrap_or(&raw_name).to_owned()
+        } else {
+            self.qualify_name(&raw_name)
+        };
+        let mut fields = Vec::new();
+        if self.eat_kind(&TokenKind::Colon) {
+            let mut f = CdsField {
+                name: "payload".to_owned(),
+                ..CdsField::default()
+            };
+            self.parse_field_type(&mut f);
+            fields.push(f);
+        } else if self.eat_kind(&TokenKind::LBrace) {
+            fields = self.parse_field_block();
+        }
+        self.eat_kind(&TokenKind::Semi);
+        Some(CdsEvent {
+            name,
+            fields,
+            annotations: anns,
+        })
+    }
+
+    fn parse_standalone_enum(&mut self, mut anns: BTreeMap<String, Value>) -> Option<CdsTypeDef> {
+        let raw_name = self.parse_dotted_name()?;
+        let name = self.qualify_name(&raw_name);
+        anns.extend(self.parse_annotations());
+        let enum_values = if self.eat_kind(&TokenKind::LBrace) {
+            self.parse_enum_block()
+        } else {
+            BTreeMap::new()
+        };
+        self.eat_kind(&TokenKind::Semi);
+        Some(CdsTypeDef {
+            name,
+            base_type: "String".to_owned(),
+            type_args: Vec::new(),
+            fields: Vec::new(),
+            annotations: anns,
+            enum_values,
+        })
+    }
+
+    fn parse_enum_block(&mut self) -> BTreeMap<String, Value> {
+        let mut vals = BTreeMap::new();
+        while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RBrace) {
+            let _anns = self.parse_annotations();
+            if matches!(self.peek_kind(), TokenKind::RBrace) {
+                break;
+            }
+            if let Some(key) = self.parse_ident_name() {
+                let val = if self.eat_kind(&TokenKind::Eq) {
+                    self.parse_annotation_value()
+                } else {
+                    Value::String(key.clone())
+                };
+                vals.insert(key, val);
+            } else {
+                self.advance();
+            }
+            self.eat_kind(&TokenKind::Semi);
+            self.eat_kind(&TokenKind::Comma);
+        }
+        self.eat_kind(&TokenKind::RBrace);
+        vals
+    }
+
+    fn parse_cds_expr(&mut self) -> Option<CdsExpr> {
+        self.parse_expr_or()
+    }
+
+    fn parse_expr_or(&mut self) -> Option<CdsExpr> {
+        let mut left = self.parse_expr_and()?;
+        while self.eat_ident("or") {
+            let right = self.parse_expr_and()?;
+            left = CdsExpr::Binary {
+                op: CdsBinOp::Or,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Some(left)
+    }
+
+    fn parse_expr_and(&mut self) -> Option<CdsExpr> {
+        let mut left = self.parse_expr_not()?;
+        while self.eat_ident("and") {
+            let right = self.parse_expr_not()?;
+            left = CdsExpr::Binary {
+                op: CdsBinOp::And,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Some(left)
+    }
+
+    fn parse_expr_not(&mut self) -> Option<CdsExpr> {
+        if self.eat_ident("not") {
+            let inner = self.parse_expr_not()?;
+            return Some(CdsExpr::Unary {
+                op: CdsUnaryOp::Not,
+                expr: Box::new(inner),
+            });
+        }
+        self.parse_expr_cmp()
+    }
+
+    fn parse_expr_cmp(&mut self) -> Option<CdsExpr> {
+        let mut left = self.parse_expr_add()?;
+        loop {
+            if self.eat_ident("is") {
+                let negated = self.eat_ident("not");
+                self.eat_ident("null");
+                left = CdsExpr::Binary {
+                    op: if negated { CdsBinOp::Ne } else { CdsBinOp::Eq },
+                    left: Box::new(left),
+                    right: Box::new(CdsExpr::Literal(Value::Null)),
+                };
+                continue;
+            }
+            let op = match self.peek_kind() {
+                TokenKind::Eq => Some(CdsBinOp::Eq),
+                TokenKind::Ne => Some(CdsBinOp::Ne),
+                TokenKind::Lt => Some(CdsBinOp::Lt),
+                TokenKind::Le => Some(CdsBinOp::Le),
+                TokenKind::Gt => Some(CdsBinOp::Gt),
+                TokenKind::Ge => Some(CdsBinOp::Ge),
+                _ => None,
+            };
+            let Some(op) = op else { break };
+            self.advance();
+            let right = self.parse_expr_add()?;
+            left = CdsExpr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Some(left)
+    }
+
+    fn parse_expr_add(&mut self) -> Option<CdsExpr> {
+        let mut left = self.parse_expr_mul()?;
+        loop {
+            let op = match self.peek_kind() {
+                TokenKind::Plus => Some(CdsBinOp::Add),
+                TokenKind::Minus => Some(CdsBinOp::Sub),
+                TokenKind::PipePipe => Some(CdsBinOp::Concat),
+                _ => None,
+            };
+            let Some(op) = op else { break };
+            self.advance();
+            let right = self.parse_expr_mul()?;
+            left = CdsExpr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Some(left)
+    }
+
+    fn parse_expr_mul(&mut self) -> Option<CdsExpr> {
+        let mut left = self.parse_expr_unary()?;
+        loop {
+            let op = match self.peek_kind() {
+                TokenKind::Star => Some(CdsBinOp::Mul),
+                TokenKind::Slash => Some(CdsBinOp::Div),
+                TokenKind::Percent => Some(CdsBinOp::Mod),
+                _ => None,
+            };
+            let Some(op) = op else { break };
+            self.advance();
+            let right = self.parse_expr_unary()?;
+            left = CdsExpr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Some(left)
+    }
+
+    fn parse_expr_unary(&mut self) -> Option<CdsExpr> {
+        if self.eat_kind(&TokenKind::Minus) {
+            let inner = self.parse_expr_unary()?;
+            return Some(CdsExpr::Unary {
+                op: CdsUnaryOp::Neg,
+                expr: Box::new(inner),
+            });
+        }
+        if self.eat_kind(&TokenKind::Plus) {
+            return self.parse_expr_unary();
+        }
+        self.parse_expr_primary()
+    }
+
+    fn parse_expr_primary(&mut self) -> Option<CdsExpr> {
+        if self.eat_ident("case") {
+            let mut whens = Vec::new();
+            let mut else_expr = None;
+            while !self.is_eof() && !self.check_ident("end") {
+                if self.eat_ident("when") {
+                    let cond = self.parse_cds_expr()?;
+                    self.eat_ident("then");
+                    let val = self.parse_cds_expr()?;
+                    whens.push((cond, val));
+                } else if self.eat_ident("else") {
+                    else_expr = self.parse_cds_expr().map(Box::new);
+                } else {
+                    break;
+                }
+            }
+            self.eat_ident("end");
+            return Some(CdsExpr::Case { whens, else_expr });
+        }
+
+        if self.eat_kind(&TokenKind::LParen) {
+            let inner = self.parse_cds_expr()?;
+            self.eat_kind(&TokenKind::RParen);
+            return Some(inner);
+        }
+
+        if self.eat_kind(&TokenKind::LBracket) {
+            let mut items = Vec::new();
+            while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RBracket) {
+                items.push(self.parse_annotation_value());
+                self.eat_kind(&TokenKind::Comma);
+            }
+            self.eat_kind(&TokenKind::RBracket);
+            return Some(CdsExpr::Literal(Value::Array(items)));
+        }
+
+        match self.peek_kind().clone() {
+            TokenKind::String(s) => {
+                self.advance();
+                Some(CdsExpr::Literal(Value::String(s)))
+            }
+            TokenKind::Number(n) => {
+                self.advance();
+                let val = if let Ok(i) = n.parse::<i64>() {
+                    json!(i)
+                } else if let Ok(f) = n.parse::<f64>() {
+                    json!(f)
+                } else {
+                    Value::String(n)
+                };
+                Some(CdsExpr::Literal(val))
+            }
+            TokenKind::Ident(s) => {
+                self.advance();
+                match s.to_ascii_lowercase().as_str() {
+                    "true" => return Some(CdsExpr::Literal(Value::Bool(true))),
+                    "false" => return Some(CdsExpr::Literal(Value::Bool(false))),
+                    "null" => return Some(CdsExpr::Literal(Value::Null)),
+                    _ => {}
+                }
+                // Check function / aggregate call: `count(*)`, `sum(stock)`, `COSINE_SIMILARITY(...)`
+                if self.eat_kind(&TokenKind::LParen) {
+                    let lower = s.to_ascii_lowercase();
+                    if matches!(lower.as_str(), "count" | "sum" | "avg" | "min" | "max") {
+                        let arg = if self.eat_kind(&TokenKind::Star) {
+                            None
+                        } else if !matches!(self.peek_kind(), TokenKind::RParen) {
+                            self.parse_cds_expr().map(Box::new)
+                        } else {
+                            None
+                        };
+                        self.eat_kind(&TokenKind::RParen);
+                        return Some(CdsExpr::Aggregate { func: lower, arg });
+                    }
+                    let mut args = Vec::new();
+                    while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RParen) {
+                        if let Some(a) = self.parse_cds_expr() {
+                            args.push(a);
+                        } else {
+                            self.advance();
+                        }
+                        if !self.eat_kind(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.eat_kind(&TokenKind::RParen);
+                    return Some(CdsExpr::Call { name: s, args });
+                }
+
+                let mut path = vec![s];
+                while self.eat_kind(&TokenKind::Dot) {
+                    if let Some(part) = self.parse_ident_name() {
+                        path.push(part);
+                    }
+                }
+                Some(CdsExpr::Path(path))
+            }
+            _ => None,
+        }
     }
 
     fn parse_projection_fields(&mut self) -> Vec<CdsField> {
@@ -1603,23 +2451,53 @@ impl FileParser {
             let mut anns = self.parse_annotations();
             if self.eat_kind(&TokenKind::Star) {
                 self.eat_kind(&TokenKind::Comma);
+                self.eat_kind(&TokenKind::Semi);
                 continue;
             }
             if matches!(self.peek_kind(), TokenKind::RBrace) {
                 break;
             }
-            let is_key = self.eat_ident("key");
+            let mut is_key = false;
+            let mut is_virtual = false;
+            let mut is_localized = false;
+            loop {
+                if self.eat_ident("key") {
+                    is_key = true;
+                } else if self.eat_ident("virtual") {
+                    is_virtual = true;
+                } else if self.eat_ident("localized") {
+                    is_localized = true;
+                } else {
+                    break;
+                }
+            }
             if let Some(fname) = self.parse_dotted_name() {
                 let alias = if self.eat_ident("as") {
                     self.parse_ident_name()
                 } else {
                     None
                 };
-                let (type_name, type_args) = if self.eat_kind(&TokenKind::Colon) {
-                    self.parse_simple_type()
-                } else {
-                    (String::new(), Vec::new())
-                };
+                let mut type_name = String::new();
+                let mut type_args = Vec::new();
+                let mut redirected_to = None;
+                if self.eat_kind(&TokenKind::Colon) {
+                    if self.eat_ident("redirected") {
+                        self.eat_ident("to");
+                        if let Some(tgt) = self.parse_dotted_name() {
+                            redirected_to = Some(self.resolve_ref(&tgt));
+                        }
+                    } else {
+                        if self.eat_ident("virtual") {
+                            is_virtual = true;
+                        }
+                        if self.eat_ident("localized") {
+                            is_localized = true;
+                        }
+                        let (tn, ta) = self.parse_simple_type();
+                        type_name = tn;
+                        type_args = ta;
+                    }
+                }
                 anns.extend(self.parse_annotations());
                 fields.push(CdsField {
                     name: alias.unwrap_or(fname),
@@ -1627,6 +2505,9 @@ impl FileParser {
                     type_name,
                     type_args,
                     annotations: anns,
+                    is_virtual,
+                    is_localized,
+                    redirected_to,
                     ..CdsField::default()
                 });
             } else {
@@ -1647,11 +2528,15 @@ impl FileParser {
                 break;
             }
             let mut is_key = false;
+            let mut is_virtual = false;
+            let mut is_localized = false;
             loop {
                 if self.eat_ident("key") {
                     is_key = true;
-                } else if self.eat_ident("virtual") || self.eat_ident("localized") {
-                    continue;
+                } else if self.eat_ident("virtual") {
+                    is_virtual = true;
+                } else if self.eat_ident("localized") {
+                    is_localized = true;
                 } else {
                     break;
                 }
@@ -1665,6 +2550,8 @@ impl FileParser {
             let mut field = CdsField {
                 name,
                 is_key,
+                is_virtual,
+                is_localized,
                 annotations: anns,
                 ..CdsField::default()
             };
@@ -1702,6 +2589,15 @@ impl FileParser {
     }
 
     fn parse_field_type(&mut self, field: &mut CdsField) {
+        loop {
+            if self.eat_ident("localized") {
+                field.is_localized = true;
+            } else if self.eat_ident("virtual") {
+                field.is_virtual = true;
+            } else {
+                break;
+            }
+        }
         if self.eat_ident("Association") || self.eat_ident("Composition") {
             let prev = self.tokens[self.pos.saturating_sub(1)].kind.clone();
             field.type_name = match prev {
@@ -1747,9 +2643,21 @@ impl FileParser {
             field.is_many = true;
         }
 
+        if self.eat_ident("enum") {
+            field.type_name = "String".to_owned();
+            if self.eat_kind(&TokenKind::LBrace) {
+                field.enum_values = self.parse_enum_block();
+            }
+            return;
+        }
+
         let (tname, targs) = self.parse_simple_type();
         field.type_name = tname;
         field.type_args = targs;
+
+        if self.eat_ident("enum") && self.eat_kind(&TokenKind::LBrace) {
+            field.enum_values = self.parse_enum_block();
+        }
     }
 
     fn parse_simple_type(&mut self) -> (String, Vec<String>) {
@@ -1798,11 +2706,28 @@ impl FileParser {
         let mut base_type = String::new();
         let mut type_args = Vec::new();
         let mut fields = Vec::new();
+        let mut enum_values = BTreeMap::new();
 
         if self.eat_kind(&TokenKind::Colon) {
-            let (bt, args) = self.parse_simple_type();
-            base_type = bt;
-            type_args = args;
+            if self.eat_ident("enum") {
+                base_type = "String".to_owned();
+                if self.eat_kind(&TokenKind::LBrace) {
+                    enum_values = self.parse_enum_block();
+                }
+            } else {
+                let (bt, args) = self.parse_simple_type();
+                base_type = bt;
+                type_args = args;
+                if self.eat_ident("enum") && self.eat_kind(&TokenKind::LBrace) {
+                    enum_values = self.parse_enum_block();
+                }
+            }
+        }
+        if enum_values.is_empty() && self.eat_ident("enum") && self.eat_kind(&TokenKind::LBrace) {
+            if base_type.is_empty() {
+                base_type = "String".to_owned();
+            }
+            enum_values = self.parse_enum_block();
         }
         if self.eat_kind(&TokenKind::LBrace) {
             fields = self.parse_field_block();
@@ -1814,6 +2739,7 @@ impl FileParser {
             type_args,
             fields,
             annotations: anns,
+            enum_values,
         })
     }
 
@@ -1824,6 +2750,7 @@ impl FileParser {
 
         let mut entities = Vec::new();
         let mut actions = Vec::new();
+        let mut events = Vec::new();
 
         if self.eat_kind(&TokenKind::LBrace) {
             while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RBrace) {
@@ -1832,8 +2759,16 @@ impl FileParser {
                     break;
                 }
                 if self.eat_ident("entity") {
-                    if let Some(ent) = self.parse_entity(item_anns, true) {
+                    if let Some(ent) = self.parse_entity(item_anns, true, false) {
                         entities.push(ent);
+                    }
+                } else if self.eat_ident("view") {
+                    if let Some(ent) = self.parse_entity(item_anns, true, true) {
+                        entities.push(ent);
+                    }
+                } else if self.eat_ident("event") {
+                    if let Some(ev) = self.parse_event(item_anns, true) {
+                        events.push(ev);
                     }
                 } else if self.eat_ident("action") {
                     if let Some(act) = self.parse_action(ActionKind::Action, item_anns, false) {
@@ -1872,6 +2807,7 @@ impl FileParser {
             path,
             entities,
             actions,
+            events,
             annotations: anns,
             source_file: self.file_name.clone(),
         })
@@ -2037,6 +2973,66 @@ impl FileParser {
     }
 }
 
+/// Parse a standalone CDS/SQL expression (reused by `.hdbview`, `.hdbcalculationview`, and CQL).
+pub fn parse_cds_expr_str(src: &str) -> Option<CdsExpr> {
+    let mut parser = FileParser::new("<expr>", src);
+    parser.parse_cds_expr()
+}
+
+fn default_expr_alias(expr: &CdsExpr) -> String {
+    match expr {
+        CdsExpr::Path(parts) => {
+            if parts.len() == 1 {
+                parts[0].clone()
+            } else {
+                parts.join("_")
+            }
+        }
+        CdsExpr::Aggregate { func, arg } => match arg.as_deref() {
+            Some(a) => format!("{func}_{}", default_expr_alias(a)),
+            None => format!("{func}_all"),
+        },
+        CdsExpr::Call { name, .. } => name.clone(),
+        _ => "expr".to_owned(),
+    }
+}
+
+fn infer_expr_cds_type(expr: &CdsExpr) -> String {
+    match expr {
+        CdsExpr::Literal(Value::Bool(_)) => "Boolean".to_owned(),
+        CdsExpr::Literal(Value::Number(n)) => {
+            if n.is_i64() {
+                "Integer".to_owned()
+            } else {
+                "Decimal".to_owned()
+            }
+        }
+        CdsExpr::Literal(Value::String(_)) => "String".to_owned(),
+        CdsExpr::Aggregate { func, .. } => match func.as_str() {
+            "count" => "Integer".to_owned(),
+            _ => "Decimal".to_owned(),
+        },
+        CdsExpr::Binary { op, .. } => match op {
+            CdsBinOp::Add | CdsBinOp::Sub | CdsBinOp::Mul | CdsBinOp::Div | CdsBinOp::Mod => {
+                "Decimal".to_owned()
+            }
+            CdsBinOp::Concat => "String".to_owned(),
+            _ => "Boolean".to_owned(),
+        },
+        CdsExpr::Call { name, .. } if name.eq_ignore_ascii_case("COSINE_SIMILARITY") => {
+            "Double".to_owned()
+        }
+        CdsExpr::Case {
+            whens, else_expr, ..
+        } => whens
+            .first()
+            .map(|(_, v)| infer_expr_cds_type(v))
+            .or_else(|| else_expr.as_deref().map(infer_expr_cds_type))
+            .unwrap_or_else(|| "String".to_owned()),
+        _ => "String".to_owned(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Workspace CDS Compiler
 // ---------------------------------------------------------------------------
@@ -2095,10 +3091,19 @@ pub fn parse_cds_workspace(files: &[WorkspaceFile]) -> (CdsModel, Vec<Playground
         }
     }
 
-    // Resolve `projection on` targets in service entities
+    // Resolve `view ... as select from ...` field inheritance for top-level views
+    let base_snapshot_for_views = model.entities.clone();
+    for ent in model.entities.values_mut() {
+        resolve_view_entity_fields(ent, &base_snapshot_for_views);
+    }
+
+    // Resolve `projection on` targets and inline service views in service entities
     let base_entities = model.entities.clone();
     for svc in model.services.values_mut() {
         for ent in &mut svc.entities {
+            if ent.is_view && ent.view_def.is_some() {
+                resolve_view_entity_fields(ent, &base_entities);
+            }
             if let Some(target_ref) = &ent.projection_on {
                 let resolved_base = base_entities.get(target_ref).or_else(|| {
                     let lower = target_ref.to_ascii_lowercase();
@@ -2114,6 +3119,10 @@ pub fn parse_cds_workspace(files: &[WorkspaceFile]) -> (CdsModel, Vec<Playground
                 });
                 if let Some(base) = resolved_base {
                     ent.projection_on = Some(base.name.clone());
+                    if base.is_view && ent.view_def.is_none() {
+                        ent.is_view = true;
+                        ent.view_def = base.view_def.clone();
+                    }
                     let mut merged_anns = base.annotations.clone();
                     merged_anns.extend(ent.annotations.clone());
                     ent.annotations = merged_anns;
@@ -2129,6 +3138,16 @@ pub fn parse_cds_workspace(files: &[WorkspaceFile]) -> (CdsModel, Vec<Playground
                                 merged_fields.iter_mut().find(|f| f.name == ov.name)
                             {
                                 existing.annotations.extend(ov.annotations);
+                                if ov.is_virtual {
+                                    existing.is_virtual = true;
+                                }
+                                if ov.is_localized {
+                                    existing.is_localized = true;
+                                }
+                                if let Some(redir) = ov.redirected_to {
+                                    existing.target = Some(redir.clone());
+                                    existing.redirected_to = Some(redir);
+                                }
                                 if !ov.type_name.is_empty() {
                                     existing.type_name = ov.type_name;
                                     existing.type_args = ov.type_args;
@@ -2187,6 +3206,110 @@ pub fn parse_cds_workspace(files: &[WorkspaceFile]) -> (CdsModel, Vec<Playground
     }
 
     (model, diagnostics)
+}
+
+fn resolve_view_entity_fields(ent: &mut CdsEntity, base_entities: &BTreeMap<String, CdsEntity>) {
+    let Some(vd) = &mut ent.view_def else {
+        return;
+    };
+    let lower_src = vd.source.to_ascii_lowercase();
+    let short_src = vd
+        .source
+        .rsplit('.')
+        .next()
+        .unwrap_or(&vd.source)
+        .to_ascii_lowercase();
+    let base = base_entities.get(&vd.source).or_else(|| {
+        base_entities.values().find(|b| {
+            b.name.to_ascii_lowercase() == lower_src
+                || b.short_name.to_ascii_lowercase() == short_src
+        })
+    });
+    let Some(base) = base else {
+        return;
+    };
+    vd.source = base.name.clone();
+
+    let mut resolved_fields = Vec::new();
+    if vd.select_all {
+        for bf in &base.fields {
+            if !vd
+                .excluding
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(&bf.name))
+            {
+                resolved_fields.push(bf.clone());
+            }
+        }
+    }
+
+    for col in &vd.columns {
+        let mut cf = CdsField {
+            name: col.alias.clone(),
+            is_key: col.is_key,
+            type_name: infer_expr_cds_type(&col.expr),
+            ..CdsField::default()
+        };
+        if let CdsExpr::Path(parts) = &col.expr {
+            if parts.len() == 1
+                && let Some(bf) = base
+                    .fields
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case(&parts[0]))
+            {
+                cf.type_name = bf.type_name.clone();
+                cf.type_args = bf.type_args.clone();
+                cf.is_key = cf.is_key || bf.is_key;
+                cf.target = bf.target.clone();
+                cf.is_many = bf.is_many;
+            } else if parts.len() >= 2
+                && let Some(assoc) = base
+                    .fields
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case(&parts[0]))
+                && let Some(tgt_name) = &assoc.target
+            {
+                let tshort = tgt_name
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(tgt_name)
+                    .to_ascii_lowercase();
+                if let Some(tgt_ent) = base_entities.get(tgt_name).or_else(|| {
+                    base_entities
+                        .values()
+                        .find(|b| b.short_name.to_ascii_lowercase() == tshort)
+                }) && let Some(tf) = tgt_ent
+                    .fields
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case(&parts[1]))
+                {
+                    cf.type_name = tf.type_name.clone();
+                    cf.type_args = tf.type_args.clone();
+                }
+            }
+        }
+        if let Some(existing) = resolved_fields
+            .iter_mut()
+            .find(|f| f.name.eq_ignore_ascii_case(&cf.name))
+        {
+            *existing = cf;
+        } else {
+            resolved_fields.push(cf);
+        }
+    }
+
+    for mf in &vd.mixin_fields {
+        if !resolved_fields
+            .iter()
+            .any(|f| f.name.eq_ignore_ascii_case(&mf.name))
+        {
+            resolved_fields.push(mf.clone());
+        }
+    }
+
+    if !resolved_fields.is_empty() {
+        ent.fields = resolved_fields;
+    }
 }
 
 fn register_common_aspects(model: &mut CdsModel) {

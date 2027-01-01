@@ -1,13 +1,20 @@
 //! Built-in SAP educational mock shims for pure-Rust offline WASM execution:
-//! - `hdbcli` / `hdbcli.dbapi`
-//! - `hana_ml` / `hana_ml.dataframe`
-//! - `gen_ai_hub` (`gen_ai_hub.proxy.native.openai`, `gen_ai_hub.proxy.langchain.openai`)
+//! - `hdbcli` / `hdbcli.dbapi` (with SAP HANA Cloud Vector Engine + Knowledge Graph Engine)
+//! - `hana_ml` (`dataframe`, `visualizers.unified_report`, `algorithms.pal.{partition,trees}`)
+//! - `pandas` & `numpy`
+//! - `gen_ai_hub` (`proxy.native.openai`, `proxy.langchain.openai`, `orchestration`)
+//! - `langchain.text_splitter` / `langchain_text_splitters`, `crewai`, `langgraph.graph`, `litellm`
+//! - `sap_rpt_1` / `sap.ai.rpt1`, `a2a`
 //! - `ai_core_sdk` / `ai_core_sdk.ai_core_v2_client`
 //! - `cfenv`
 //! - `sap.cf_logging` / `sap.cf_logging.cf_logging`
 //! - `requests` (dispatches via `VirtualMeshHandler`)
 
+use crate::agents_shims;
 use crate::hana_sql::{HanaDatabase, SqlValue};
+use crate::ml_algorithms::{
+    self, DfData, HanaDfSpec, make_dataframe_class, make_dataframe_instance,
+};
 use crate::value::{PyClass, PyException, PyInstance, PyModule, PyValue, dict_get, dict_set};
 use crate::vm::Vm;
 use sap_playground_core::{
@@ -18,17 +25,55 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 pub fn load_sap_shim_module(vm: &Vm<'_>, name: &str) -> Option<PyValue> {
+    if name.starts_with("gen_ai_hub.orchestration") {
+        let mods = agents_shims::build_gen_ai_hub_orchestration_modules();
+        if let Some(m) = mods.get(name) {
+            return Some(m.clone());
+        }
+    }
     match name {
         "hdbcli" => Some(build_hdbcli_root(Rc::clone(&vm.hana))),
         "hdbcli.dbapi" => Some(build_hdbcli_dbapi(Rc::clone(&vm.hana))),
         "hana_ml" => Some(build_hana_ml_root(Rc::clone(&vm.hana))),
         "hana_ml.dataframe" => Some(build_hana_ml_dataframe(Rc::clone(&vm.hana))),
+        "hana_ml.visualizers" => Some(ml_algorithms::build_hana_ml_visualizers_pkg()),
+        "hana_ml.visualizers.unified_report" => Some(ml_algorithms::build_unified_report_module()),
+        "hana_ml.algorithms" => Some(ml_algorithms::build_hana_ml_algorithms_pkg()),
+        "hana_ml.algorithms.pal" => Some(ml_algorithms::build_hana_ml_pal_pkg()),
+        "hana_ml.algorithms.pal.partition" => Some(ml_algorithms::build_pal_partition_module()),
+        "hana_ml.algorithms.pal.trees" => Some(ml_algorithms::build_pal_trees_module()),
+        "pandas" => Some(ml_algorithms::build_pandas_module()),
+        "numpy" => Some(ml_algorithms::build_numpy_module()),
+        "numpy.linalg" => {
+            if let PyValue::Module(np) = ml_algorithms::build_numpy_module() {
+                np.borrow().attrs.get("linalg").cloned()
+            } else {
+                None
+            }
+        }
         "gen_ai_hub" => Some(build_gen_ai_hub_root()),
         "gen_ai_hub.proxy" => Some(build_gen_ai_hub_proxy()),
         "gen_ai_hub.proxy.native" => Some(build_gen_ai_hub_proxy_native()),
         "gen_ai_hub.proxy.native.openai" => Some(build_gen_ai_hub_native_openai()),
         "gen_ai_hub.proxy.langchain" => Some(build_gen_ai_hub_proxy_langchain()),
         "gen_ai_hub.proxy.langchain.openai" => Some(build_gen_ai_hub_langchain_openai()),
+        "langchain" => Some(agents_shims::build_langchain_root()),
+        "langchain.text_splitter" => Some(agents_shims::build_text_splitter_module(
+            "langchain.text_splitter",
+        )),
+        "langchain_text_splitters" => Some(agents_shims::build_text_splitter_module(
+            "langchain_text_splitters",
+        )),
+        "crewai" => Some(agents_shims::build_crewai_module()),
+        "crewai.tools" => Some(agents_shims::build_crewai_tools_module()),
+        "langgraph" => Some(agents_shims::build_langgraph_root()),
+        "langgraph.graph" => Some(agents_shims::build_langgraph_graph_module()),
+        "litellm" => Some(agents_shims::build_litellm_module()),
+        "sap_rpt_1" => Some(agents_shims::build_sap_rpt_1_module("sap_rpt_1")),
+        "sap.ai" => Some(agents_shims::build_sap_ai_pkg()),
+        "sap.ai.rpt1" => Some(agents_shims::build_sap_rpt_1_module("sap.ai.rpt1")),
+        "a2a" => Some(agents_shims::build_a2a_module("a2a")),
+        "a2a.types" => Some(agents_shims::build_a2a_module("a2a.types")),
         "ai_core_sdk" => Some(build_ai_core_sdk_root()),
         "ai_core_sdk.ai_core_v2_client" => Some(build_ai_core_v2_client_module()),
         "cfenv" => Some(build_cfenv_module(Rc::clone(&vm.env_vars))),
@@ -427,314 +472,6 @@ fn build_hdbcli_root(db: Rc<RefCell<HanaDatabase>>) -> PyValue {
 
 // ==================== hana_ml / hana_ml.dataframe ====================
 
-#[derive(Clone)]
-struct HanaDfSpec {
-    db: Rc<RefCell<HanaDatabase>>,
-    base_table: Option<String>,
-    base_sql: Option<String>,
-    select_cols: Option<Vec<String>>,
-    filters: Vec<String>,
-    order_by: Vec<(String, bool)>,
-    limit: Option<usize>,
-}
-
-impl HanaDfSpec {
-    fn build_sql(&self) -> String {
-        if let Some(raw_sql) = &self.base_sql
-            && self.select_cols.is_none()
-            && self.filters.is_empty()
-            && self.order_by.is_empty()
-            && self.limit.is_none()
-        {
-            return raw_sql.clone();
-        }
-        let cols = match &self.select_cols {
-            Some(c) if !c.is_empty() => c
-                .iter()
-                .map(|x| format!("\"{}\"", x.trim().trim_matches('"')))
-                .collect::<Vec<_>>()
-                .join(", "),
-            _ => "*".to_owned(),
-        };
-        let from_part = match &self.base_table {
-            Some(t) => format!("\"{}\"", t.trim().trim_matches('"')),
-            None => {
-                return self
-                    .base_sql
-                    .clone()
-                    .unwrap_or_else(|| "SELECT 1".to_owned());
-            }
-        };
-        let mut sql = format!("SELECT {cols} FROM {from_part}");
-        if !self.filters.is_empty() {
-            let cond = self
-                .filters
-                .iter()
-                .map(|f| format!("({f})"))
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            sql.push_str(&format!(" WHERE {cond}"));
-        }
-        if !self.order_by.is_empty() {
-            let ob = self
-                .order_by
-                .iter()
-                .map(|(col, desc)| {
-                    if *desc {
-                        format!("\"{col}\" DESC")
-                    } else {
-                        format!("\"{col}\" ASC")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            sql.push_str(&format!(" ORDER BY {ob}"));
-        }
-        if let Some(lim) = self.limit {
-            sql.push_str(&format!(" LIMIT {lim}"));
-        }
-        sql
-    }
-}
-
-struct CollectedDfData {
-    columns: Vec<String>,
-    rows: Vec<Vec<PyValue>>,
-}
-
-impl CollectedDfData {
-    fn row_to_dict(&self, row_idx: usize) -> PyValue {
-        let mut entries = Vec::with_capacity(self.columns.len());
-        for (c_idx, col) in self.columns.iter().enumerate() {
-            let val = self.rows[row_idx]
-                .get(c_idx)
-                .cloned()
-                .unwrap_or(PyValue::None);
-            entries.push((PyValue::Str(col.clone()), val));
-        }
-        PyValue::dict(entries)
-    }
-
-    fn format_table(&self) -> String {
-        if self.columns.is_empty() {
-            return "Empty DataFrame".to_owned();
-        }
-        let mut widths: Vec<usize> = self.columns.iter().map(|c| c.len()).collect();
-        let str_rows: Vec<Vec<String>> = self
-            .rows
-            .iter()
-            .map(|r| {
-                r.iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        let s = v.to_str_basic();
-                        if i < widths.len() && s.len() > widths[i] {
-                            widths[i] = s.len().min(48);
-                        }
-                        s
-                    })
-                    .collect()
-            })
-            .collect();
-
-        let header = self
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| format!("{:width$}", c, width = widths[i]))
-            .collect::<Vec<_>>()
-            .join(" | ");
-        let sep = widths
-            .iter()
-            .map(|w| "-".repeat(*w))
-            .collect::<Vec<_>>()
-            .join("-+-");
-        let mut lines = vec![header, sep];
-        for r in str_rows {
-            let line = r
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    let w = widths.get(i).copied().unwrap_or(s.len());
-                    format!("{s:width$}", width = w)
-                })
-                .collect::<Vec<_>>()
-                .join(" | ");
-            lines.push(line);
-        }
-        lines.join("\n")
-    }
-}
-
-fn make_collected_df_class() -> Rc<PyClass> {
-    let cls = PyClass::new("PandasDataFrame", Vec::new());
-    {
-        let cls_head = Rc::clone(&cls);
-        let mut attrs = cls.attrs.borrow_mut();
-
-        attrs.insert(
-            "__len__".to_owned(),
-            PyValue::native_fn("DataFrame.__len__", |_, args, _| {
-                let Some(PyValue::Instance(i)) = args.first() else {
-                    return Ok(PyValue::Int(0));
-                };
-                let drc = i.borrow().native_data.clone().unwrap();
-                let g = drc.borrow();
-                let data = g.downcast_ref::<CollectedDfData>().unwrap();
-                Ok(PyValue::Int(data.rows.len() as i64))
-            }),
-        );
-
-        attrs.insert(
-            "__str__".to_owned(),
-            PyValue::native_fn("DataFrame.__str__", |_, args, _| {
-                let Some(PyValue::Instance(i)) = args.first() else {
-                    return Ok(PyValue::Str("DataFrame()".to_owned()));
-                };
-                let drc = i.borrow().native_data.clone().unwrap();
-                let g = drc.borrow();
-                let data = g.downcast_ref::<CollectedDfData>().unwrap();
-                Ok(PyValue::Str(data.format_table()))
-            }),
-        );
-
-        attrs.insert(
-            "__repr__".to_owned(),
-            PyValue::native_fn("DataFrame.__repr__", |_, args, _| {
-                let Some(PyValue::Instance(i)) = args.first() else {
-                    return Ok(PyValue::Str("DataFrame()".to_owned()));
-                };
-                let drc = i.borrow().native_data.clone().unwrap();
-                let g = drc.borrow();
-                let data = g.downcast_ref::<CollectedDfData>().unwrap();
-                Ok(PyValue::Str(data.format_table()))
-            }),
-        );
-
-        attrs.insert(
-            "__getitem__".to_owned(),
-            PyValue::native_fn("DataFrame.__getitem__", |_, args, _| {
-                let (Some(PyValue::Instance(i)), Some(idx)) = (args.first(), args.get(1)) else {
-                    return Err(PyException::new("TypeError", "DataFrame.__getitem__"));
-                };
-                let drc = i.borrow().native_data.clone().unwrap();
-                let g = drc.borrow();
-                let data = g.downcast_ref::<CollectedDfData>().unwrap();
-                match idx {
-                    PyValue::Str(col_name) => {
-                        let col_idx = data
-                            .columns
-                            .iter()
-                            .position(|c| c.eq_ignore_ascii_case(col_name))
-                            .ok_or_else(|| PyException::new("KeyError", format!("'{col_name}'")))?;
-                        let vals: Vec<PyValue> = data
-                            .rows
-                            .iter()
-                            .map(|r| r.get(col_idx).cloned().unwrap_or(PyValue::None))
-                            .collect();
-                        Ok(PyValue::list(vals))
-                    }
-                    other => {
-                        let n = other.as_int().ok_or_else(|| {
-                            PyException::new("TypeError", "DataFrame index must be int or str")
-                        })?;
-                        let len = data.rows.len() as i64;
-                        let pos = if n < 0 { len + n } else { n };
-                        if pos < 0 || pos >= len {
-                            return Err(PyException::new(
-                                "IndexError",
-                                "DataFrame row index out of range",
-                            ));
-                        }
-                        Ok(data.row_to_dict(pos as usize))
-                    }
-                }
-            }),
-        );
-
-        attrs.insert(
-            "__iter__".to_owned(),
-            PyValue::native_fn("DataFrame.__iter__", |_, args, _| {
-                let Some(PyValue::Instance(i)) = args.first() else {
-                    return Ok(PyValue::list(Vec::new()));
-                };
-                let drc = i.borrow().native_data.clone().unwrap();
-                let g = drc.borrow();
-                let data = g.downcast_ref::<CollectedDfData>().unwrap();
-                let rows: Vec<PyValue> =
-                    (0..data.rows.len()).map(|r| data.row_to_dict(r)).collect();
-                Ok(PyValue::list(rows))
-            }),
-        );
-
-        attrs.insert(
-            "to_dict".to_owned(),
-            PyValue::native_fn("DataFrame.to_dict", |_, args, kwargs| {
-                let Some(PyValue::Instance(i)) = args.first() else {
-                    return Ok(PyValue::list(Vec::new()));
-                };
-                let orient = args
-                    .get(1)
-                    .or_else(|| kwargs.get("orient"))
-                    .map(|v| v.to_str_basic())
-                    .unwrap_or_else(|| "records".to_owned());
-                let drc = i.borrow().native_data.clone().unwrap();
-                let g = drc.borrow();
-                let data = g.downcast_ref::<CollectedDfData>().unwrap();
-                if orient == "list" {
-                    let mut entries = Vec::new();
-                    for (ci, col) in data.columns.iter().enumerate() {
-                        let vals: Vec<PyValue> = data
-                            .rows
-                            .iter()
-                            .map(|r| r.get(ci).cloned().unwrap_or(PyValue::None))
-                            .collect();
-                        entries.push((PyValue::Str(col.clone()), PyValue::list(vals)));
-                    }
-                    Ok(PyValue::dict(entries))
-                } else {
-                    let rows: Vec<PyValue> =
-                        (0..data.rows.len()).map(|r| data.row_to_dict(r)).collect();
-                    Ok(PyValue::list(rows))
-                }
-            }),
-        );
-
-        attrs.insert(
-            "head".to_owned(),
-            PyValue::native_fn("DataFrame.head", move |_, args, _| {
-                let Some(PyValue::Instance(i)) = args.first() else {
-                    return Err(PyException::new("TypeError", "expected DataFrame"));
-                };
-                let n = args.get(1).and_then(|v| v.as_int()).unwrap_or(5).max(0) as usize;
-                let drc = i.borrow().native_data.clone().unwrap();
-                let g = drc.borrow();
-                let data = g.downcast_ref::<CollectedDfData>().unwrap();
-                let sub = CollectedDfData {
-                    columns: data.columns.clone(),
-                    rows: data.rows.iter().take(n).cloned().collect(),
-                };
-                Ok(make_collected_df_instance(Rc::clone(&cls_head), sub))
-            }),
-        );
-    }
-    cls
-}
-
-fn make_collected_df_instance(cls: Rc<PyClass>, data: CollectedDfData) -> PyValue {
-    let cols_py = PyValue::list(data.columns.iter().cloned().map(PyValue::Str).collect());
-    let shape_py = PyValue::Tuple(vec![
-        PyValue::Int(data.rows.len() as i64),
-        PyValue::Int(data.columns.len() as i64),
-    ]);
-    let inst = PyInstance::with_native(cls, Rc::new(RefCell::new(data)));
-    if let PyValue::Instance(i) = &inst {
-        i.borrow_mut().attrs.insert("columns".to_owned(), cols_py);
-        i.borrow_mut().attrs.insert("shape".to_owned(), shape_py);
-    }
-    inst
-}
-
 fn make_hana_df_class(collected_cls: Rc<PyClass>) -> Rc<PyClass> {
     let cls = PyClass::new("DataFrame", Vec::new());
     {
@@ -870,22 +607,8 @@ fn make_hana_df_class(collected_cls: Rc<PyClass>) -> Rc<PyClass> {
             "collect".to_owned(),
             PyValue::native_fn("hana_ml.DataFrame.collect", move |_, args, _| {
                 let spec = extract_df_spec(&args)?;
-                let sql = spec.build_sql();
-                let res = spec
-                    .db
-                    .borrow_mut()
-                    .execute(&sql, &[])
-                    .map_err(|e| PyException::new("RuntimeError", e))?;
-                let rows: Vec<Vec<PyValue>> = res
-                    .rows
-                    .iter()
-                    .map(|r| r.iter().map(PyValue::from_sql).collect())
-                    .collect();
-                let collected = CollectedDfData {
-                    columns: res.columns,
-                    rows,
-                };
-                Ok(make_collected_df_instance(
+                let collected: DfData = spec.collect_df_data()?;
+                Ok(make_dataframe_instance(
                     Rc::clone(&collected_cls),
                     collected,
                 ))
@@ -908,7 +631,7 @@ fn extract_df_spec(args: &[PyValue]) -> Result<HanaDfSpec, PyException> {
 }
 
 fn build_hana_ml_dataframe(db: Rc<RefCell<HanaDatabase>>) -> PyValue {
-    let collected_cls = make_collected_df_class();
+    let collected_cls = make_dataframe_class();
     let df_cls = make_hana_df_class(collected_cls);
     let cc_cls = PyClass::new("ConnectionContext", Vec::new());
     {
@@ -1037,9 +760,19 @@ fn build_hana_ml_dataframe(db: Rc<RefCell<HanaDatabase>>) -> PyValue {
 
 fn build_hana_ml_root(db: Rc<RefCell<HanaDatabase>>) -> PyValue {
     let m = PyModule::new("hana_ml");
-    m.borrow_mut()
-        .attrs
-        .insert("dataframe".to_owned(), build_hana_ml_dataframe(db));
+    {
+        let mut a = m.borrow_mut();
+        a.attrs
+            .insert("dataframe".to_owned(), build_hana_ml_dataframe(db));
+        a.attrs.insert(
+            "visualizers".to_owned(),
+            ml_algorithms::build_hana_ml_visualizers_pkg(),
+        );
+        a.attrs.insert(
+            "algorithms".to_owned(),
+            ml_algorithms::build_hana_ml_algorithms_pkg(),
+        );
+    }
     PyValue::Module(m)
 }
 
@@ -1420,9 +1153,14 @@ fn build_gen_ai_hub_proxy() -> PyValue {
 
 fn build_gen_ai_hub_root() -> PyValue {
     let m = PyModule::new("gen_ai_hub");
-    m.borrow_mut()
-        .attrs
-        .insert("proxy".to_owned(), build_gen_ai_hub_proxy());
+    let orch_mods = agents_shims::build_gen_ai_hub_orchestration_modules();
+    {
+        let mut a = m.borrow_mut();
+        a.attrs.insert("proxy".to_owned(), build_gen_ai_hub_proxy());
+        if let Some(orch) = orch_mods.get("gen_ai_hub.orchestration") {
+            a.attrs.insert("orchestration".to_owned(), orch.clone());
+        }
+    }
     PyValue::Module(m)
 }
 
@@ -1963,9 +1701,13 @@ fn build_sap_cf_logging_pkg() -> PyValue {
 
 fn build_sap_root() -> PyValue {
     let m = PyModule::new("sap");
-    m.borrow_mut()
-        .attrs
-        .insert("cf_logging".to_owned(), build_sap_cf_logging_pkg());
+    {
+        let mut a = m.borrow_mut();
+        a.attrs
+            .insert("cf_logging".to_owned(), build_sap_cf_logging_pkg());
+        a.attrs
+            .insert("ai".to_owned(), agents_shims::build_sap_ai_pkg());
+    }
     PyValue::Module(m)
 }
 

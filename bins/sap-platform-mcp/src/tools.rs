@@ -3,12 +3,20 @@
 
 use std::collections::BTreeMap;
 
-use sap_cap_playground::{compile_cap_workspace, run_cap_request};
-use sap_platform_mesh::run_mesh_request;
-use sap_platform_sim::{RouteEvalInput, parse_and_analyze_mta, run_platform_sim};
+use sap_cap_playground::{
+    compile_cap_workspace, import_external_service, run_cap_request, run_cap_tests,
+};
+use sap_platform_mesh::{
+    EventPipelineInput, run_event_mesh_pipeline, run_mcp_gateway, run_mesh_request,
+};
+use sap_platform_sim::{RouteEvalInput, parse_and_analyze_mta, run_cli_session, run_platform_sim};
 use sap_platform_wasm::get_starter_templates_json;
-use sap_playground_core::{DiagnosticSeverity, RuntimeContext, VirtualHttpRequest, WorkspaceFile};
-use sap_python_playground::{check_python_workspace, run_python_workspace};
+use sap_playground_core::{
+    DiagnosticSeverity, NotebookCellInput, RuntimeContext, VirtualHttpRequest, WorkspaceFile,
+};
+use sap_python_playground::{
+    check_python_workspace, parse_ipynb, run_python_notebook, run_python_workspace,
+};
 use serde_json::{Value, json};
 
 use crate::protocol::{ToolDefinition, tool_error, tool_result_json};
@@ -55,7 +63,7 @@ fn runtime_context_schema() -> Value {
     })
 }
 
-/// Return all 10 Model Context Protocol tool definitions exposed by `sap-platform-mcp`.
+/// Return all 16 Model Context Protocol tool definitions exposed by `sap-platform-mcp`.
 #[must_use]
 pub fn list_tools() -> Vec<ToolDefinition> {
     vec![
@@ -313,6 +321,176 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 }
             }),
         ),
+        ToolDefinition::new(
+            "cap_run_tests",
+            "Execute a CAP cds.test() JavaScript test suite (describe/it/expect/node:assert) against a compiled CAP CDS workspace on SAP Business AI Platform.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "files": workspace_files_schema("CAP workspace files including test/*.test.js."),
+                    "testFile": {
+                        "type": "string",
+                        "description": "Optional relative test file path (auto-detects first test/*.test.js if omitted)."
+                    },
+                    "user": { "type": "string" },
+                    "roles": { "type": "array", "items": { "type": "string" } },
+                    "scopes": { "type": "array", "items": { "type": "string" } },
+                    "maxFuel": { "type": "integer", "minimum": 1000, "maximum": 1000000 },
+                    "context": runtime_context_schema()
+                },
+                "required": ["files"]
+            }),
+        ),
+        ToolDefinition::new(
+            "cap_import_external",
+            "Convert an external OData V2/V4 EDMX XML or OpenAPI 3.x JSON specification into a clean CAP CDS external service definition (srv/external/<Name>.cds).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "fileName": {
+                        "type": "string",
+                        "description": "Source specification filename (e.g. API_BUSINESS_PARTNER.edmx or partner-orders.json)."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "UTF-8 EDMX XML or OpenAPI 3.x JSON content."
+                    }
+                },
+                "required": ["fileName", "content"]
+            }),
+        ),
+        ToolDefinition::new(
+            "python_run_notebook",
+            "Execute a stateful Jupyter-style Python 3 notebook (SPARQL 1.1 Knowledge Graph, SAP HANA Cloud Vector Engine, hana_ml PAL & UnifiedReport, CrewAI, LangGraph, SAP RPT-1, A2A) returning per-cell stdout, tables, and SVG-ready charts.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "files": workspace_files_schema("Optional supporting workspace files or a .ipynb notebook file."),
+                    "cells": {
+                        "type": "array",
+                        "description": "Ordered notebook cells ({ id, kind: 'code'|'markdown', source }). Omit if passing `ipynb` or a .ipynb file in `files`.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "kind": { "type": "string", "enum": ["code", "markdown"] },
+                                "source": { "type": "string" }
+                            },
+                            "required": ["id", "kind", "source"]
+                        }
+                    },
+                    "ipynb": {
+                        "type": "string",
+                        "description": "Optional nbformat v4 .ipynb JSON string."
+                    },
+                    "runUpToIndex": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional inclusive 0-based cell index ceiling."
+                    },
+                    "vcapServices": { "type": "object" },
+                    "user": { "type": "string" },
+                    "roles": { "type": "array", "items": { "type": "string" } },
+                    "scopes": { "type": "array", "items": { "type": "string" } },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "maxFuel": { "type": "integer", "minimum": 1000, "maximum": 1000000 },
+                    "context": runtime_context_schema()
+                }
+            }),
+        ),
+        ToolDefinition::new(
+            "platform_cli_session",
+            "Run a stateful interactive CLI session (btp --format json | jq, cf, mbt, SAP Cloud Management service on SAP platform CIS curl, Kyma runtime on SAP platform kubectl, SAP Integration Suite, advanced event mesh aem, and hana-cli) with Tab auto-completion.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "files": workspace_files_schema("Optional workspace files (mta.yaml, kyma-agent.yaml, destinations.json, etc.)."),
+                    "history": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Prior terminal commands replayed to restore session state."
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "Current command line to execute (supports pipes '|' and '&&' chaining)."
+                    },
+                    "completePrefix": {
+                        "type": "string",
+                        "description": "Optional command prefix for Tab auto-completion suggestions."
+                    },
+                    "user": { "type": "string" },
+                    "roles": { "type": "array", "items": { "type": "string" } },
+                    "scopes": { "type": "array", "items": { "type": "string" } },
+                    "context": runtime_context_schema()
+                }
+            }),
+        ),
+        ToolDefinition::new(
+            "platform_mcp_gateway",
+            "Simulate a Model Context Protocol (MCP) Gateway exposing workspace CAP CDS OData V4 services as MCP tools (tools/list and tools/call) across the Virtual SAP Business AI Platform Mesh.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "files": workspace_files_schema("CAP CDS workspace files (*.cds, *.js, *.csv, optional xs-security.json / xs-app.json)."),
+                    "method": {
+                        "type": "string",
+                        "enum": ["tools/list", "tools/call"],
+                        "default": "tools/list",
+                        "description": "MCP Gateway method to invoke."
+                    },
+                    "toolName": {
+                        "type": "string",
+                        "description": "Synthesized MCP tool name for tools/call (e.g. list_Books, get_Books, create_Books, submitOrder)."
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "Tool invocation arguments for tools/call."
+                    },
+                    "persona": {
+                        "type": "string",
+                        "description": "Optional simulated OAuth 2.0 service on SAP platform persona."
+                    },
+                    "user": { "type": "string" },
+                    "roles": { "type": "array", "items": { "type": "string" } },
+                    "scopes": { "type": "array", "items": { "type": "string" } },
+                    "maxFuel": { "type": "integer", "minimum": 1000, "maximum": 1000000 },
+                    "context": runtime_context_schema()
+                },
+                "required": ["files"]
+            }),
+        ),
+        ToolDefinition::new(
+            "platform_event_mesh_pipeline",
+            "Publish a CloudEvent v1.0 through SAP Integration Suite, advanced event mesh, execute matching Python workspace subscribers (with EVENT_JSON), and optionally run a follow-up RAG query against the same stateful SAP HANA Cloud Vector Engine database.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "files": workspace_files_schema("Workspace files including Python subscriber (.py) and optional event-mesh.json."),
+                    "event": {
+                        "type": "object",
+                        "description": "CloudEvent payload to publish.",
+                        "properties": {
+                            "topic": { "type": "string", "description": "Hierarchical Event Mesh topic (e.g. sap/s4/order/created)." },
+                            "eventType": { "type": "string", "description": "Optional CloudEvents type." },
+                            "source": { "type": "string", "description": "Optional CloudEvents source." },
+                            "data": { "description": "Event data payload (JSON object/value)." }
+                        },
+                        "required": ["topic", "data"]
+                    },
+                    "queryAfter": {
+                        "type": "string",
+                        "description": "Optional RAG question executed immediately after subscriber ingestion in the same stateful SAP HANA Cloud Vector Engine session."
+                    },
+                    "user": { "type": "string" },
+                    "roles": { "type": "array", "items": { "type": "string" } },
+                    "scopes": { "type": "array", "items": { "type": "string" } },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "maxFuel": { "type": "integer", "minimum": 1000, "maximum": 1000000 },
+                    "context": runtime_context_schema()
+                },
+                "required": ["event"]
+            }),
+        ),
     ]
 }
 
@@ -323,13 +501,19 @@ pub fn dispatch_tool(name: &str, args: &Value) -> Value {
         "cap_compile_cds" => handle_cap_compile_cds(args),
         "cap_odata_request" => handle_cap_odata_request(args),
         "cap_check_workspace" => handle_cap_check_workspace(args),
+        "cap_run_tests" => handle_cap_run_tests(args),
+        "cap_import_external" => handle_cap_import_external(args),
         "python_run_workspace" => handle_python_run_workspace(args),
         "python_check_workspace" => handle_python_check_workspace(args),
+        "python_run_notebook" => handle_python_run_notebook(args),
         "platform_sim_run_cli" => handle_platform_sim_run_cli(args),
         "platform_sim_eval_route" => handle_platform_sim_eval_route(args),
         "platform_sim_lint_mta" => handle_platform_sim_lint_mta(args),
         "platform_mesh_request" => handle_platform_mesh_request(args),
         "platform_list_starters" => handle_platform_list_starters(args),
+        "platform_cli_session" => handle_platform_cli_session(args),
+        "platform_mcp_gateway" => handle_platform_mcp_gateway(args),
+        "platform_event_mesh_pipeline" => handle_platform_event_mesh_pipeline(args),
         other => tool_error(format!(
             "Unknown tool '{other}' on MCP server for SAP platform"
         )),
@@ -644,6 +828,175 @@ fn handle_platform_list_starters(args: &Value) -> Value {
         "count": filtered.len(),
         "starters": filtered,
     }))
+}
+
+fn handle_cap_run_tests(args: &Value) -> Value {
+    let files = match parse_required_files(args) {
+        Ok(f) => f,
+        Err(msg) => return tool_error(msg),
+    };
+    let test_file = args
+        .get("testFile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let ctx = parse_runtime_context(args);
+    let result = run_cap_tests(&files, test_file, &ctx, None);
+    match serde_json::to_value(&result) {
+        Ok(val) => tool_result_json(&val),
+        Err(err) => tool_error(format!("Failed to serialize CAP test suite result: {err}")),
+    }
+}
+
+fn handle_cap_import_external(args: &Value) -> Value {
+    let Some(file_name) = args
+        .get("fileName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return tool_error("cap_import_external requires a non-empty 'fileName' string");
+    };
+    let Some(content) = args.get("content").and_then(Value::as_str) else {
+        return tool_error("cap_import_external requires a 'content' string");
+    };
+    let result = import_external_service(file_name, content);
+    match serde_json::to_value(&result) {
+        Ok(val) => tool_result_json(&val),
+        Err(err) => tool_error(format!("Failed to serialize CAP import result: {err}")),
+    }
+}
+
+fn handle_python_run_notebook(args: &Value) -> Value {
+    let files = match parse_optional_files(args) {
+        Ok(f) => f,
+        Err(msg) => return tool_error(msg),
+    };
+    let cells: Vec<NotebookCellInput> =
+        if let Some(val) = args.get("cells").filter(|v| !v.is_null()) {
+            match serde_json::from_value(val.clone()) {
+                Ok(c) => c,
+                Err(e) => return tool_error(format!("Invalid 'cells' array: {e}")),
+            }
+        } else if let Some(raw_ipynb) = args.get("ipynb").and_then(Value::as_str) {
+            match parse_ipynb(raw_ipynb) {
+                Ok(c) => c,
+                Err(e) => return tool_error(e),
+            }
+        } else if let Some(nb_file) = files
+            .iter()
+            .find(|f| f.name.to_ascii_lowercase().ends_with(".ipynb"))
+        {
+            match parse_ipynb(&nb_file.content) {
+                Ok(c) => c,
+                Err(e) => return tool_error(e),
+            }
+        } else {
+            return tool_error(
+                "python_run_notebook requires 'cells', 'ipynb', or a '.ipynb' file in 'files'",
+            );
+        };
+
+    let run_up_to = args
+        .get("runUpToIndex")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let vcap_services = args.get("vcapServices").filter(|v| !v.is_null());
+    let ctx = parse_runtime_context(args);
+    let result = run_python_notebook(&files, &cells, run_up_to, &ctx, vcap_services, None);
+    match serde_json::to_value(&result) {
+        Ok(val) => tool_result_json(&val),
+        Err(err) => tool_error(format!("Failed to serialize Python notebook result: {err}")),
+    }
+}
+
+fn handle_platform_cli_session(args: &Value) -> Value {
+    let files = match parse_optional_files(args) {
+        Ok(f) => f,
+        Err(msg) => return tool_error(msg),
+    };
+    let history: Vec<String> = match args.get("history").filter(|v| !v.is_null()) {
+        Some(v) => match serde_json::from_value(v.clone()) {
+            Ok(h) => h,
+            Err(e) => return tool_error(format!("Invalid 'history' array: {e}")),
+        },
+        None => Vec::new(),
+    };
+    let command = args
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let complete_prefix = args
+        .get("completePrefix")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let ctx = parse_runtime_context(args);
+
+    let result = run_cli_session(&files, &history, command, complete_prefix, &ctx);
+    match serde_json::to_value(&result) {
+        Ok(val) => tool_result_json(&val),
+        Err(err) => tool_error(format!("Failed to serialize CLI session result: {err}")),
+    }
+}
+
+fn handle_platform_mcp_gateway(args: &Value) -> Value {
+    let files = match parse_required_files(args) {
+        Ok(f) => f,
+        Err(msg) => return tool_error(msg),
+    };
+    let method = args
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tools/list");
+    let tool_name = args
+        .get("toolName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let arguments = args.get("arguments").filter(|v| !v.is_null());
+    let persona = args
+        .get("persona")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ctx = parse_runtime_context(args);
+
+    let result = run_mcp_gateway(&files, method, tool_name, arguments, persona, &ctx);
+    match serde_json::to_value(&result) {
+        Ok(val) => tool_result_json(&val),
+        Err(err) => tool_error(format!("Failed to serialize MCP Gateway result: {err}")),
+    }
+}
+
+fn handle_platform_event_mesh_pipeline(args: &Value) -> Value {
+    let files = match parse_optional_files(args) {
+        Ok(f) => f,
+        Err(msg) => return tool_error(msg),
+    };
+    let Some(ev_val) = args.get("event").filter(|v| !v.is_null()) else {
+        return tool_error("platform_event_mesh_pipeline requires an 'event' object");
+    };
+    let event: EventPipelineInput = match serde_json::from_value(ev_val.clone()) {
+        Ok(e) => e,
+        Err(err) => return tool_error(format!("Invalid 'event' object: {err}")),
+    };
+    let query_after = args
+        .get("queryAfter")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ctx = parse_runtime_context(args);
+
+    let result = run_event_mesh_pipeline(&files, event, query_after, &ctx);
+    match serde_json::to_value(&result) {
+        Ok(val) => tool_result_json(&val),
+        Err(err) => tool_error(format!(
+            "Failed to serialize Event Mesh pipeline result: {err}"
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------

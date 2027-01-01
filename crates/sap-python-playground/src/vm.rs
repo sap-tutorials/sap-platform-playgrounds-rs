@@ -1,6 +1,7 @@
 //! Deterministic, fuel-capped pure-Rust Python 3 AST interpreter.
 
 use crate::hana_sql::HanaDatabase;
+use crate::ml_algorithms;
 use crate::parser::{
     BinOp, BoolOp, CallArg, CmpOp, Comprehension, DictEntry, Expr, ExprKind, FStringPart, ListItem,
     ParamKind, Program, Stmt, StmtKind, SubscriptIndex, Target, UnaryOp, parse,
@@ -12,8 +13,8 @@ use crate::value::{
     dict_remove, dict_set, format_value_with_spec, set_contains, set_insert,
 };
 use sap_playground_core::{
-    ConsoleLevel, FuelMeter, HARD_MAX_HEAP_OBJECTS, RuntimeContext, VirtualMeshHandler,
-    WorkspaceFile, diagnostics::ConsoleBuffer,
+    ConsoleLevel, FuelMeter, HARD_MAX_HEAP_OBJECTS, NotebookChartOutput, RuntimeContext,
+    VirtualMeshHandler, WorkspaceFile, diagnostics::ConsoleBuffer,
 };
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -46,6 +47,7 @@ pub struct Vm<'a> {
     pub exception_classes: BTreeMap<String, Rc<PyClass>>,
     pub current_exception: Option<PyException>,
     pub current_class_context: Vec<(Rc<PyClass>, PyValue)>,
+    pub pending_charts: Vec<NotebookChartOutput>,
 }
 
 impl<'a> Vm<'a> {
@@ -107,6 +109,7 @@ impl<'a> Vm<'a> {
             exception_classes: BTreeMap::new(),
             current_exception: None,
             current_class_context: Vec::new(),
+            pending_charts: Vec::new(),
         };
         vm.init_builtins();
         vm
@@ -144,6 +147,51 @@ impl<'a> Vm<'a> {
             Flow::Break => Err(PyException::new("SyntaxError", "'break' outside loop")),
             Flow::Continue => Err(PyException::new("SyntaxError", "'continue' outside loop")),
             Flow::None => Ok(globals),
+        }
+    }
+
+    /// Executes a Jupyter notebook cell inside a persistent `globals` frame, returning
+    /// the evaluated value of the trailing expression statement (if any).
+    pub fn exec_cell(
+        &mut self,
+        program: &Program,
+        globals: &Rc<RefCell<EnvFrame>>,
+    ) -> Result<Option<PyValue>, PyException> {
+        if program.stmts.is_empty() {
+            return Ok(None);
+        }
+        let last_idx = program.stmts.len() - 1;
+        if last_idx > 0 {
+            let flow = self.exec_block(&program.stmts[..last_idx], globals, globals)?;
+            match flow {
+                Flow::Return(_) => {
+                    return Err(PyException::new("SyntaxError", "'return' outside function"));
+                }
+                Flow::Break => return Err(PyException::new("SyntaxError", "'break' outside loop")),
+                Flow::Continue => {
+                    return Err(PyException::new("SyntaxError", "'continue' outside loop"));
+                }
+                Flow::None => {}
+            }
+        }
+        let last_stmt = &program.stmts[last_idx];
+        if let StmtKind::Expr(expr) = &last_stmt.kind {
+            let val = self
+                .eval_expr(expr, globals, globals)
+                .map_err(|e| e.with_loc(last_stmt.line, last_stmt.col))?;
+            Ok(Some(val))
+        } else {
+            let flow = self
+                .exec_stmt(last_stmt, globals, globals)
+                .map_err(|e| e.with_loc(last_stmt.line, last_stmt.col))?;
+            match flow {
+                Flow::Return(_) => {
+                    Err(PyException::new("SyntaxError", "'return' outside function"))
+                }
+                Flow::Break => Err(PyException::new("SyntaxError", "'break' outside loop")),
+                Flow::Continue => Err(PyException::new("SyntaxError", "'continue' outside loop")),
+                Flow::None => Ok(None),
+            }
         }
     }
 
@@ -926,6 +974,23 @@ impl<'a> Vm<'a> {
         globals: &Rc<RefCell<EnvFrame>>,
     ) -> Result<PyValue, PyException> {
         let mut lhs = self.eval_expr(left, env, globals)?;
+        if ops.len() == 1 && matches!(lhs, PyValue::Instance(_)) {
+            let dunder = match ops[0] {
+                CmpOp::Eq => Some("__eq__"),
+                CmpOp::NotEq => Some("__ne__"),
+                CmpOp::Lt => Some("__lt__"),
+                CmpOp::LtEq => Some("__le__"),
+                CmpOp::Gt => Some("__gt__"),
+                CmpOp::GtEq => Some("__ge__"),
+                _ => None,
+            };
+            if let Some(mname) = dunder
+                && let Ok(method) = self.get_attr(&lhs, mname)
+            {
+                let rhs = self.eval_expr(&comparators[0], env, globals)?;
+                return self.call_value(method, vec![rhs], BTreeMap::new());
+            }
+        }
         for (op, rhs_expr) in ops.iter().zip(comparators.iter()) {
             let rhs = self.eval_expr(rhs_expr, env, globals)?;
             let ok = self.eval_cmp(&lhs, *op, &rhs)?;
@@ -2878,6 +2943,20 @@ impl<'a> Vm<'a> {
                     .ok_or_else(|| PyException::new("TypeError", "format() missing value"))?;
                 let spec = args.get(1).map(|v| v.to_str_basic()).unwrap_or_default();
                 Ok(PyValue::Str(format_value_with_spec(val, &spec)?))
+            }),
+        );
+
+        self.builtins.insert(
+            "plot_bar".to_owned(),
+            PyValue::native_fn("plot_bar", |vm, args, kwargs| {
+                ml_algorithms::builtin_plot(vm, "bar", args, kwargs)
+            }),
+        );
+
+        self.builtins.insert(
+            "plot_line".to_owned(),
+            PyValue::native_fn("plot_line", |vm, args, kwargs| {
+                ml_algorithms::builtin_plot(vm, "line", args, kwargs)
             }),
         );
 

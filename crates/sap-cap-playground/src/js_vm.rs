@@ -4,12 +4,13 @@
 //! `export default class ... extends cds.ApplicationService`), CQL fluent builders (`SELECT`, `INSERT`,
 //! `UPDATE`, `DELETE`), `cds.connect.to(...)` over `VirtualMeshHandler`, and standard JS expressions/control flow.
 
-use crate::cds_parser::CdsModel;
+use crate::cds_parser::{CdsModel, service_slug};
 use crate::db::{CapDatabase, CqlSelect, DbError, FilterExpr, OrderBy, UpdateOp, number_value};
 use sap_playground_core::diagnostics::ConsoleBuffer;
 use sap_playground_core::{
-    ConsoleLevel, DiagnosticSeverity, FuelMeter, PlaygroundDiagnostic, RuntimeContext,
-    SandboxError, VirtualHttpRequest, VirtualMeshHandler,
+    CloudEvent, ConsoleLevel, DiagnosticSeverity, FuelMeter, PlaygroundDiagnostic, RuntimeContext,
+    SandboxError, VirtualHttpRequest, VirtualMeshHandler, deterministic_embedding,
+    evaluate_content_filter, mask_pii, topic_matches,
 };
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
@@ -75,6 +76,7 @@ pub enum Stmt {
     },
     ExportDefault(Box<Stmt>),
     ImportCds {
+        module: String,
         binding: Option<String>,
         named: Vec<(String, String)>,
     },
@@ -948,11 +950,18 @@ impl JsParser {
             }
         }
         self.eat_kw("from");
-        if matches!(self.peek_kind(), TokKind::String(_)) {
+        let module = if let TokKind::String(m) = self.peek_kind().clone() {
             self.advance();
-        }
+            m
+        } else {
+            "@sap/cds".to_owned()
+        };
         self.eat_semi();
-        Ok(Stmt::ImportCds { binding, named })
+        Ok(Stmt::ImportCds {
+            module,
+            binding,
+            named,
+        })
     }
 
     fn parse_export(&mut self) -> Result<Stmt, Box<PlaygroundDiagnostic>> {
@@ -1796,7 +1805,12 @@ enum NativeFn {
     CdsConnectTo,
     CdsRun,
     CdsLog,
+    CdsTest,
+    CdsTestHttp(&'static str),
     SrvRegister(HandlerPhase),
+    SrvEmit,
+    MessagingOn,
+    MessagingEmit,
     SuperInit,
     ReqError,
     ReqReject,
@@ -1808,6 +1822,30 @@ enum NativeFn {
     CqlStart(CqlKind),
     CqlMethod,
     RemoteMethod,
+    // SAP AI SDK & Cloud SDK & Agentic JS Shims
+    OrchestrationClientCtor,
+    OrchestrationChatCompletion,
+    OrchestrationBuildDpiMasking,
+    OrchestrationBuildContentFilter,
+    OrchestrationRespMethod(&'static str),
+    AzureChatClientCtor,
+    AzureChatInvoke,
+    AzureEmbeddingClientCtor,
+    AzureEmbedQuery,
+    AzureEmbedDocuments,
+    CloudSdkExecuteHttp,
+    StateGraphCtor,
+    StateGraphMethod(&'static str),
+    StateGraphCompiledInvoke,
+    LiteLlmCompletion,
+    LiteLlmEmbedding,
+    // Test runner & assertions
+    TestDescribe,
+    TestIt,
+    TestHook(&'static str),
+    ExpectStart,
+    AssertFn(&'static str),
+    // JS standard builtins
     JsonStringify,
     JsonParse,
     ObjectKeys,
@@ -1830,6 +1868,13 @@ enum NativeFn {
 }
 
 #[derive(Clone)]
+struct ExpectState {
+    actual: Box<JsValue>,
+    negated: bool,
+    deep: bool,
+}
+
+#[derive(Clone)]
 enum JsValue {
     Undefined,
     Null,
@@ -1845,6 +1890,7 @@ enum JsValue {
     Native(NativeFn),
     Cql(Rc<RefCell<CqlBuilder>>),
     RemoteService(String),
+    Expect(ExpectState),
 }
 
 struct Env {
@@ -1925,6 +1971,14 @@ pub struct JsRequestInput {
     pub query: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct TestCaseOutcome {
+    pub suite: String,
+    pub name: String,
+    pub passed: bool,
+    pub error: Option<String>,
+}
+
 pub struct CapJsSession<'a, 'm> {
     service_name: String,
     db: &'a mut CapDatabase,
@@ -1933,11 +1987,21 @@ pub struct CapJsSession<'a, 'm> {
     console: &'a mut ConsoleBuffer,
     ctx: &'a RuntimeContext,
     mesh: Option<&'a mut (dyn VirtualMeshHandler + 'm)>,
+    js_bindings: Option<&'a BTreeMap<String, Vec<JsProgram>>>,
     global_env: Rc<RefCell<Env>>,
     service_obj: JsValue,
     handlers: Vec<RegisteredHandler>,
+    messaging_handlers: Vec<(String, JsValue)>,
+    emitted_events: Vec<CloudEvent>,
+    next_event_seq: u64,
+    messaging_only_mode: bool,
     req_state: Rc<RefCell<ReqRuntimeState>>,
     call_depth: usize,
+    // Test runner state
+    suite_stack: Vec<String>,
+    test_results: Vec<TestCaseOutcome>,
+    before_each_hooks: Vec<JsValue>,
+    after_each_hooks: Vec<JsValue>,
 }
 
 impl<'a, 'm> CapJsSession<'a, 'm> {
@@ -1945,6 +2009,31 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
     pub fn new(
         service_name: &str,
         programs: &[&JsProgram],
+        db: &'a mut CapDatabase,
+        model: &'a CdsModel,
+        fuel: &'a mut FuelMeter,
+        console: &'a mut ConsoleBuffer,
+        ctx: &'a RuntimeContext,
+        mesh: Option<&'a mut (dyn VirtualMeshHandler + 'm)>,
+    ) -> Result<Self, JsError> {
+        Self::new_with_bindings(
+            service_name,
+            programs,
+            None,
+            db,
+            model,
+            fuel,
+            console,
+            ctx,
+            mesh,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_bindings(
+        service_name: &str,
+        programs: &[&JsProgram],
+        js_bindings: Option<&'a BTreeMap<String, Vec<JsProgram>>>,
         db: &'a mut CapDatabase,
         model: &'a CdsModel,
         fuel: &'a mut FuelMeter,
@@ -1963,20 +2052,49 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
             console,
             ctx,
             mesh,
+            js_bindings,
             global_env: Rc::clone(&global_env),
             service_obj,
             handlers: Vec::new(),
+            messaging_handlers: Vec::new(),
+            emitted_events: Vec::new(),
+            next_event_seq: 1,
+            messaging_only_mode: false,
             req_state: Rc::new(RefCell::new(ReqRuntimeState::default())),
             call_depth: 0,
+            suite_stack: Vec::new(),
+            test_results: Vec::new(),
+            before_each_hooks: Vec::new(),
+            after_each_hooks: Vec::new(),
         };
 
         session.install_globals();
 
+        let mut loaded_files = std::collections::BTreeSet::new();
         for prog in programs {
+            loaded_files.insert(prog.file_name.clone());
             session.load_program(prog)?;
         }
 
+        // Also register intra-workspace `messaging.on(...)` subscribers from sibling services
+        if let Some(all_bindings) = js_bindings {
+            session.messaging_only_mode = true;
+            for progs in all_bindings.values() {
+                for prog in progs {
+                    if !loaded_files.contains(&prog.file_name) {
+                        loaded_files.insert(prog.file_name.clone());
+                        let _ = session.load_program(prog);
+                    }
+                }
+            }
+            session.messaging_only_mode = false;
+        }
+
         Ok(session)
+    }
+
+    pub fn take_emitted_events(&mut self) -> Vec<CloudEvent> {
+        std::mem::take(&mut self.emitted_events)
     }
 
     fn install_globals(&mut self) {
@@ -2181,6 +2299,7 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
 
         cds_map.insert("run".into(), JsValue::Native(NativeFn::CdsRun));
         cds_map.insert("log".into(), JsValue::Native(NativeFn::CdsLog));
+        cds_map.insert("test".into(), JsValue::Native(NativeFn::CdsTest));
         cds_map.insert(
             "ApplicationService".into(),
             JsValue::Class {
@@ -2192,7 +2311,91 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
             build_entities_map(&self.service_name, self.model),
         );
 
+        let mut services_map = BTreeMap::new();
+        for svc in self.model.services.values() {
+            let so = build_service_object(&svc.name, self.model);
+            services_map.insert(svc.name.clone(), so.clone());
+            if svc.short_name != svc.name {
+                services_map.insert(svc.short_name.clone(), so);
+            }
+        }
+        cds_map.insert(
+            "services".into(),
+            JsValue::Object(Rc::new(RefCell::new(services_map))),
+        );
+
         JsValue::Object(Rc::new(RefCell::new(cds_map)))
+    }
+
+    fn load_module(&self, mod_name: &str) -> JsValue {
+        match mod_name {
+            "@sap/cds" => self.build_cds_object(),
+            m if m.starts_with("@sap/cds/") => self.build_cds_object(),
+            "@sap-ai-sdk/orchestration" => {
+                let mut m = BTreeMap::new();
+                m.insert(
+                    "OrchestrationClient".into(),
+                    JsValue::Native(NativeFn::OrchestrationClientCtor),
+                );
+                m.insert(
+                    "buildDpiMaskingProvider".into(),
+                    JsValue::Native(NativeFn::OrchestrationBuildDpiMasking),
+                );
+                m.insert(
+                    "buildAzureContentSafetyFilter".into(),
+                    JsValue::Native(NativeFn::OrchestrationBuildContentFilter),
+                );
+                m.insert(
+                    "buildAzureContentFilter".into(),
+                    JsValue::Native(NativeFn::OrchestrationBuildContentFilter),
+                );
+                JsValue::Object(Rc::new(RefCell::new(m)))
+            }
+            "@sap-ai-sdk/langchain" => {
+                let mut m = BTreeMap::new();
+                m.insert(
+                    "AzureOpenAiChatClient".into(),
+                    JsValue::Native(NativeFn::AzureChatClientCtor),
+                );
+                m.insert(
+                    "AzureOpenAiEmbeddingClient".into(),
+                    JsValue::Native(NativeFn::AzureEmbeddingClientCtor),
+                );
+                JsValue::Object(Rc::new(RefCell::new(m)))
+            }
+            "@sap-cloud-sdk/http-client" => {
+                let mut m = BTreeMap::new();
+                m.insert(
+                    "executeHttpRequest".into(),
+                    JsValue::Native(NativeFn::CloudSdkExecuteHttp),
+                );
+                JsValue::Object(Rc::new(RefCell::new(m)))
+            }
+            "langgraph" | "@langchain/langgraph" => {
+                let mut m = BTreeMap::new();
+                m.insert(
+                    "StateGraph".into(),
+                    JsValue::Native(NativeFn::StateGraphCtor),
+                );
+                m.insert("END".into(), JsValue::String("__end__".into()));
+                m.insert("START".into(), JsValue::String("__start__".into()));
+                JsValue::Object(Rc::new(RefCell::new(m)))
+            }
+            "litellm" => {
+                let mut m = BTreeMap::new();
+                m.insert(
+                    "completion".into(),
+                    JsValue::Native(NativeFn::LiteLlmCompletion),
+                );
+                m.insert(
+                    "embedding".into(),
+                    JsValue::Native(NativeFn::LiteLlmEmbedding),
+                );
+                JsValue::Object(Rc::new(RefCell::new(m)))
+            }
+            "assert" | "node:assert" | "node:assert/strict" => build_assert_object(),
+            _ => JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))),
+        }
     }
 
     fn load_program(&mut self, prog: &JsProgram) -> Result<(), JsError> {
@@ -2504,18 +2707,26 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
         self.fuel.consume(1)?;
         match stmt {
             Stmt::Empty => Ok(ControlFlow::Normal),
-            Stmt::ImportCds { binding, named } => {
-                let cds_obj = self.build_cds_object();
+            Stmt::ImportCds {
+                module,
+                binding,
+                named,
+            } => {
+                let mod_obj = self.load_module(module);
                 if let Some(b) = binding {
-                    Env::define(env, b.clone(), cds_obj.clone());
+                    Env::define(env, b.clone(), mod_obj.clone());
                 }
                 for (orig, local) in named {
-                    let val = match orig.as_str() {
-                        "SELECT" => JsValue::Native(NativeFn::CqlStart(CqlKind::Select)),
-                        "INSERT" => JsValue::Native(NativeFn::CqlStart(CqlKind::Insert)),
-                        "UPDATE" => JsValue::Native(NativeFn::CqlStart(CqlKind::Update)),
-                        "DELETE" => JsValue::Native(NativeFn::CqlStart(CqlKind::Delete)),
-                        other => self.get_property(&cds_obj, other)?,
+                    let val = if module == "@sap/cds" || module.starts_with("@sap/cds/") {
+                        match orig.as_str() {
+                            "SELECT" => JsValue::Native(NativeFn::CqlStart(CqlKind::Select)),
+                            "INSERT" => JsValue::Native(NativeFn::CqlStart(CqlKind::Insert)),
+                            "UPDATE" => JsValue::Native(NativeFn::CqlStart(CqlKind::Update)),
+                            "DELETE" => JsValue::Native(NativeFn::CqlStart(CqlKind::Delete)),
+                            other => self.get_property(&mod_obj, other)?,
+                        }
+                    } else {
+                        self.get_property(&mod_obj, orig)?
                     };
                     Env::define(env, local.clone(), val);
                 }
@@ -3039,8 +3250,14 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
             Expr::New { callee, args } => {
                 let mut eval_args = Vec::new();
                 for a in args {
-                    if let ArrayElem::Expr(e) = a {
-                        eval_args.push(self.eval_expr(e, env, this_val)?);
+                    match a {
+                        ArrayElem::Expr(e) => eval_args.push(self.eval_expr(e, env, this_val)?),
+                        ArrayElem::Spread(e) => {
+                            let v = self.eval_expr(e, env, this_val)?;
+                            if let JsValue::Array(arr) = v {
+                                eval_args.extend(arr.borrow().iter().cloned());
+                            }
+                        }
                     }
                 }
                 if let Expr::Ident(name) = callee.as_ref() {
@@ -3059,6 +3276,9 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
                     }
                 }
                 let ctor = self.eval_expr(callee, env, this_val)?;
+                if let JsValue::Native(nf) = ctor {
+                    return self.call_native(&nf, this_val, eval_args);
+                }
                 if let JsValue::Class { methods, .. } = ctor {
                     let instance = JsValue::Object(Rc::new(RefCell::new(BTreeMap::new())));
                     if let Some(c) = methods.get("constructor") {
@@ -3155,6 +3375,7 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
                 Ok(JsValue::Native(NativeFn::CqlMethod))
             }
             JsValue::RemoteService(_) => Ok(JsValue::Native(NativeFn::RemoteMethod)),
+            JsValue::Expect(st) => eval_expect_property(st, prop),
             _ => Ok(JsValue::Undefined),
         }
     }
@@ -3212,6 +3433,7 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
             }
             JsValue::Cql(builder) => self.call_cql_method(builder, method, args),
             JsValue::RemoteService(dest) => self.call_remote_method(dest, method, args),
+            JsValue::Expect(st) => eval_expect_method(st, method, &args),
             JsValue::Object(map) => {
                 let prop = map.borrow().get(method).cloned();
                 if let Some(fn_val) = prop {
@@ -3310,17 +3532,13 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
     fn call_native(
         &mut self,
         nf: &NativeFn,
-        _this_val: &JsValue,
+        this_val: &JsValue,
         args: Vec<JsValue>,
     ) -> Result<JsValue, JsError> {
         match nf {
             NativeFn::Require => {
                 let mod_name = args.first().map(js_to_string).unwrap_or_default();
-                if mod_name == "@sap/cds" || mod_name.starts_with("@sap/cds/") {
-                    Ok(self.build_cds_object())
-                } else {
-                    Ok(JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))))
-                }
+                Ok(self.load_module(&mod_name))
             }
             NativeFn::CdsServiceImpl => Ok(args.into_iter().next().unwrap_or(JsValue::Undefined)),
             NativeFn::CdsConnectTo => {
@@ -3333,6 +3551,17 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
                         build_entities_map(&self.service_name, self.model),
                     );
                     return Ok(JsValue::Object(Rc::new(RefCell::new(db_proxy))));
+                }
+                if matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "messaging" | "event-mesh" | "aem" | "events"
+                ) {
+                    let mut msg_proxy = BTreeMap::new();
+                    msg_proxy.insert("name".into(), JsValue::String(name));
+                    msg_proxy.insert("on".into(), JsValue::Native(NativeFn::MessagingOn));
+                    msg_proxy.insert("emit".into(), JsValue::Native(NativeFn::MessagingEmit));
+                    msg_proxy.insert("send".into(), JsValue::Native(NativeFn::MessagingEmit));
+                    return Ok(JsValue::Object(Rc::new(RefCell::new(msg_proxy))));
                 }
                 Ok(JsValue::RemoteService(name))
             }
@@ -3362,10 +3591,312 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
                 );
                 Ok(JsValue::Object(Rc::new(RefCell::new(log_obj))))
             }
+            NativeFn::CdsTest => {
+                let mut test_obj = BTreeMap::new();
+                test_obj.insert("GET".into(), JsValue::Native(NativeFn::CdsTestHttp("GET")));
+                test_obj.insert(
+                    "POST".into(),
+                    JsValue::Native(NativeFn::CdsTestHttp("POST")),
+                );
+                test_obj.insert(
+                    "PATCH".into(),
+                    JsValue::Native(NativeFn::CdsTestHttp("PATCH")),
+                );
+                test_obj.insert("PUT".into(), JsValue::Native(NativeFn::CdsTestHttp("PUT")));
+                test_obj.insert(
+                    "DELETE".into(),
+                    JsValue::Native(NativeFn::CdsTestHttp("DELETE")),
+                );
+                test_obj.insert("expect".into(), JsValue::Native(NativeFn::ExpectStart));
+                test_obj.insert("assert".into(), build_assert_object());
+                Ok(JsValue::Object(Rc::new(RefCell::new(test_obj))))
+            }
+            NativeFn::CdsTestHttp(method) => self.call_cds_test_http(method, args),
             NativeFn::SrvRegister(phase) => {
-                self.register_handler(*phase, args);
+                if !self.messaging_only_mode {
+                    self.register_handler(*phase, args);
+                }
                 Ok(self.service_obj.clone())
             }
+            NativeFn::SrvEmit | NativeFn::MessagingEmit => self.handle_emit_event(args),
+            NativeFn::MessagingOn => {
+                if args.len() >= 2 {
+                    let event_pat = js_to_string(&args[0]);
+                    let handler = args[1].clone();
+                    self.messaging_handlers.push((event_pat, handler));
+                }
+                Ok(this_val.clone())
+            }
+            // ----- SAP AI SDK & Cloud SDK & Agentic JS Shims -----
+            NativeFn::OrchestrationBuildDpiMasking => {
+                let cfg = args.first().map(js_to_json).unwrap_or_else(|| json!({}));
+                let method = cfg
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("anonymization");
+                let entities = cfg.get("entities").cloned().unwrap_or_else(|| json!([]));
+                Ok(json_to_js(&json!({
+                    "type": "sap_data_privacy_integration",
+                    "method": method,
+                    "entities": entities
+                })))
+            }
+            NativeFn::OrchestrationBuildContentFilter => {
+                let cfg = args
+                    .get(1)
+                    .or_else(|| args.first())
+                    .map(js_to_json)
+                    .unwrap_or_else(|| json!({}));
+                Ok(json_to_js(&json!({
+                    "type": "azure_content_safety",
+                    "config": cfg
+                })))
+            }
+            NativeFn::OrchestrationClientCtor => {
+                let cfg = args
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))));
+                let mut inst = BTreeMap::new();
+                inst.insert("__config".into(), cfg);
+                inst.insert(
+                    "chatCompletion".into(),
+                    JsValue::Native(NativeFn::OrchestrationChatCompletion),
+                );
+                Ok(JsValue::Object(Rc::new(RefCell::new(inst))))
+            }
+            NativeFn::OrchestrationChatCompletion => {
+                self.call_orchestration_chat_completion(this_val, args)
+            }
+            NativeFn::OrchestrationRespMethod(mname) => {
+                let JsValue::Object(map) = this_val else {
+                    return Ok(JsValue::Undefined);
+                };
+                let b = map.borrow();
+                match *mname {
+                    "getContent" => Ok(b
+                        .get("__content")
+                        .cloned()
+                        .unwrap_or(JsValue::String(String::new()))),
+                    "getTokenUsage" => Ok(b.get("__usage").cloned().unwrap_or(JsValue::Undefined)),
+                    "getFinishReason" => Ok(b
+                        .get("__finish_reason")
+                        .cloned()
+                        .unwrap_or_else(|| JsValue::String("stop".into()))),
+                    _ => Ok(JsValue::Undefined),
+                }
+            }
+            NativeFn::AzureChatClientCtor => {
+                let cfg = args
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))));
+                let mut inst = BTreeMap::new();
+                inst.insert("__config".into(), cfg);
+                inst.insert("invoke".into(), JsValue::Native(NativeFn::AzureChatInvoke));
+                Ok(JsValue::Object(Rc::new(RefCell::new(inst))))
+            }
+            NativeFn::AzureChatInvoke => {
+                let model_name = extract_nested_str(this_val, "__config", "modelName")
+                    .or_else(|| extract_nested_str(this_val, "__config", "model"))
+                    .unwrap_or_else(|| "gpt-4o".to_owned());
+                let prompt = args.first().map(extract_prompt_text).unwrap_or_default();
+                let content = format!(
+                    "[{model_name}] SAP Business AI Platform response for: {}",
+                    prompt.trim()
+                );
+                let in_tok = (prompt.split_whitespace().count().max(1) * 2) as i64;
+                let out_tok = (content.split_whitespace().count().max(1) * 2) as i64;
+                Ok(json_to_js(&json!({
+                    "content": content,
+                    "response_metadata": {
+                        "finish_reason": "stop",
+                        "model_name": model_name
+                    },
+                    "usage_metadata": {
+                        "input_tokens": in_tok,
+                        "output_tokens": out_tok,
+                        "total_tokens": in_tok + out_tok
+                    }
+                })))
+            }
+            NativeFn::AzureEmbeddingClientCtor => {
+                let cfg = args
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))));
+                let mut inst = BTreeMap::new();
+                inst.insert("__config".into(), cfg);
+                inst.insert(
+                    "embedQuery".into(),
+                    JsValue::Native(NativeFn::AzureEmbedQuery),
+                );
+                inst.insert(
+                    "embedDocuments".into(),
+                    JsValue::Native(NativeFn::AzureEmbedDocuments),
+                );
+                Ok(JsValue::Object(Rc::new(RefCell::new(inst))))
+            }
+            NativeFn::AzureEmbedQuery => {
+                let text = args.first().map(js_to_string).unwrap_or_default();
+                let vec = deterministic_embedding(&text);
+                Ok(JsValue::Array(Rc::new(RefCell::new(
+                    vec.into_iter().map(JsValue::Number).collect(),
+                ))))
+            }
+            NativeFn::AzureEmbedDocuments => {
+                let mut out = Vec::new();
+                if let Some(JsValue::Array(arr)) = args.first() {
+                    for item in arr.borrow().iter() {
+                        let vec = deterministic_embedding(&js_to_string(item));
+                        out.push(JsValue::Array(Rc::new(RefCell::new(
+                            vec.into_iter().map(JsValue::Number).collect(),
+                        ))));
+                    }
+                }
+                Ok(JsValue::Array(Rc::new(RefCell::new(out))))
+            }
+            NativeFn::CloudSdkExecuteHttp => self.call_cloud_sdk_http_request(args),
+            NativeFn::StateGraphCtor => {
+                let mut g = BTreeMap::new();
+                g.insert(
+                    "__nodes".into(),
+                    JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))),
+                );
+                g.insert(
+                    "__edges".into(),
+                    JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))),
+                );
+                g.insert(
+                    "__condEdges".into(),
+                    JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))),
+                );
+                g.insert("__entry".into(), JsValue::Undefined);
+                g.insert(
+                    "addNode".into(),
+                    JsValue::Native(NativeFn::StateGraphMethod("addNode")),
+                );
+                g.insert(
+                    "addEdge".into(),
+                    JsValue::Native(NativeFn::StateGraphMethod("addEdge")),
+                );
+                g.insert(
+                    "addConditionalEdges".into(),
+                    JsValue::Native(NativeFn::StateGraphMethod("addConditionalEdges")),
+                );
+                g.insert(
+                    "setEntryPoint".into(),
+                    JsValue::Native(NativeFn::StateGraphMethod("setEntryPoint")),
+                );
+                g.insert(
+                    "compile".into(),
+                    JsValue::Native(NativeFn::StateGraphMethod("compile")),
+                );
+                Ok(JsValue::Object(Rc::new(RefCell::new(g))))
+            }
+            NativeFn::StateGraphMethod(mname) => {
+                self.call_state_graph_method(this_val, mname, args)
+            }
+            NativeFn::StateGraphCompiledInvoke => self.call_state_graph_invoke(this_val, args),
+            NativeFn::LiteLlmCompletion => call_litellm_completion(args),
+            NativeFn::LiteLlmEmbedding => {
+                let cfg = args.first().map(js_to_json).unwrap_or_else(|| json!({}));
+                let model = cfg
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("text-embedding-3-small");
+                let input_str = match cfg.get("input") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Array(arr)) => {
+                        arr.first().and_then(Value::as_str).unwrap_or("").to_owned()
+                    }
+                    _ => String::new(),
+                };
+                let emb = deterministic_embedding(&input_str);
+                Ok(json_to_js(&json!({
+                    "model": model,
+                    "data": [{ "index": 0, "embedding": emb }]
+                })))
+            }
+            // ----- Test Runner & Assertions -----
+            NativeFn::TestDescribe => {
+                let name = args.first().map(js_to_string).unwrap_or_default();
+                let fn_val = args.get(1).cloned().unwrap_or(JsValue::Undefined);
+                self.suite_stack.push(name);
+                let prev_before_len = self.before_each_hooks.len();
+                let prev_after_len = self.after_each_hooks.len();
+                let res = self.call_value(&fn_val, &JsValue::Undefined, Vec::new());
+                self.before_each_hooks.truncate(prev_before_len);
+                self.after_each_hooks.truncate(prev_after_len);
+                self.suite_stack.pop();
+                res?;
+                Ok(JsValue::Undefined)
+            }
+            NativeFn::TestIt => {
+                let name = args.first().map(js_to_string).unwrap_or_default();
+                let fn_val = args.get(1).cloned().unwrap_or(JsValue::Undefined);
+                let suite = self.suite_stack.join(" > ");
+                let before_hooks = self.before_each_hooks.clone();
+                let after_hooks = self.after_each_hooks.clone();
+
+                let outcome = (|| -> Result<(), JsError> {
+                    for h in &before_hooks {
+                        self.call_value(h, &JsValue::Undefined, Vec::new())?;
+                    }
+                    self.call_value(&fn_val, &JsValue::Undefined, Vec::new())?;
+                    for h in &after_hooks {
+                        self.call_value(h, &JsValue::Undefined, Vec::new())?;
+                    }
+                    Ok(())
+                })();
+
+                match outcome {
+                    Ok(()) => {
+                        self.test_results.push(TestCaseOutcome {
+                            suite,
+                            name,
+                            passed: true,
+                            error: None,
+                        });
+                        Ok(JsValue::Undefined)
+                    }
+                    Err(JsError::Sandbox(se)) => Err(JsError::Sandbox(se)),
+                    Err(other) => {
+                        self.test_results.push(TestCaseOutcome {
+                            suite,
+                            name,
+                            passed: false,
+                            error: Some(other.to_string()),
+                        });
+                        Ok(JsValue::Undefined)
+                    }
+                }
+            }
+            NativeFn::TestHook(kind) => {
+                if let Some(fn_val) = args.first().cloned() {
+                    match *kind {
+                        "beforeAll" | "before" => {
+                            self.call_value(&fn_val, &JsValue::Undefined, Vec::new())?;
+                        }
+                        "beforeEach" => self.before_each_hooks.push(fn_val),
+                        "afterEach" => self.after_each_hooks.push(fn_val),
+                        "afterAll" | "after" => {
+                            self.call_value(&fn_val, &JsValue::Undefined, Vec::new())?;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(JsValue::Undefined)
+            }
+            NativeFn::ExpectStart => {
+                let actual = args.into_iter().next().unwrap_or(JsValue::Undefined);
+                Ok(JsValue::Expect(ExpectState {
+                    actual: Box::new(actual),
+                    negated: false,
+                    deep: false,
+                }))
+            }
+            NativeFn::AssertFn(op) => eval_assert_fn(op, &args),
             NativeFn::SuperInit => Ok(JsValue::Undefined),
             NativeFn::ReqError => {
                 let (status, msg) = parse_status_and_message(&args);
@@ -3669,14 +4200,22 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
             "orderBy" => {
                 for a in &args {
                     for item in extract_string_list(a) {
-                        let mut parts = item.split_whitespace();
-                        if let Some(f) = parts.next() {
-                            let desc = parts.next().is_some_and(|d| d.eq_ignore_ascii_case("desc"));
-                            b.order_by.push(OrderBy {
-                                field: f.to_owned(),
-                                descending: desc,
-                            });
+                        let trimmed = item.trim();
+                        if trimmed.is_empty() {
+                            continue;
                         }
+                        let lower = trimmed.to_ascii_lowercase();
+                        let (field, desc) = if let Some(prefix) = lower.strip_suffix(" desc") {
+                            (trimmed[..prefix.len()].trim().to_owned(), true)
+                        } else if let Some(prefix) = lower.strip_suffix(" asc") {
+                            (trimmed[..prefix.len()].trim().to_owned(), false)
+                        } else {
+                            (trimmed.to_owned(), false)
+                        };
+                        b.order_by.push(OrderBy {
+                            field,
+                            descending: desc,
+                        });
                     }
                 }
             }
@@ -3745,6 +4284,7 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
                     limit: if b.one { Some(1) } else { b.limit },
                     offset: b.offset,
                     expand: Vec::new(),
+                    locale: self.ctx.locale.clone(),
                 };
                 let rows = self
                     .db
@@ -4192,6 +4732,832 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
             _ => Err(JsError::Runtime(format!("Unknown array method '{method}'"))),
         }
     }
+
+    // -----------------------------------------------------------------------
+    // CAP Async Messaging (`this.emit`, `messaging.on`, `CloudEvent`)
+    // -----------------------------------------------------------------------
+
+    fn handle_emit_event(&mut self, args: Vec<JsValue>) -> Result<JsValue, JsError> {
+        let (event_name, payload_val, headers_val) = match args.first() {
+            Some(JsValue::Object(obj)) if args.len() == 1 => {
+                let b = obj.borrow();
+                let ev = b
+                    .get("event")
+                    .or_else(|| b.get("type"))
+                    .map(js_to_string)
+                    .unwrap_or_else(|| "event".into());
+                let data = b
+                    .get("data")
+                    .cloned()
+                    .unwrap_or(JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))));
+                let hdrs = b
+                    .get("headers")
+                    .cloned()
+                    .unwrap_or(JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))));
+                (ev, data, hdrs)
+            }
+            _ => {
+                let ev = args
+                    .first()
+                    .map(js_to_string)
+                    .unwrap_or_else(|| "event".into());
+                let data = args
+                    .get(1)
+                    .cloned()
+                    .unwrap_or(JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))));
+                let hdrs = args
+                    .get(2)
+                    .cloned()
+                    .unwrap_or(JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))));
+                (ev, data, hdrs)
+            }
+        };
+
+        let seq = self.next_event_seq;
+        self.next_event_seq += 1;
+        let id = format!("evt-{seq:04}");
+        let source = format!("/cap/{}", self.service_name);
+        let event_type = if event_name.contains('.') {
+            event_name.clone()
+        } else {
+            format!("sap.cap.{}.{}", self.service_name, event_name)
+        };
+        let topic = if event_name.contains('/') {
+            event_name.clone()
+        } else {
+            format!("cap/{}/{}", service_slug(&self.service_name), event_name)
+        };
+        let data_json = js_to_json(&payload_val);
+        let mut ce = CloudEvent::new(
+            id.clone(),
+            source.clone(),
+            event_type.clone(),
+            topic.clone(),
+            data_json,
+        );
+        if let JsValue::Object(hm) = &headers_val {
+            for (k, v) in hm.borrow().iter() {
+                ce.extensions.insert(k.clone(), js_to_json(v));
+            }
+        }
+        self.emitted_events.push(ce);
+
+        // Dispatch to matching intra-workspace `messaging.on(...)` handlers
+        let matched: Vec<JsValue> = self
+            .messaging_handlers
+            .iter()
+            .filter(|(pat, _)| messaging_pattern_matches(pat, &event_name, &event_type, &topic))
+            .map(|(_, h)| h.clone())
+            .collect();
+
+        if !matched.is_empty() {
+            let mut msg_map = BTreeMap::new();
+            msg_map.insert("event".into(), JsValue::String(event_name));
+            msg_map.insert("data".into(), payload_val);
+            msg_map.insert("headers".into(), headers_val);
+            msg_map.insert("id".into(), JsValue::String(id));
+            msg_map.insert("source".into(), JsValue::String(source));
+            msg_map.insert("type".into(), JsValue::String(event_type));
+            msg_map.insert("topic".into(), JsValue::String(topic));
+            let msg_obj = JsValue::Object(Rc::new(RefCell::new(msg_map)));
+            let srv = self.service_obj.clone();
+            for h in matched {
+                self.fuel.consume(1)?;
+                self.call_value(&h, &srv, vec![msg_obj.clone()])?;
+            }
+        }
+
+        Ok(JsValue::Undefined)
+    }
+
+    // -----------------------------------------------------------------------
+    // `@sap-ai-sdk/orchestration` Shim
+    // -----------------------------------------------------------------------
+
+    fn call_orchestration_chat_completion(
+        &mut self,
+        this_val: &JsValue,
+        args: Vec<JsValue>,
+    ) -> Result<JsValue, JsError> {
+        let cfg_json = match this_val {
+            JsValue::Object(m) => m
+                .borrow()
+                .get("__config")
+                .map(js_to_json)
+                .unwrap_or_else(|| json!({})),
+            _ => json!({}),
+        };
+        let opts_json = args.first().map(js_to_json).unwrap_or_else(|| json!({}));
+
+        let model_name = cfg_json
+            .pointer("/llm/model_name")
+            .or_else(|| cfg_json.pointer("/llm/name"))
+            .or_else(|| cfg_json.pointer("/promptTemplating/model/name"))
+            .and_then(Value::as_str)
+            .unwrap_or("gpt-4o")
+            .to_owned();
+
+        let input_params = opts_json
+            .get("inputParams")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        // Build prompt text from template + runtime messages
+        let mut rendered_messages: Vec<String> = Vec::new();
+        let template_arr = cfg_json
+            .pointer("/templating/template")
+            .or_else(|| cfg_json.pointer("/promptTemplating/prompt/template"))
+            .and_then(Value::as_array);
+        if let Some(tarr) = template_arr {
+            for msg in tarr {
+                if let Some(c) = msg.get("content").and_then(Value::as_str) {
+                    rendered_messages.push(substitute_template_params(c, &input_params));
+                }
+            }
+        } else if let Some(tstr) = cfg_json
+            .pointer("/templating/template")
+            .and_then(Value::as_str)
+        {
+            rendered_messages.push(substitute_template_params(tstr, &input_params));
+        }
+
+        if let Some(msgs) = opts_json.get("messages").and_then(Value::as_array) {
+            for msg in msgs {
+                if let Some(c) = msg.get("content").and_then(Value::as_str) {
+                    rendered_messages.push(substitute_template_params(c, &input_params));
+                }
+            }
+        }
+
+        if rendered_messages.is_empty() && !input_params.is_empty() {
+            let joined = input_params
+                .iter()
+                .map(|(k, v)| format!("{k}={}", json_val_to_str(v)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            rendered_messages.push(joined);
+        }
+
+        let raw_prompt = rendered_messages.join("\n");
+
+        // 1. PII Masking via `sap_playground_core::mask_pii`
+        let has_masking = cfg_json.get("masking").is_some_and(|v| !v.is_null());
+        let masking_result = if has_masking {
+            let enabled = extract_masking_entities(&cfg_json["masking"]);
+            Some(mask_pii(&raw_prompt, &enabled))
+        } else {
+            None
+        };
+        let effective_prompt = masking_result
+            .as_ref()
+            .map(|r| r.masked_text.clone())
+            .unwrap_or_else(|| raw_prompt.clone());
+
+        // 2. Content Filtering via `sap_playground_core::evaluate_content_filter`
+        let has_filtering = cfg_json.get("filtering").is_some_and(|v| !v.is_null());
+        let (filter_passed, violations) = if has_filtering {
+            let threshold = extract_filter_threshold(&cfg_json["filtering"]);
+            let (p1, v1) = evaluate_content_filter(&effective_prompt, threshold);
+            if !p1 {
+                (p1, v1)
+            } else {
+                evaluate_content_filter(&raw_prompt, threshold)
+            }
+        } else {
+            (true, Vec::new())
+        };
+
+        let (finish_reason, content) = if !filter_passed {
+            (
+                "content_filter".to_owned(),
+                format!(
+                    "[Blocked by SAP Business AI Platform content filter: {}]",
+                    violations.join(", ")
+                ),
+            )
+        } else {
+            (
+                "stop".to_owned(),
+                format!(
+                    "[{model_name}] SAP Business AI Platform Orchestration response for: {effective_prompt}"
+                ),
+            )
+        };
+
+        let prompt_tokens = (effective_prompt.split_whitespace().count().max(1) * 2) as i64;
+        let completion_tokens = (content.split_whitespace().count().max(1) * 2) as i64;
+        let usage_json = json!({
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens
+        });
+
+        let mut module_results = Map::new();
+        if let Some(mr) = masking_result {
+            module_results.insert(
+                "input_masking".into(),
+                json!({
+                    "message": if mr.entities.is_empty() { "No PII detected" } else { "Input masked" },
+                    "data": {
+                        "masked_template": mr.masked_text,
+                        "entities": mr.entities
+                    }
+                }),
+            );
+        }
+        if has_filtering {
+            module_results.insert(
+                "input_filtering".into(),
+                json!({
+                    "message": if filter_passed { "Input passed content filter" } else { "Content filtered" },
+                    "passed": filter_passed,
+                    "violations": violations
+                }),
+            );
+        }
+        module_results.insert(
+            "llm".into(),
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": content },
+                    "finish_reason": finish_reason
+                }],
+                "usage": usage_json
+            }),
+        );
+
+        let data_json = json!({
+            "module_results": Value::Object(module_results),
+            "orchestration_result": {
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": content },
+                    "finish_reason": finish_reason
+                }],
+                "usage": usage_json
+            }
+        });
+
+        let mut resp_map = BTreeMap::new();
+        resp_map.insert("__content".into(), JsValue::String(content));
+        resp_map.insert("__usage".into(), json_to_js(&usage_json));
+        resp_map.insert("__finish_reason".into(), JsValue::String(finish_reason));
+        resp_map.insert("data".into(), json_to_js(&data_json));
+        resp_map.insert(
+            "getContent".into(),
+            JsValue::Native(NativeFn::OrchestrationRespMethod("getContent")),
+        );
+        resp_map.insert(
+            "getTokenUsage".into(),
+            JsValue::Native(NativeFn::OrchestrationRespMethod("getTokenUsage")),
+        );
+        resp_map.insert(
+            "getFinishReason".into(),
+            JsValue::Native(NativeFn::OrchestrationRespMethod("getFinishReason")),
+        );
+        Ok(JsValue::Object(Rc::new(RefCell::new(resp_map))))
+    }
+
+    // -----------------------------------------------------------------------
+    // `@sap-cloud-sdk/http-client` Shim (`executeHttpRequest`)
+    // -----------------------------------------------------------------------
+
+    fn call_cloud_sdk_http_request(&mut self, args: Vec<JsValue>) -> Result<JsValue, JsError> {
+        let dest_val = args.first().map(js_to_json).unwrap_or(Value::Null);
+        let destination = match &dest_val {
+            Value::String(s) => s.clone(),
+            Value::Object(m) => m
+                .get("destinationName")
+                .or_else(|| m.get("name"))
+                .or_else(|| m.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or("default")
+                .to_owned(),
+            _ => "default".to_owned(),
+        };
+
+        let req_cfg = args.get(1).map(js_to_json).unwrap_or_else(|| json!({}));
+        let method = req_cfg
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("GET")
+            .to_ascii_uppercase();
+        let path = req_cfg
+            .get("url")
+            .or_else(|| req_cfg.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or("/")
+            .to_owned();
+        let mut headers = BTreeMap::new();
+        if let Some(Value::Object(hm)) = req_cfg.get("headers") {
+            for (k, v) in hm {
+                headers.insert(k.clone(), json_val_to_str(v));
+            }
+        }
+        let mut query = BTreeMap::new();
+        if let Some(Value::Object(qm)) = req_cfg.get("params") {
+            for (k, v) in qm {
+                query.insert(k.clone(), json_val_to_str(v));
+            }
+        }
+        let body = req_cfg
+            .get("data")
+            .or_else(|| req_cfg.get("body"))
+            .map(|v| {
+                if let Some(s) = v.as_str() {
+                    s.to_owned()
+                } else {
+                    serde_json::to_string(v).unwrap_or_default()
+                }
+            });
+
+        let Some(mesh) = self.mesh.as_deref_mut() else {
+            return Err(JsError::Runtime(format!(
+                "SAP Cloud SDK destination '{destination}' is not connected on SAP Business AI Platform (no VirtualMeshHandler attached)"
+            )));
+        };
+
+        let vreq = VirtualHttpRequest {
+            method,
+            path,
+            headers,
+            query,
+            body,
+            user: self.ctx.user.clone(),
+            roles: self.ctx.roles.clone(),
+            scopes: self.ctx.scopes.clone(),
+        };
+        let resp = mesh.dispatch(&destination, vreq);
+        let data = if let Some(j) = resp.json {
+            json_to_js(&j)
+        } else if let Ok(j) = serde_json::from_str::<Value>(&resp.body) {
+            json_to_js(&j)
+        } else {
+            JsValue::String(resp.body)
+        };
+        let mut hdrs_js = BTreeMap::new();
+        for (k, v) in resp.headers {
+            hdrs_js.insert(k, JsValue::String(v));
+        }
+        let mut out = BTreeMap::new();
+        out.insert("status".into(), JsValue::Number(f64::from(resp.status)));
+        out.insert(
+            "headers".into(),
+            JsValue::Object(Rc::new(RefCell::new(hdrs_js))),
+        );
+        out.insert("data".into(), data);
+        Ok(JsValue::Object(Rc::new(RefCell::new(out))))
+    }
+
+    // -----------------------------------------------------------------------
+    // `langgraph` / `@langchain/langgraph` (`StateGraph`) Shim
+    // -----------------------------------------------------------------------
+
+    fn call_state_graph_method(
+        &mut self,
+        this_val: &JsValue,
+        method: &str,
+        args: Vec<JsValue>,
+    ) -> Result<JsValue, JsError> {
+        let JsValue::Object(gmap) = this_val else {
+            return Ok(JsValue::Undefined);
+        };
+        match method {
+            "addNode" => {
+                if args.len() >= 2 {
+                    let name = js_to_string(&args[0]);
+                    let func = args[1].clone();
+                    if let Some(JsValue::Object(nodes)) = gmap.borrow().get("__nodes").cloned() {
+                        nodes.borrow_mut().insert(name.clone(), func);
+                    }
+                    let mut gb = gmap.borrow_mut();
+                    if matches!(gb.get("__entry"), Some(JsValue::Undefined) | None) {
+                        gb.insert("__entry".into(), JsValue::String(name));
+                    }
+                }
+                Ok(this_val.clone())
+            }
+            "addEdge" => {
+                if args.len() >= 2 {
+                    let from = js_to_string(&args[0]);
+                    let to = js_to_string(&args[1]);
+                    if from == "__start__" {
+                        gmap.borrow_mut()
+                            .insert("__entry".into(), JsValue::String(to));
+                    } else if let Some(JsValue::Object(edges)) =
+                        gmap.borrow().get("__edges").cloned()
+                    {
+                        edges.borrow_mut().insert(from, JsValue::String(to));
+                    }
+                }
+                Ok(this_val.clone())
+            }
+            "addConditionalEdges" => {
+                if args.len() >= 2 {
+                    let from = js_to_string(&args[0]);
+                    let router = args[1].clone();
+                    let path_map = args.get(2).cloned().unwrap_or(JsValue::Undefined);
+                    let mut entry = BTreeMap::new();
+                    entry.insert("router".into(), router);
+                    entry.insert("map".into(), path_map);
+                    if let Some(JsValue::Object(cedges)) = gmap.borrow().get("__condEdges").cloned()
+                    {
+                        cedges
+                            .borrow_mut()
+                            .insert(from, JsValue::Object(Rc::new(RefCell::new(entry))));
+                    }
+                }
+                Ok(this_val.clone())
+            }
+            "setEntryPoint" => {
+                if let Some(first) = args.first() {
+                    gmap.borrow_mut()
+                        .insert("__entry".into(), JsValue::String(js_to_string(first)));
+                }
+                Ok(this_val.clone())
+            }
+            "compile" => {
+                let mut compiled = BTreeMap::new();
+                compiled.insert("__graph".into(), this_val.clone());
+                compiled.insert(
+                    "invoke".into(),
+                    JsValue::Native(NativeFn::StateGraphCompiledInvoke),
+                );
+                Ok(JsValue::Object(Rc::new(RefCell::new(compiled))))
+            }
+            _ => Ok(this_val.clone()),
+        }
+    }
+
+    fn call_state_graph_invoke(
+        &mut self,
+        this_val: &JsValue,
+        args: Vec<JsValue>,
+    ) -> Result<JsValue, JsError> {
+        let JsValue::Object(cmap) = this_val else {
+            return Ok(JsValue::Undefined);
+        };
+        let Some(JsValue::Object(gmap)) = cmap.borrow().get("__graph").cloned() else {
+            return Ok(JsValue::Undefined);
+        };
+
+        let mut state_map = match args.first() {
+            Some(JsValue::Object(m)) => m.borrow().clone(),
+            _ => BTreeMap::new(),
+        };
+        let mut current = match gmap.borrow().get("__entry") {
+            Some(JsValue::String(s)) => s.clone(),
+            _ => return Ok(JsValue::Object(Rc::new(RefCell::new(state_map)))),
+        };
+
+        const MAX_GRAPH_STEPS: usize = 64;
+        for _ in 0..MAX_GRAPH_STEPS {
+            if current == "__end__" || current.is_empty() {
+                break;
+            }
+            self.fuel.consume(1)?;
+
+            let node_fn = match gmap.borrow().get("__nodes") {
+                Some(JsValue::Object(nodes)) => nodes.borrow().get(&current).cloned(),
+                _ => None,
+            };
+            let Some(func) = node_fn else {
+                break;
+            };
+            let state_val = JsValue::Object(Rc::new(RefCell::new(state_map.clone())));
+            let delta = self.call_value(&func, &JsValue::Undefined, vec![state_val])?;
+            if let JsValue::Object(dm) = delta {
+                for (k, v) in dm.borrow().iter() {
+                    state_map.insert(k.clone(), v.clone());
+                }
+            }
+
+            // Follow conditional edge first, then static edge
+            let cond_edge = match gmap.borrow().get("__condEdges") {
+                Some(JsValue::Object(ce)) => ce.borrow().get(&current).cloned(),
+                _ => None,
+            };
+            if let Some(JsValue::Object(cobj)) = cond_edge {
+                let router = cobj
+                    .borrow()
+                    .get("router")
+                    .cloned()
+                    .unwrap_or(JsValue::Undefined);
+                let pmap = cobj
+                    .borrow()
+                    .get("map")
+                    .cloned()
+                    .unwrap_or(JsValue::Undefined);
+                let state_val = JsValue::Object(Rc::new(RefCell::new(state_map.clone())));
+                let route_key = js_to_string(&self.call_value(
+                    &router,
+                    &JsValue::Undefined,
+                    vec![state_val],
+                )?);
+                if let JsValue::Object(pm) = pmap
+                    && let Some(mapped) = pm.borrow().get(&route_key)
+                {
+                    current = js_to_string(mapped);
+                } else {
+                    current = route_key;
+                }
+                continue;
+            }
+
+            let next = match gmap.borrow().get("__edges") {
+                Some(JsValue::Object(edges)) => edges.borrow().get(&current).map(js_to_string),
+                _ => None,
+            };
+            match next {
+                Some(n) => current = n,
+                None => break,
+            }
+        }
+
+        Ok(JsValue::Object(Rc::new(RefCell::new(state_map))))
+    }
+
+    // -----------------------------------------------------------------------
+    // `cds.test()` Live HTTP Dispatcher
+    // -----------------------------------------------------------------------
+
+    fn call_cds_test_http(&mut self, method: &str, args: Vec<JsValue>) -> Result<JsValue, JsError> {
+        let path = args
+            .first()
+            .map(js_to_string)
+            .unwrap_or_else(|| "/".to_owned());
+
+        let (body_val, cfg_val) = if matches!(method, "POST" | "PATCH" | "PUT") {
+            (args.get(1), args.get(2))
+        } else {
+            (None, args.get(1))
+        };
+
+        let mut headers = BTreeMap::new();
+        let mut query = BTreeMap::new();
+        let mut req_user = self.ctx.user.clone();
+        if let Some(JsValue::Object(cfg)) = cfg_val {
+            let cb = cfg.borrow();
+            if let Some(JsValue::Object(hm)) = cb.get("headers") {
+                for (k, v) in hm.borrow().iter() {
+                    headers.insert(k.clone(), js_to_string(v));
+                }
+            }
+            if let Some(JsValue::Object(qm)) = cb.get("params") {
+                for (k, v) in qm.borrow().iter() {
+                    query.insert(k.clone(), js_to_string(v));
+                }
+            }
+            if let Some(JsValue::Object(auth)) = cb.get("auth")
+                && let Some(u) = auth.borrow().get("username")
+            {
+                req_user = Some(js_to_string(u));
+            }
+        }
+
+        let body = body_val.map(|v| match v {
+            JsValue::String(s) => s.clone(),
+            other => serde_json::to_string(&js_to_json(other)).unwrap_or_default(),
+        });
+
+        let http_req = VirtualHttpRequest {
+            method: method.to_owned(),
+            path,
+            headers,
+            query,
+            body,
+            user: req_user,
+            roles: self.ctx.roles.clone(),
+            scopes: self.ctx.scopes.clone(),
+        };
+
+        let empty_bindings = BTreeMap::new();
+        let bindings = self.js_bindings.unwrap_or(&empty_bindings);
+
+        let resp = crate::odata::dispatch_odata_request_with_events(
+            self.model,
+            bindings,
+            self.db,
+            &http_req,
+            self.ctx,
+            self.fuel,
+            self.console,
+            self.mesh.as_deref_mut(),
+            &mut self.emitted_events,
+        );
+
+        let data = if let Some(j) = resp.json {
+            json_to_js(&j)
+        } else if let Ok(j) = serde_json::from_str::<Value>(&resp.body) {
+            json_to_js(&j)
+        } else {
+            JsValue::String(resp.body)
+        };
+        let mut hdrs_js = BTreeMap::new();
+        for (k, v) in resp.headers {
+            hdrs_js.insert(k, JsValue::String(v));
+        }
+
+        let mut res_obj = BTreeMap::new();
+        res_obj.insert("status".into(), JsValue::Number(f64::from(resp.status)));
+        res_obj.insert(
+            "headers".into(),
+            JsValue::Object(Rc::new(RefCell::new(hdrs_js))),
+        );
+        res_obj.insert("data".into(), data);
+        Ok(JsValue::Object(Rc::new(RefCell::new(res_obj))))
+    }
+
+    // -----------------------------------------------------------------------
+    // Public `cds.test()` & `cds repl` Execution Modes
+    // -----------------------------------------------------------------------
+
+    /// Execute a parsed `test/*.test.js` suite against the live compiled CAP workspace.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_test_program(
+        test_prog: &JsProgram,
+        js_bindings: &'a BTreeMap<String, Vec<JsProgram>>,
+        db: &'a mut CapDatabase,
+        model: &'a CdsModel,
+        fuel: &'a mut FuelMeter,
+        console: &'a mut ConsoleBuffer,
+        ctx: &'a RuntimeContext,
+        mesh: Option<&'a mut (dyn VirtualMeshHandler + 'm)>,
+    ) -> Result<Vec<TestCaseOutcome>, JsError> {
+        let default_svc = model
+            .services
+            .keys()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| "Service".to_owned());
+        let mut session = Self::new_with_bindings(
+            &default_svc,
+            &[],
+            Some(js_bindings),
+            db,
+            model,
+            fuel,
+            console,
+            ctx,
+            mesh,
+        )?;
+        // Install Mocha/Jest/CAP test globals
+        Env::define(
+            &session.global_env,
+            "describe".into(),
+            JsValue::Native(NativeFn::TestDescribe),
+        );
+        Env::define(
+            &session.global_env,
+            "it".into(),
+            JsValue::Native(NativeFn::TestIt),
+        );
+        Env::define(
+            &session.global_env,
+            "test".into(),
+            JsValue::Native(NativeFn::TestIt),
+        );
+        Env::define(
+            &session.global_env,
+            "expect".into(),
+            JsValue::Native(NativeFn::ExpectStart),
+        );
+        Env::define(&session.global_env, "assert".into(), build_assert_object());
+        for hook in [
+            "beforeAll",
+            "before",
+            "beforeEach",
+            "afterAll",
+            "after",
+            "afterEach",
+        ] {
+            Env::define(
+                &session.global_env,
+                hook.into(),
+                JsValue::Native(NativeFn::TestHook(hook)),
+            );
+        }
+
+        let test_env = Env::new(Some(Rc::clone(&session.global_env)));
+        for stmt in &test_prog.statements {
+            let flow = session.exec_stmt(stmt, &test_env, &JsValue::Undefined)?;
+            if let ControlFlow::Throw(err) = flow {
+                return Err(JsError::Runtime(js_to_string(&err)));
+            }
+        }
+        Ok(session.test_results)
+    }
+
+    /// Execute stateful `cds repl` history + current line against the compiled CAP workspace.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_repl(
+        history_progs: &[JsProgram],
+        line_prog: &JsProgram,
+        js_bindings: &'a BTreeMap<String, Vec<JsProgram>>,
+        db: &'a mut CapDatabase,
+        model: &'a CdsModel,
+        fuel: &'a mut FuelMeter,
+        console: &'a mut ConsoleBuffer,
+        ctx: &'a RuntimeContext,
+        mesh: Option<&'a mut (dyn VirtualMeshHandler + 'm)>,
+    ) -> Result<(Value, String, Vec<CloudEvent>), JsError> {
+        let default_svc = model
+            .services
+            .keys()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| "Service".to_owned());
+        let mut session = Self::new_with_bindings(
+            &default_svc,
+            &[],
+            Some(js_bindings),
+            db,
+            model,
+            fuel,
+            console,
+            ctx,
+            mesh,
+        )?;
+        let repl_env = Env::new(Some(Rc::clone(&session.global_env)));
+
+        // Pre-bind `db` and all entity names directly in REPL scope for ergonomic interactive queries
+        let mut db_proxy = BTreeMap::new();
+        db_proxy.insert("run".into(), JsValue::Native(NativeFn::CdsRun));
+        db_proxy.insert(
+            "entities".into(),
+            build_entities_map(&default_svc, session.model),
+        );
+        Env::define(
+            &repl_env,
+            "db".into(),
+            JsValue::Object(Rc::new(RefCell::new(db_proxy))),
+        );
+        for ent in session.model.entities.values() {
+            Env::define(
+                &repl_env,
+                ent.short_name.clone(),
+                JsValue::String(ent.short_name.clone()),
+            );
+        }
+        for svc in session.model.services.values() {
+            for ent in &svc.entities {
+                Env::define(
+                    &repl_env,
+                    ent.short_name.clone(),
+                    JsValue::String(ent.short_name.clone()),
+                );
+            }
+        }
+
+        // Replay prior history lines
+        for hist in history_progs {
+            for stmt in &hist.statements {
+                let flow = session.exec_stmt(stmt, &repl_env, &session.service_obj.clone())?;
+                if let ControlFlow::Throw(err) = flow {
+                    return Err(JsError::Runtime(js_to_string(&err)));
+                }
+            }
+        }
+
+        // Clear console output from history so returned console reflects the current REPL line
+        *session.console = ConsoleBuffer::default();
+        session.emitted_events.clear();
+
+        let mut last_val = JsValue::Undefined;
+        for (idx, stmt) in line_prog.statements.iter().enumerate() {
+            let is_last = idx + 1 == line_prog.statements.len();
+            if is_last && let Stmt::Expr(expr) = stmt {
+                let v = session.eval_expr(expr, &repl_env, &session.service_obj.clone())?;
+                last_val = match v {
+                    JsValue::Cql(b) => session.execute_cql(&b.borrow())?,
+                    other => other,
+                };
+            } else {
+                let flow = session.exec_stmt(stmt, &repl_env, &session.service_obj.clone())?;
+                if let ControlFlow::Throw(err) = flow {
+                    return Err(JsError::Runtime(js_to_string(&err)));
+                }
+                if let ControlFlow::Return(v) = flow {
+                    last_val = v;
+                    break;
+                }
+            }
+        }
+
+        let json_val = js_to_json(&last_val);
+        let formatted = match &last_val {
+            JsValue::Undefined => "undefined".to_owned(),
+            JsValue::String(s) => s.clone(),
+            JsValue::Object(_) | JsValue::Array(_) => {
+                serde_json::to_string_pretty(&json_val).unwrap_or_else(|_| js_to_string(&last_val))
+            }
+            _ => js_to_string(&last_val),
+        };
+        let events = session.take_emitted_events();
+        Ok((json_val, formatted, events))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4214,6 +5580,7 @@ fn build_service_object(service_name: &str, model: &CdsModel) -> JsValue {
         "after".into(),
         JsValue::Native(NativeFn::SrvRegister(HandlerPhase::After)),
     );
+    map.insert("emit".into(), JsValue::Native(NativeFn::SrvEmit));
     JsValue::Object(Rc::new(RefCell::new(map)))
 }
 
@@ -4657,7 +6024,8 @@ fn js_typeof(v: &JsValue) -> &'static str {
         | JsValue::Object(_)
         | JsValue::Array(_)
         | JsValue::Cql(_)
-        | JsValue::RemoteService(_) => "object",
+        | JsValue::RemoteService(_)
+        | JsValue::Expect(_) => "object",
         JsValue::Bool(_) => "boolean",
         JsValue::Number(_) => "number",
         JsValue::String(_) => "string",
@@ -4750,5 +6118,645 @@ fn db_err_to_js(err: DbError) -> JsError {
         DbError::TableNotFound(t) => {
             JsError::Runtime(format!("Entity '{t}' not found in CAP database"))
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v0.2.0 Helpers: Messaging, AI SDK Shims, LiteLLM, `expect`, `assert`
+// ---------------------------------------------------------------------------
+
+fn messaging_pattern_matches(
+    pattern: &str,
+    event_name: &str,
+    event_type: &str,
+    topic: &str,
+) -> bool {
+    let p = pattern.trim();
+    if p == "*" || p == ">" {
+        return true;
+    }
+    if p.eq_ignore_ascii_case(event_name)
+        || p.eq_ignore_ascii_case(event_type)
+        || p.eq_ignore_ascii_case(topic)
+    {
+        return true;
+    }
+    if p.contains('/') && topic_matches(p, topic) {
+        return true;
+    }
+    let event_short = event_name.rsplit(['.', '/']).next().unwrap_or(event_name);
+    let pat_short = p.rsplit(['.', '/']).next().unwrap_or(p);
+    pat_short.eq_ignore_ascii_case(event_short)
+}
+
+fn substitute_template_params(template: &str, params: &Map<String, Value>) -> String {
+    let mut out = template.to_owned();
+    for (k, v) in params {
+        let rep = json_val_to_str(v);
+        out = out.replace(&format!("{{{{?{k}}}}}"), &rep);
+        out = out.replace(&format!("{{{{{k}}}}}"), &rep);
+    }
+    out
+}
+
+fn extract_masking_entities(masking_cfg: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let collect_from_arr = |arr: &[Value], dst: &mut Vec<String>| {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                dst.push(s.to_owned());
+            } else if let Some(t) = item.get("type").and_then(Value::as_str) {
+                dst.push(t.to_owned());
+            }
+        }
+    };
+
+    if let Some(providers) = masking_cfg
+        .get("masking_providers")
+        .and_then(Value::as_array)
+    {
+        for p in providers {
+            if let Some(ents) = p.get("entities").and_then(Value::as_array) {
+                collect_from_arr(ents, &mut out);
+            }
+        }
+    }
+    if let Some(ents) = masking_cfg.get("entities").and_then(Value::as_array) {
+        collect_from_arr(ents, &mut out);
+    }
+    out
+}
+
+fn extract_filter_threshold(filtering_cfg: &Value) -> u8 {
+    if let Some(t) = filtering_cfg.get("threshold").and_then(Value::as_u64) {
+        return t.min(6) as u8;
+    }
+    // Check nested Azure Content Safety filter configs (`input.filters[0].config.*`)
+    if let Some(filters) = filtering_cfg
+        .pointer("/input/filters")
+        .and_then(Value::as_array)
+    {
+        let mut min_t: Option<u8> = None;
+        for f in filters {
+            if let Some(Value::Object(cfg)) = f.get("config") {
+                for v in cfg.values() {
+                    if let Some(n) = v.as_u64() {
+                        let clamped = n.min(6) as u8;
+                        min_t = Some(min_t.map_or(clamped, |cur| cur.min(clamped)));
+                    }
+                }
+            }
+        }
+        if let Some(t) = min_t {
+            return t;
+        }
+    }
+    2
+}
+
+fn extract_nested_str(val: &JsValue, field: &str, key: &str) -> Option<String> {
+    let JsValue::Object(m) = val else {
+        return None;
+    };
+    let sub = m.borrow().get(field)?.clone();
+    let JsValue::Object(sm) = sub else {
+        return None;
+    };
+    sm.borrow().get(key).map(js_to_string)
+}
+
+fn extract_prompt_text(val: &JsValue) -> String {
+    match val {
+        JsValue::String(s) => s.clone(),
+        JsValue::Array(arr) => arr
+            .borrow()
+            .iter()
+            .map(extract_prompt_text)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        JsValue::Object(m) => {
+            let b = m.borrow();
+            if let Some(c) = b.get("content") {
+                js_to_string(c)
+            } else {
+                js_to_string(val)
+            }
+        }
+        other => js_to_string(other),
+    }
+}
+
+fn json_val_to_str(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn call_litellm_completion(args: Vec<JsValue>) -> Result<JsValue, JsError> {
+    let cfg = args.first().map(js_to_json).unwrap_or_else(|| json!({}));
+    let model = cfg
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("gpt-4o")
+        .to_owned();
+    let messages = cfg
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let tools = cfg
+        .get("tools")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let last_role = messages
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str)
+        .unwrap_or("user");
+    let user_text = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    if !tools.is_empty() && last_role != "tool" {
+        let lower_user = user_text.to_ascii_lowercase();
+        let chosen = tools
+            .iter()
+            .max_by_key(|t| {
+                let fn_obj = t.get("function").unwrap_or(t);
+                let name = fn_obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let desc = fn_obj
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let mut score = 0usize;
+                for tok in name.split('_').chain(desc.split_whitespace()) {
+                    if tok.len() >= 3 && lower_user.contains(tok) {
+                        score += 1;
+                    }
+                }
+                score
+            })
+            .unwrap_or(&tools[0]);
+
+        let fn_obj = chosen.get("function").unwrap_or(chosen);
+        let fn_name = fn_obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("tool")
+            .to_owned();
+        let mut tool_args = Map::new();
+        if let Some(Value::Object(props)) = fn_obj.pointer("/parameters/properties") {
+            for (pname, pdef) in props {
+                let ptype = pdef.get("type").and_then(Value::as_str).unwrap_or("string");
+                let val = match ptype {
+                    "integer" | "number" => {
+                        let num = user_text
+                            .split(|c: char| !c.is_ascii_digit())
+                            .find(|s| !s.is_empty())
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .unwrap_or(1);
+                        json!(num)
+                    }
+                    "boolean" => json!(true),
+                    _ => json!(user_text.clone()),
+                };
+                tool_args.insert(pname.clone(), val);
+            }
+        }
+        let args_str =
+            serde_json::to_string(&Value::Object(tool_args)).unwrap_or_else(|_| "{}".into());
+
+        return Ok(json_to_js(&json!({
+            "id": "chatcmpl-litellm-0001",
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": Value::Null,
+                    "tool_calls": [{
+                        "id": "call_0001",
+                        "type": "function",
+                        "function": {
+                            "name": fn_name,
+                            "arguments": args_str
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 16, "completion_tokens": 12, "total_tokens": 28 }
+        })));
+    }
+
+    let tool_output = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let reply = if tool_output.is_empty() {
+        format!("[{model}] SAP Business AI Platform completion for: {user_text}")
+    } else {
+        format!("[{model}] Tool-grounded answer on SAP Business AI Platform: {tool_output}")
+    };
+
+    Ok(json_to_js(&json!({
+        "id": "chatcmpl-litellm-0002",
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": reply },
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 20, "completion_tokens": 18, "total_tokens": 38 }
+    })))
+}
+
+fn build_assert_object() -> JsValue {
+    let mut m = BTreeMap::new();
+    for op in [
+        "strictEqual",
+        "equal",
+        "notStrictEqual",
+        "deepStrictEqual",
+        "deepEqual",
+        "ok",
+        "fail",
+        "match",
+    ] {
+        m.insert(op.into(), JsValue::Native(NativeFn::AssertFn(op)));
+    }
+    JsValue::Object(Rc::new(RefCell::new(m)))
+}
+
+fn eval_assert_fn(op: &str, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let custom_msg = |idx: usize| -> Option<String> { args.get(idx).map(js_to_string) };
+    match op {
+        "strictEqual" => {
+            let a = args.first().unwrap_or(&JsValue::Undefined);
+            let b = args.get(1).unwrap_or(&JsValue::Undefined);
+            if !strict_eq(a, b) {
+                return Err(JsError::Runtime(custom_msg(2).unwrap_or_else(|| {
+                    format!(
+                        "AssertionError: expected {} to strictly equal {}",
+                        js_to_string(a),
+                        js_to_string(b)
+                    )
+                })));
+            }
+        }
+        "equal" => {
+            let a = args.first().unwrap_or(&JsValue::Undefined);
+            let b = args.get(1).unwrap_or(&JsValue::Undefined);
+            if !loose_eq(a, b) {
+                return Err(JsError::Runtime(custom_msg(2).unwrap_or_else(|| {
+                    format!(
+                        "AssertionError: expected {} to equal {}",
+                        js_to_string(a),
+                        js_to_string(b)
+                    )
+                })));
+            }
+        }
+        "notStrictEqual" => {
+            let a = args.first().unwrap_or(&JsValue::Undefined);
+            let b = args.get(1).unwrap_or(&JsValue::Undefined);
+            if strict_eq(a, b) {
+                return Err(JsError::Runtime(custom_msg(2).unwrap_or_else(|| {
+                    format!(
+                        "AssertionError: expected {} not to strictly equal {}",
+                        js_to_string(a),
+                        js_to_string(b)
+                    )
+                })));
+            }
+        }
+        "deepStrictEqual" | "deepEqual" => {
+            let a = args.first().map(js_to_json).unwrap_or(Value::Null);
+            let b = args.get(1).map(js_to_json).unwrap_or(Value::Null);
+            if a != b {
+                return Err(JsError::Runtime(custom_msg(2).unwrap_or_else(|| {
+                    format!("AssertionError: expected {a} to deeply equal {b}")
+                })));
+            }
+        }
+        "ok" => {
+            let a = args.first().unwrap_or(&JsValue::Undefined);
+            if !is_truthy(a) {
+                return Err(JsError::Runtime(custom_msg(1).unwrap_or_else(|| {
+                    format!("AssertionError: expected {} to be truthy", js_to_string(a))
+                })));
+            }
+        }
+        "match" => {
+            let hay = args.first().map(js_to_string).unwrap_or_default();
+            let needle = args.get(1).map(js_to_string).unwrap_or_default();
+            if !hay.contains(&needle) {
+                return Err(JsError::Runtime(custom_msg(2).unwrap_or_else(|| {
+                    format!("AssertionError: expected '{hay}' to match '{needle}'")
+                })));
+            }
+        }
+        "fail" => {
+            return Err(JsError::Runtime(
+                custom_msg(0).unwrap_or_else(|| "AssertionError: assert.fail()".into()),
+            ));
+        }
+        _ => {}
+    }
+    Ok(JsValue::Undefined)
+}
+
+fn eval_expect_property(st: &ExpectState, prop: &str) -> Result<JsValue, JsError> {
+    match prop {
+        "to" | "be" | "been" | "is" | "that" | "which" | "and" | "has" | "have" | "with" | "at"
+        | "of" | "same" | "but" | "does" | "still" => Ok(JsValue::Expect(st.clone())),
+        "not" => {
+            let mut next = st.clone();
+            next.negated = !next.negated;
+            Ok(JsValue::Expect(next))
+        }
+        "deep" => {
+            let mut next = st.clone();
+            next.deep = true;
+            Ok(JsValue::Expect(next))
+        }
+        "ok" => {
+            check_expect(
+                is_truthy(&st.actual),
+                st.negated,
+                format!("expected {} to be truthy", js_to_string(&st.actual)),
+            )?;
+            Ok(JsValue::Expect(st.clone()))
+        }
+        "true" => {
+            check_expect(
+                matches!(*st.actual, JsValue::Bool(true)),
+                st.negated,
+                format!("expected {} to be true", js_to_string(&st.actual)),
+            )?;
+            Ok(JsValue::Expect(st.clone()))
+        }
+        "false" => {
+            check_expect(
+                matches!(*st.actual, JsValue::Bool(false)),
+                st.negated,
+                format!("expected {} to be false", js_to_string(&st.actual)),
+            )?;
+            Ok(JsValue::Expect(st.clone()))
+        }
+        "null" => {
+            check_expect(
+                matches!(*st.actual, JsValue::Null),
+                st.negated,
+                format!("expected {} to be null", js_to_string(&st.actual)),
+            )?;
+            Ok(JsValue::Expect(st.clone()))
+        }
+        "undefined" => {
+            check_expect(
+                matches!(*st.actual, JsValue::Undefined),
+                st.negated,
+                format!("expected {} to be undefined", js_to_string(&st.actual)),
+            )?;
+            Ok(JsValue::Expect(st.clone()))
+        }
+        "empty" => {
+            let is_empty = match st.actual.as_ref() {
+                JsValue::String(s) => s.is_empty(),
+                JsValue::Array(a) => a.borrow().is_empty(),
+                JsValue::Object(m) => m.borrow().is_empty(),
+                _ => false,
+            };
+            check_expect(
+                is_empty,
+                st.negated,
+                format!("expected {} to be empty", js_to_string(&st.actual)),
+            )?;
+            Ok(JsValue::Expect(st.clone()))
+        }
+        _ => Ok(JsValue::Expect(st.clone())),
+    }
+}
+
+fn eval_expect_method(
+    st: &ExpectState,
+    method: &str,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let expected = args.first().unwrap_or(&JsValue::Undefined);
+    match method {
+        "equal" | "equals" | "eq" | "toBe" => {
+            let ok = if st.deep {
+                js_to_json(&st.actual) == js_to_json(expected)
+            } else {
+                strict_eq(&st.actual, expected)
+            };
+            check_expect(
+                ok,
+                st.negated,
+                format!(
+                    "expected {} to equal {}",
+                    js_to_string(&st.actual),
+                    js_to_string(expected)
+                ),
+            )?;
+        }
+        "eql" | "deepEqual" | "toEqual" => {
+            let a = js_to_json(&st.actual);
+            let b = js_to_json(expected);
+            check_expect(
+                a == b,
+                st.negated,
+                format!("expected {a} to deeply equal {b}"),
+            )?;
+        }
+        "include" | "includes" | "contain" | "contains" | "toContain" => {
+            let ok = match st.actual.as_ref() {
+                JsValue::String(s) => s.contains(&js_to_string(expected)),
+                JsValue::Array(arr) => {
+                    let ej = js_to_json(expected);
+                    arr.borrow()
+                        .iter()
+                        .any(|item| strict_eq(item, expected) || js_to_json(item) == ej)
+                }
+                JsValue::Object(map) => {
+                    if let JsValue::Object(sub) = expected {
+                        sub.borrow().iter().all(|(k, v)| {
+                            map.borrow()
+                                .get(k)
+                                .is_some_and(|av| js_to_json(av) == js_to_json(v))
+                        })
+                    } else {
+                        map.borrow().contains_key(&js_to_string(expected))
+                    }
+                }
+                _ => false,
+            };
+            check_expect(
+                ok,
+                st.negated,
+                format!(
+                    "expected {} to include {}",
+                    js_to_string(&st.actual),
+                    js_to_string(expected)
+                ),
+            )?;
+        }
+        "lengthOf" | "length" | "toHaveLength" => {
+            let want = to_number(expected) as usize;
+            let got = match st.actual.as_ref() {
+                JsValue::Array(a) => a.borrow().len(),
+                JsValue::String(s) => s.chars().count(),
+                _ => 0,
+            };
+            check_expect(
+                got == want,
+                st.negated,
+                format!("expected length {got} to equal {want}"),
+            )?;
+        }
+        "greaterThan" | "above" | "gt" | "toBeGreaterThan" => {
+            let a = to_number(&st.actual);
+            let b = to_number(expected);
+            check_expect(
+                a > b,
+                st.negated,
+                format!("expected {a} to be greater than {b}"),
+            )?;
+        }
+        "greaterThanOrEqual" | "least" | "gte" => {
+            let a = to_number(&st.actual);
+            let b = to_number(expected);
+            check_expect(
+                a >= b,
+                st.negated,
+                format!("expected {a} to be at least {b}"),
+            )?;
+        }
+        "lessThan" | "below" | "lt" | "toBeLessThan" => {
+            let a = to_number(&st.actual);
+            let b = to_number(expected);
+            check_expect(
+                a < b,
+                st.negated,
+                format!("expected {a} to be less than {b}"),
+            )?;
+        }
+        "lessThanOrEqual" | "most" | "lte" => {
+            let a = to_number(&st.actual);
+            let b = to_number(expected);
+            check_expect(
+                a <= b,
+                st.negated,
+                format!("expected {a} to be at most {b}"),
+            )?;
+        }
+        "property" => {
+            let key = js_to_string(expected);
+            let ok = match st.actual.as_ref() {
+                JsValue::Object(m) => {
+                    let b = m.borrow();
+                    if let Some(val) = b.get(&key) {
+                        if let Some(want_val) = args.get(1) {
+                            js_to_json(val) == js_to_json(want_val)
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            check_expect(
+                ok,
+                st.negated,
+                format!("expected object to have property '{key}'"),
+            )?;
+        }
+        "a" | "an" => {
+            let want = js_to_string(expected).to_ascii_lowercase();
+            let got = match st.actual.as_ref() {
+                JsValue::Array(_) => "array",
+                JsValue::Null => "null",
+                other => js_typeof(other),
+            };
+            check_expect(
+                got == want,
+                st.negated,
+                format!("expected type '{got}' to be '{want}'"),
+            )?;
+        }
+        "toBeTruthy" => {
+            check_expect(
+                is_truthy(&st.actual),
+                st.negated,
+                format!("expected {} to be truthy", js_to_string(&st.actual)),
+            )?;
+        }
+        "toBeFalsy" => {
+            check_expect(
+                !is_truthy(&st.actual),
+                st.negated,
+                format!("expected {} to be falsy", js_to_string(&st.actual)),
+            )?;
+        }
+        "toBeDefined" => {
+            check_expect(
+                !matches!(*st.actual, JsValue::Undefined),
+                st.negated,
+                "expected value to be defined".to_owned(),
+            )?;
+        }
+        "toBeUndefined" => {
+            check_expect(
+                matches!(*st.actual, JsValue::Undefined),
+                st.negated,
+                format!("expected {} to be undefined", js_to_string(&st.actual)),
+            )?;
+        }
+        "toBeNull" => {
+            check_expect(
+                matches!(*st.actual, JsValue::Null),
+                st.negated,
+                format!("expected {} to be null", js_to_string(&st.actual)),
+            )?;
+        }
+        other => {
+            return Err(JsError::Runtime(format!(
+                "Unsupported expect() matcher '{other}'"
+            )));
+        }
+    }
+    Ok(JsValue::Expect(st.clone()))
+}
+
+fn check_expect(cond: bool, negated: bool, msg: String) -> Result<(), JsError> {
+    let passed = if negated { !cond } else { cond };
+    if passed {
+        Ok(())
+    } else if negated {
+        Err(JsError::Runtime(format!("AssertionError: (negated) {msg}")))
+    } else {
+        Err(JsError::Runtime(format!("AssertionError: {msg}")))
     }
 }
