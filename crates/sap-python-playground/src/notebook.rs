@@ -10,15 +10,23 @@ use crate::ml_algorithms::{
     ChartSpecData, DfData, FeatureImportanceData, HanaDfSpec, UnifiedReportData,
 };
 use crate::parser::parse;
-use crate::value::{EnvFrame, PyValue, dict_get};
+use crate::value::{EnvFrame, PyException, PyValue, dict_get};
 use crate::vm::Vm;
 use sap_playground_core::{
-    DiagnosticSeverity, NotebookCellInput, NotebookCellKind, NotebookCellResult,
-    NotebookChartOutput, NotebookTableOutput, PlaygroundDiagnostic, RuntimeContext,
-    VirtualMeshHandler, WorkspaceFile, validate_workspace,
+    ConsoleLevel, DiagnosticSeverity, MAX_WORKSPACE_SOURCE_BYTES, NotebookCellInput,
+    NotebookCellKind, NotebookCellResult, NotebookChartOutput, NotebookTableOutput,
+    PlaygroundDiagnostic, RuntimeContext, VirtualMeshHandler, WorkspaceFile, validate_workspace,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// Maximum number of cells permitted in a single sandbox notebook execution.
+pub const MAX_NOTEBOOK_CELLS: usize = 200;
+
+/// Maximum recursive `%run` depth to prevent circular notebook/script loops.
+const MAX_MAGIC_RUN_DEPTH: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,22 +102,36 @@ pub fn run_python_notebook(
         && let Err(err) = validate_workspace(files)
     {
         let msg = err.to_string();
-        return NotebookExecutionResult {
-            ok: false,
-            cells: Vec::new(),
-            total_fuel_used: 0,
-            diagnostics: vec![PlaygroundDiagnostic {
-                code: "SANDBOX_LIMIT".to_owned(),
-                severity: DiagnosticSeverity::Error,
-                message: msg,
-                file: "notebook.ipynb".to_owned(),
-                line: 1,
-                column: 1,
-                end_line: None,
-                end_column: None,
-                quick_fix: None,
-            }],
+        let code = if msg.contains("SANDBOX_LIMIT_FILES") {
+            "SANDBOX_LIMIT_FILES"
+        } else if msg.contains("SANDBOX_LIMIT_SIZE") {
+            "SANDBOX_LIMIT_SIZE"
+        } else {
+            "SANDBOX_LIMIT"
         };
+        return limit_error_result(code, msg);
+    }
+
+    if cells.len() > MAX_NOTEBOOK_CELLS {
+        return limit_error_result(
+            "SANDBOX_LIMIT_FILES",
+            format!(
+                "SANDBOX_LIMIT_FILES: notebook has {} cells (max {MAX_NOTEBOOK_CELLS})",
+                cells.len()
+            ),
+        );
+    }
+
+    let files_bytes: usize = files.iter().map(|f| f.name.len() + f.content.len()).sum();
+    let cells_bytes: usize = cells.iter().map(|c| c.id.len() + c.source.len()).sum();
+    let total_bytes = files_bytes.saturating_add(cells_bytes);
+    if total_bytes > MAX_WORKSPACE_SOURCE_BYTES {
+        return limit_error_result(
+            "SANDBOX_LIMIT_SIZE",
+            format!(
+                "SANDBOX_LIMIT_SIZE: notebook + workspace has {total_bytes} bytes (max {MAX_WORKSPACE_SOURCE_BYTES})"
+            ),
+        );
     }
 
     let mut vm = Vm::new(files, ctx.clone(), vcap_services, mesh);
@@ -153,33 +175,7 @@ pub fn run_python_notebook(
         vm.pending_charts.clear();
 
         let cell_file = format!("cell[{}]:{}", exec_counter, cell.id);
-        let program = match parse(&cell.source) {
-            Ok(p) => p,
-            Err(err) => {
-                let diag = err.into_diagnostic(&cell_file);
-                let tb = format!(
-                    "Traceback (most recent call last):\n  Cell [{}], line {}, col {}\nSyntaxError: {}",
-                    exec_counter, diag.line, diag.column, diag.message
-                );
-                diagnostics.push(diag);
-                results.push(NotebookCellResult {
-                    id: cell.id.clone(),
-                    kind: NotebookCellKind::Code,
-                    execution_count: Some(exec_counter),
-                    ok: false,
-                    stdout: Vec::new(),
-                    result_text: None,
-                    tables: Vec::new(),
-                    charts: Vec::new(),
-                    error: Some(tb),
-                    fuel_used: vm.fuel.used().saturating_sub(fuel_before),
-                });
-                overall_ok = false;
-                break;
-            }
-        };
-
-        match vm.exec_cell(&program, &globals) {
+        match execute_cell_with_magics(&mut vm, &globals, &cell.source, &cell_file, 0) {
             Ok(last_val) => {
                 let stdout: Vec<String> = vm.console.entries()[console_before..]
                     .iter()
@@ -201,7 +197,7 @@ pub fn run_python_notebook(
                     result_text = Some(rendered);
                 }
 
-                // Include any charts emitted via plot_bar / plot_line during the cell
+                // Include any charts emitted via plot_bar / plot_line / EDAVisualizer during the cell
                 for pending in vm.pending_charts.drain(..) {
                     let already = charts.iter().any(|c| {
                         c.title == pending.title
@@ -226,7 +222,33 @@ pub fn run_python_notebook(
                     fuel_used: vm.fuel.used().saturating_sub(fuel_before),
                 });
             }
-            Err(exc) => {
+            Err(CellExecError::Syntax(diag)) => {
+                let diag = *diag;
+                let stdout: Vec<String> = vm.console.entries()[console_before..]
+                    .iter()
+                    .map(|e| e.text.clone())
+                    .collect();
+                let tb = format!(
+                    "Traceback (most recent call last):\n  Cell [{}], line {}, col {}\nSyntaxError: {}",
+                    exec_counter, diag.line, diag.column, diag.message
+                );
+                diagnostics.push(diag);
+                results.push(NotebookCellResult {
+                    id: cell.id.clone(),
+                    kind: NotebookCellKind::Code,
+                    execution_count: Some(exec_counter),
+                    ok: false,
+                    stdout,
+                    result_text: None,
+                    tables: Vec::new(),
+                    charts: Vec::new(),
+                    error: Some(tb),
+                    fuel_used: vm.fuel.used().saturating_sub(fuel_before),
+                });
+                overall_ok = false;
+                break;
+            }
+            Err(CellExecError::Runtime(exc)) => {
                 let stdout: Vec<String> = vm.console.entries()[console_before..]
                     .iter()
                     .map(|e| e.text.clone())
@@ -276,6 +298,289 @@ pub fn run_python_notebook(
         total_fuel_used: vm.fuel.used(),
         diagnostics,
     }
+}
+
+fn limit_error_result(code: &str, message: String) -> NotebookExecutionResult {
+    NotebookExecutionResult {
+        ok: false,
+        cells: Vec::new(),
+        total_fuel_used: 0,
+        diagnostics: vec![PlaygroundDiagnostic {
+            code: code.to_owned(),
+            severity: DiagnosticSeverity::Error,
+            message,
+            file: "notebook.ipynb".to_owned(),
+            line: 1,
+            column: 1,
+            end_line: None,
+            end_column: None,
+            quick_fix: None,
+        }],
+    }
+}
+
+enum CellExecError {
+    Syntax(Box<PlaygroundDiagnostic>),
+    Runtime(PyException),
+}
+
+enum CellStep {
+    Code(String),
+    RunFile(String),
+}
+
+/// Preprocesses IPython cell/line magics (`%run`, `%env`, `%matplotlib`, `%load_ext`,
+/// `%%capture`, `!pip install ...`) into executable steps without mutating lines inside
+/// triple-quoted string literals.
+fn preprocess_cell_source(source: &str) -> Vec<CellStep> {
+    let mut steps: Vec<CellStep> = Vec::new();
+    let mut code_lines: Vec<String> = Vec::new();
+    let mut in_triple_quote: Option<&'static str> = None;
+    let mut seen_non_empty = false;
+    let mut skip_shell_cell = false;
+
+    for raw_line in source.lines() {
+        if skip_shell_cell {
+            code_lines.push("pass".to_owned());
+            continue;
+        }
+        let trimmed = raw_line.trim();
+        let indent_len = raw_line.len() - raw_line.trim_start().len();
+        let indent = &raw_line[..indent_len];
+
+        if in_triple_quote.is_none() {
+            if !seen_non_empty && !trimmed.is_empty() {
+                seen_non_empty = true;
+                if let Some(rest) = trimmed.strip_prefix("%%") {
+                    let magic_name = rest
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if matches!(magic_name.as_str(), "bash" | "sh" | "script") {
+                        skip_shell_cell = true;
+                    }
+                    code_lines.push(format!("{indent}pass"));
+                    continue;
+                }
+            }
+
+            if trimmed.starts_with('%') || trimmed.starts_with('!') {
+                if let Some(target) = parse_percent_run(trimmed) {
+                    if !code_lines.is_empty() {
+                        steps.push(CellStep::Code(code_lines.join("\n")));
+                        code_lines.clear();
+                    }
+                    steps.push(CellStep::RunFile(target));
+                    continue;
+                }
+                if let Some((key, val)) = parse_percent_env(trimmed) {
+                    let k_json =
+                        serde_json::to_string(&key).unwrap_or_else(|_| format!("\"{key}\""));
+                    let v_json =
+                        serde_json::to_string(&val).unwrap_or_else(|_| format!("\"{val}\""));
+                    code_lines.push(format!(
+                        "{indent}__import__('os').environ[{k_json}] = {v_json}"
+                    ));
+                    continue;
+                }
+                if let Some(rest) = trimmed
+                    .strip_prefix("%time ")
+                    .or_else(|| trimmed.strip_prefix("%timeit "))
+                {
+                    code_lines.push(format!("{indent}{rest}"));
+                    continue;
+                }
+                // Handle %matplotlib inline, %load_ext ..., !pip install ..., etc. cleanly
+                code_lines.push(format!("{indent}pass"));
+                continue;
+            }
+        }
+
+        // Track triple-quote delimiters so `%` / `!` inside multiline strings are untouched
+        update_triple_quote_state(raw_line, &mut in_triple_quote);
+        code_lines.push(raw_line.to_owned());
+    }
+
+    if !code_lines.is_empty() {
+        steps.push(CellStep::Code(code_lines.join("\n")));
+    }
+    steps
+}
+
+fn update_triple_quote_state(line: &str, state: &mut Option<&'static str>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if state.is_none() && bytes[i] == b'#' {
+            break;
+        }
+        if &bytes[i..i + 3] == b"\"\"\"" {
+            match *state {
+                None => *state = Some("\"\"\""),
+                Some("\"\"\"") => *state = None,
+                _ => {}
+            }
+            i += 3;
+            continue;
+        }
+        if &bytes[i..i + 3] == b"'''" {
+            match *state {
+                None => *state = Some("'''"),
+                Some("'''") => *state = None,
+                _ => {}
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn parse_percent_run(trimmed: &str) -> Option<String> {
+    let rest = trimmed
+        .strip_prefix("%run ")
+        .or_else(|| trimmed.strip_prefix("%run\t"))?
+        .trim();
+    if rest.is_empty() {
+        return None;
+    }
+    // Skip optional flags like `-i`, `-e`, `-n`
+    let mut remaining = rest;
+    while remaining.starts_with('-') {
+        let idx = remaining.find(char::is_whitespace)?;
+        remaining = remaining[idx..].trim_start();
+    }
+    let target = if let Some(inner) = remaining.strip_prefix('"') {
+        inner.split('"').next().unwrap_or("").trim()
+    } else if let Some(inner) = remaining.strip_prefix('\'') {
+        inner.split('\'').next().unwrap_or("").trim()
+    } else {
+        remaining
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim()
+    };
+    if target.is_empty() {
+        None
+    } else {
+        Some(target.to_owned())
+    }
+}
+
+fn parse_percent_env(trimmed: &str) -> Option<(String, String)> {
+    let rest = trimmed
+        .strip_prefix("%env ")
+        .or_else(|| trimmed.strip_prefix("%env\t"))?
+        .trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let (k, v) = if let Some((k, v)) = rest.split_once('=') {
+        (k.trim(), v.trim())
+    } else if let Some((k, v)) = rest.split_once(char::is_whitespace) {
+        (k.trim(), v.trim())
+    } else {
+        return None;
+    };
+    if k.is_empty() {
+        return None;
+    }
+    let clean_v = v
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(v);
+    Some((k.to_owned(), clean_v.to_owned()))
+}
+
+fn execute_cell_with_magics(
+    vm: &mut Vm<'_>,
+    globals: &Rc<RefCell<EnvFrame>>,
+    source: &str,
+    cell_file: &str,
+    depth: usize,
+) -> Result<Option<PyValue>, CellExecError> {
+    if depth > MAX_MAGIC_RUN_DEPTH {
+        return Err(CellExecError::Runtime(PyException::new(
+            "RecursionError",
+            format!("Maximum %run nesting depth ({MAX_MAGIC_RUN_DEPTH}) exceeded"),
+        )));
+    }
+    let steps = preprocess_cell_source(source);
+    let mut last_val: Option<PyValue> = None;
+
+    for step in steps {
+        match step {
+            CellStep::Code(code) => {
+                let program = parse(&code)
+                    .map_err(|e| CellExecError::Syntax(Box::new(e.into_diagnostic(cell_file))))?;
+                let val = vm
+                    .exec_cell(&program, globals)
+                    .map_err(CellExecError::Runtime)?;
+                if val.is_some() {
+                    last_val = val;
+                }
+            }
+            CellStep::RunFile(target) => {
+                let Some(resolved_key) = vm.vfs_resolve_key(&target) else {
+                    vm.console.push(
+                        ConsoleLevel::Info,
+                        format!(
+                            "[notebook] %run target '{target}' not found in workspace; skipping"
+                        ),
+                    );
+                    continue;
+                };
+                let content = vm
+                    .vfs_files
+                    .borrow()
+                    .get(&resolved_key)
+                    .cloned()
+                    .unwrap_or_default();
+                if resolved_key.to_ascii_lowercase().ends_with(".ipynb") {
+                    let sub_cells = parse_ipynb(&content).map_err(|e| {
+                        CellExecError::Runtime(PyException::new(
+                            "RuntimeError",
+                            format!("%run failed to parse '{target}': {e}"),
+                        ))
+                    })?;
+                    for (idx, sub_cell) in sub_cells.iter().enumerate() {
+                        if sub_cell.kind != NotebookCellKind::Code {
+                            continue;
+                        }
+                        let sub_file = format!("{resolved_key}:cell[{}]", idx + 1);
+                        let v = execute_cell_with_magics(
+                            vm,
+                            globals,
+                            &sub_cell.source,
+                            &sub_file,
+                            depth + 1,
+                        )?;
+                        if v.is_some() {
+                            last_val = v;
+                        }
+                    }
+                } else {
+                    let v =
+                        execute_cell_with_magics(vm, globals, &content, &resolved_key, depth + 1)?;
+                    if v.is_some() {
+                        last_val = v;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(last_val)
 }
 
 fn extract_rich_outputs(

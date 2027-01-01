@@ -144,14 +144,475 @@ fn extract_masking_entities(vm: &mut Vm<'_>, masking: &PyValue) -> Vec<String> {
             }
         }
     }
-    if let Some(providers) = get_inst_attr(masking, "providers")
-        && let Ok(plist) = vm.to_iterable_vec(&providers)
-    {
-        for p in plist {
-            out.extend(extract_masking_entities(vm, &p));
+    for prov_attr in ["providers", "masking_providers"] {
+        if let Some(providers) = get_inst_attr(masking, prov_attr)
+            && let Ok(plist) = vm.to_iterable_vec(&providers)
+        {
+            for p in plist {
+                out.extend(extract_masking_entities(vm, &p));
+            }
         }
     }
     out
+}
+
+fn extract_filter_threshold(vm: &mut Vm<'_>, cf: &PyValue) -> u8 {
+    if let Some(t) = get_inst_attr(cf, "threshold")
+        .or_else(|| get_inst_attr(cf, "violence"))
+        .or_else(|| get_inst_attr(cf, "hate"))
+        .or_else(|| get_inst_attr(cf, "self_harm"))
+        .and_then(|v| v.as_int())
+    {
+        return t.clamp(0, 6) as u8;
+    }
+    if let Some(inp) = get_inst_attr(cf, "input").filter(|v| !matches!(v, PyValue::None)) {
+        return extract_filter_threshold(vm, &inp);
+    }
+    if let Some(flist_v) = get_inst_attr(cf, "filters")
+        && let Ok(flist) = vm.to_iterable_vec(&flist_v)
+        && let Some(first) = flist.first()
+    {
+        return extract_filter_threshold(vm, first);
+    }
+    2
+}
+
+fn run_orchestration_pipeline(
+    vm: &mut Vm<'_>,
+    args: Vec<PyValue>,
+    kwargs: BTreeMap<String, PyValue>,
+) -> Result<PyValue, PyException> {
+    let self_val = args.first().cloned().unwrap_or(PyValue::None);
+    let config = kwargs
+        .get("config")
+        .or_else(|| args.get(1))
+        .cloned()
+        .or_else(|| get_inst_attr(&self_val, "config"))
+        .ok_or_else(|| {
+            PyException::new("TypeError", "OrchestrationService.run() requires 'config'")
+        })?;
+
+    let tpl_vals = collect_template_values(
+        vm,
+        kwargs
+            .get("template_values")
+            .or_else(|| kwargs.get("placeholder_values"))
+            .or_else(|| args.get(2)),
+    )?;
+
+    // Support both flat v1 OrchestrationConfig and nested v2 OrchestrationConfig(modules=ModuleConfig(...))
+    let modules_cfg = get_inst_attr(&config, "modules").filter(|v| !matches!(v, PyValue::None));
+    let prompt_tpl_mod = modules_cfg
+        .as_ref()
+        .and_then(|m| get_inst_attr(m, "prompt_templating"))
+        .or_else(|| get_inst_attr(&config, "prompt_templating"))
+        .filter(|v| !matches!(v, PyValue::None));
+
+    let template_obj = get_inst_attr(&config, "template")
+        .or_else(|| {
+            prompt_tpl_mod
+                .as_ref()
+                .and_then(|pt| get_inst_attr(pt, "prompt"))
+        })
+        .or_else(|| {
+            modules_cfg
+                .as_ref()
+                .and_then(|m| get_inst_attr(m, "prompt_template"))
+        })
+        .or_else(|| prompt_tpl_mod.clone())
+        .filter(|v| !matches!(v, PyValue::None));
+
+    // 1. Render template messages
+    let mut messages: Vec<(String, String)> = Vec::new();
+    if let Some(tpl) = &template_obj {
+        let msgs_opt = get_inst_attr(tpl, "messages").or_else(|| get_inst_attr(tpl, "template"));
+        if let Some(msgs_v) = msgs_opt {
+            for m in vm.to_iterable_vec(&msgs_v)? {
+                let (role, raw_content) = match &m {
+                    PyValue::Dict(d) => {
+                        let e = d.borrow();
+                        let r = dict_get(&e, &PyValue::Str("role".to_owned()))
+                            .map(|v| v.to_str_basic())
+                            .unwrap_or_else(|| "user".to_owned());
+                        let c = dict_get(&e, &PyValue::Str("content".to_owned()))
+                            .map(|v| v.to_str_basic())
+                            .unwrap_or_default();
+                        (r, c)
+                    }
+                    _ => (
+                        get_inst_str(&m, "role").unwrap_or_else(|| "user".to_owned()),
+                        get_inst_str(&m, "content").unwrap_or_else(|| m.to_str_basic()),
+                    ),
+                };
+                messages.push((role, render_template_text(&raw_content, &tpl_vals)));
+            }
+        }
+    }
+    if messages.is_empty() {
+        let fallback = tpl_vals
+            .values()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| "SAP Business AI Platform orchestration query".to_owned());
+        messages.push(("user".to_owned(), fallback));
+    }
+
+    // 2. Data Masking (via sap_playground_core::mask_pii)
+    let mut all_masked_entities: Vec<PyValue> = Vec::new();
+    let mut masked_user_text = messages
+        .iter()
+        .rev()
+        .find(|(r, _)| r == "user")
+        .map(|(_, c)| c.clone())
+        .unwrap_or_default();
+
+    let masking_cfg = get_inst_attr(&config, "data_masking")
+        .or_else(|| get_inst_attr(&config, "masking"))
+        .or_else(|| {
+            modules_cfg
+                .as_ref()
+                .and_then(|m| get_inst_attr(m, "masking"))
+        })
+        .filter(|v| !matches!(v, PyValue::None));
+
+    let input_masking_obj = if let Some(masking) = masking_cfg {
+        let enabled = extract_masking_entities(vm, &masking);
+        for (role, content) in &mut messages {
+            let res = mask_pii(content, &enabled);
+            *content = res.masked_text.clone();
+            if role == "user" {
+                masked_user_text = res.masked_text.clone();
+            }
+            for ent in res.entities {
+                all_masked_entities.push(PyValue::dict(vec![
+                    (PyValue::Str("kind".to_owned()), PyValue::Str(ent.kind)),
+                    (
+                        PyValue::Str("placeholder".to_owned()),
+                        PyValue::Str(ent.placeholder),
+                    ),
+                    (
+                        PyValue::Str("original_len".to_owned()),
+                        PyValue::Int(ent.original_len as i64),
+                    ),
+                ]));
+            }
+        }
+        let msg_summary = if all_masked_entities.is_empty() {
+            "No PII detected".to_owned()
+        } else {
+            format!(
+                "Masked {} PII entit{} via SAP Data Privacy Integration",
+                all_masked_entities.len(),
+                if all_masked_entities.len() == 1 {
+                    "y"
+                } else {
+                    "ies"
+                }
+            )
+        };
+        let masked_tpl: Vec<PyValue> = messages
+            .iter()
+            .map(|(r, c)| {
+                PyValue::dict(vec![
+                    (PyValue::Str("role".to_owned()), PyValue::Str(r.clone())),
+                    (PyValue::Str("content".to_owned()), PyValue::Str(c.clone())),
+                ])
+            })
+            .collect();
+        make_obj(
+            "InputMaskingResult",
+            vec![
+                ("message", PyValue::Str(msg_summary)),
+                ("masked_text", PyValue::Str(masked_user_text.clone())),
+                ("entities", PyValue::list(all_masked_entities.clone())),
+                (
+                    "data",
+                    PyValue::dict(vec![
+                        (
+                            PyValue::Str("masked_template".to_owned()),
+                            PyValue::list(masked_tpl),
+                        ),
+                        (
+                            PyValue::Str("masked_text".to_owned()),
+                            PyValue::Str(masked_user_text.clone()),
+                        ),
+                        (
+                            PyValue::Str("entities".to_owned()),
+                            PyValue::list(all_masked_entities),
+                        ),
+                    ]),
+                ),
+            ],
+        )
+    } else {
+        PyValue::None
+    };
+
+    // 3. Content Filter (via sap_playground_core::evaluate_content_filter)
+    let mut blocked_violations: Vec<String> = Vec::new();
+    let filtering_cfg = get_inst_attr(&config, "content_filter")
+        .or_else(|| get_inst_attr(&config, "input_filters"))
+        .or_else(|| get_inst_attr(&config, "filtering"))
+        .or_else(|| {
+            modules_cfg
+                .as_ref()
+                .and_then(|m| get_inst_attr(m, "filtering"))
+        })
+        .filter(|v| !matches!(v, PyValue::None));
+
+    let input_filtering_obj = if let Some(cf) = filtering_cfg {
+        let threshold = extract_filter_threshold(vm, &cf);
+        let combined: String = messages
+            .iter()
+            .map(|(_, c)| c.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (passed, violations) = evaluate_content_filter(&combined, threshold);
+        blocked_violations = violations.clone();
+        let viol_py = PyValue::list(violations.into_iter().map(PyValue::Str).collect());
+        make_obj(
+            "ContentFilterResult",
+            vec![
+                ("passed", PyValue::Bool(passed)),
+                ("violations", viol_py.clone()),
+                (
+                    "data",
+                    PyValue::dict(vec![
+                        (PyValue::Str("passed".to_owned()), PyValue::Bool(passed)),
+                        (PyValue::Str("violations".to_owned()), viol_py),
+                    ]),
+                ),
+            ],
+        )
+    } else {
+        PyValue::None
+    };
+
+    // 4. Grounding Module (queries SAP_DOCS_VECTORS in vm.hana)
+    let mut grounded_docs: Vec<(String, String, f64)> = Vec::new();
+    let grounding_cfg = get_inst_attr(&config, "grounding")
+        .or_else(|| {
+            modules_cfg
+                .as_ref()
+                .and_then(|m| get_inst_attr(m, "grounding"))
+        })
+        .filter(|v| !matches!(v, PyValue::None));
+
+    let grounding_obj = if let Some(gm) = grounding_cfg {
+        let top_k = get_inst_attr(&gm, "top_k")
+            .and_then(|v| v.as_int())
+            .unwrap_or(2)
+            .clamp(1, 10) as usize;
+        let query_vec = deterministic_embedding(&masked_user_text);
+        let sql = format!(
+            "SELECT TITLE, CONTENT, COSINE_SIMILARITY(EMBEDDING, TO_REAL_VECTOR(?)) AS SCORE \
+             FROM SAP_DOCS_VECTORS ORDER BY SCORE DESC LIMIT {top_k}"
+        );
+        if let Ok(res) = vm
+            .hana
+            .borrow_mut()
+            .execute(&sql, &[SqlValue::Vector(query_vec)])
+        {
+            for row in res.rows {
+                let title = row.first().map(SqlValue::display_str).unwrap_or_default();
+                let content = row.get(1).map(SqlValue::display_str).unwrap_or_default();
+                let score = row.get(2).and_then(SqlValue::as_f64).unwrap_or(0.0);
+                grounded_docs.push((title, content, score));
+            }
+        }
+        let docs_py: Vec<PyValue> = grounded_docs
+            .iter()
+            .map(|(t, c, s)| {
+                PyValue::dict(vec![
+                    (PyValue::Str("title".to_owned()), PyValue::Str(t.clone())),
+                    (PyValue::Str("content".to_owned()), PyValue::Str(c.clone())),
+                    (
+                        PyValue::Str("score".to_owned()),
+                        PyValue::Float((*s * 1000.0).round() / 1000.0),
+                    ),
+                ])
+            })
+            .collect();
+        let context_str = grounded_docs
+            .iter()
+            .map(|(t, c, s)| format!("{t}: {c} (score={s:.3})"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        make_obj(
+            "GroundingResult",
+            vec![
+                ("documents", PyValue::list(docs_py.clone())),
+                (
+                    "data",
+                    PyValue::dict(vec![
+                        (
+                            PyValue::Str("grounding_result".to_owned()),
+                            PyValue::Str(context_str),
+                        ),
+                        (PyValue::Str("documents".to_owned()), PyValue::list(docs_py)),
+                    ]),
+                ),
+            ],
+        )
+    } else {
+        PyValue::None
+    };
+
+    // 5. Generate Orchestration response
+    let llm_obj = get_inst_attr(&config, "llm")
+        .or_else(|| modules_cfg.as_ref().and_then(|m| get_inst_attr(m, "llm")))
+        .or_else(|| {
+            prompt_tpl_mod
+                .as_ref()
+                .and_then(|pt| get_inst_attr(pt, "model"))
+        });
+    let model_name = llm_obj
+        .and_then(|l| get_inst_str(&l, "name"))
+        .unwrap_or_else(|| "gpt-4o".to_owned());
+
+    let (content, finish_reason) = if !blocked_violations.is_empty() {
+        (
+            format!(
+                "[Blocked by SAP Generative AI Hub ContentFilter: {}]",
+                blocked_violations.join(", ")
+            ),
+            "content_filter".to_owned(),
+        )
+    } else if !grounded_docs.is_empty() {
+        let cites = grounded_docs
+            .iter()
+            .map(|(t, c, _)| format!("{t} ({c})"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        (
+            format!(
+                "[SAP Generative AI Hub Orchestration ({model_name})] Grounded response for \"{masked_user_text}\": Using SAP HANA Cloud Vector Engine grounding ({cites}) on SAP AI Core."
+            ),
+            "stop".to_owned(),
+        )
+    } else {
+        (
+            format!(
+                "[SAP Generative AI Hub Orchestration ({model_name})] Processed prompt: \"{masked_user_text}\" safely via SAP Business AI Platform orchestration."
+            ),
+            "stop".to_owned(),
+        )
+    };
+
+    let msg_obj = make_obj(
+        "OrchestrationMessage",
+        vec![
+            ("role", PyValue::Str("assistant".to_owned())),
+            ("content", PyValue::Str(content.clone())),
+        ],
+    );
+    let choice_obj = make_obj(
+        "OrchestrationChoice",
+        vec![
+            ("index", PyValue::Int(0)),
+            ("message", msg_obj),
+            ("finish_reason", PyValue::Str(finish_reason)),
+        ],
+    );
+    let prompt_tokens = masked_user_text.split_whitespace().count().max(1) as i64;
+    let comp_tokens = content.split_whitespace().count().max(1) as i64;
+    let orch_result = make_obj(
+        "LLMResult",
+        vec![
+            ("id", PyValue::Str("orch-sap-genai-hub-001".to_owned())),
+            ("model", PyValue::Str(model_name)),
+            ("choices", PyValue::list(vec![choice_obj])),
+            (
+                "usage",
+                make_obj(
+                    "TokenUsage",
+                    vec![
+                        ("prompt_tokens", PyValue::Int(prompt_tokens)),
+                        ("completion_tokens", PyValue::Int(comp_tokens)),
+                        ("total_tokens", PyValue::Int(prompt_tokens + comp_tokens)),
+                    ],
+                ),
+            ),
+        ],
+    );
+
+    let module_results = make_obj(
+        "ModuleResults",
+        vec![
+            ("input_masking", input_masking_obj),
+            ("input_filtering", input_filtering_obj),
+            ("grounding", grounding_obj),
+            ("llm", orch_result.clone()),
+            (
+                "templating",
+                PyValue::list(
+                    messages
+                        .into_iter()
+                        .map(|(r, c)| {
+                            PyValue::dict(vec![
+                                (PyValue::Str("role".to_owned()), PyValue::Str(r)),
+                                (PyValue::Str("content".to_owned()), PyValue::Str(c)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ],
+    );
+
+    let resp_cls = PyClass::new("OrchestrationResponse", Vec::new());
+    let content_for_get = content;
+    resp_cls.attrs.borrow_mut().insert(
+        "get_content".to_owned(),
+        PyValue::native_fn("OrchestrationResponse.get_content", move |_, _, _| {
+            Ok(PyValue::Str(content_for_get.clone()))
+        }),
+    );
+    let resp_inst = PyInstance::instantiate(resp_cls);
+    if let PyValue::Instance(i) = &resp_inst {
+        let mut b = i.borrow_mut();
+        b.attrs
+            .insert("orchestration_result".to_owned(), orch_result.clone());
+        b.attrs.insert("final_result".to_owned(), orch_result);
+        b.attrs.insert("module_results".to_owned(), module_results);
+    }
+    Ok(resp_inst)
+}
+
+fn make_orchestration_service_class() -> Rc<PyClass> {
+    let service_cls = PyClass::new("OrchestrationService", Vec::new());
+    {
+        let sc = Rc::clone(&service_cls);
+        let mut attrs = service_cls.attrs.borrow_mut();
+        attrs.insert(
+            "__new__".to_owned(),
+            PyValue::native_fn("OrchestrationService.__new__", move |_, args, kwargs| {
+                let inst = PyInstance::instantiate(Rc::clone(&sc));
+                if let PyValue::Instance(i) = &inst {
+                    let mut b = i.borrow_mut();
+                    if let Some(url) = args.get(1).or_else(|| kwargs.get("api_url")) {
+                        b.attrs.insert("api_url".to_owned(), url.clone());
+                    }
+                    if let Some(cfg) = args.get(2).or_else(|| kwargs.get("config")) {
+                        b.attrs.insert("config".to_owned(), cfg.clone());
+                    }
+                }
+                Ok(inst)
+            }),
+        );
+        attrs.insert(
+            "run".to_owned(),
+            PyValue::native_fn("OrchestrationService.run", run_orchestration_pipeline),
+        );
+        attrs.insert(
+            "stream".to_owned(),
+            PyValue::native_fn("OrchestrationService.stream", |vm, args, kwargs| {
+                let resp = run_orchestration_pipeline(vm, args, kwargs)?;
+                Ok(PyValue::list(vec![resp]))
+            }),
+        );
+    }
+    service_cls
 }
 
 pub(crate) fn build_gen_ai_hub_orchestration_modules() -> BTreeMap<String, PyValue> {
@@ -203,353 +664,7 @@ pub(crate) fn build_gen_ai_hub_orchestration_modules() -> BTreeMap<String, PyVal
         &[],
     );
 
-    let service_cls = PyClass::new("OrchestrationService", Vec::new());
-    {
-        let sc = Rc::clone(&service_cls);
-        let mut attrs = service_cls.attrs.borrow_mut();
-        attrs.insert(
-            "__new__".to_owned(),
-            PyValue::native_fn("OrchestrationService.__new__", move |_, args, kwargs| {
-                let inst = PyInstance::instantiate(Rc::clone(&sc));
-                if let PyValue::Instance(i) = &inst {
-                    let mut b = i.borrow_mut();
-                    if let Some(url) = args.get(1).or_else(|| kwargs.get("api_url")) {
-                        b.attrs.insert("api_url".to_owned(), url.clone());
-                    }
-                    if let Some(cfg) = args.get(2).or_else(|| kwargs.get("config")) {
-                        b.attrs.insert("config".to_owned(), cfg.clone());
-                    }
-                }
-                Ok(inst)
-            }),
-        );
-
-        attrs.insert(
-            "run".to_owned(),
-            PyValue::native_fn("OrchestrationService.run", |vm, args, kwargs| {
-                let self_val = args.first().cloned().unwrap_or(PyValue::None);
-                let config = kwargs
-                    .get("config")
-                    .or_else(|| args.get(1))
-                    .cloned()
-                    .or_else(|| get_inst_attr(&self_val, "config"))
-                    .ok_or_else(|| {
-                        PyException::new(
-                            "TypeError",
-                            "OrchestrationService.run() requires 'config'",
-                        )
-                    })?;
-
-                let tpl_vals = collect_template_values(
-                    vm,
-                    kwargs.get("template_values").or_else(|| args.get(2)),
-                )?;
-
-                // 1. Render template messages
-                let mut messages: Vec<(String, String)> = Vec::new();
-                if let Some(tpl) = get_inst_attr(&config, "template")
-                    && let Some(msgs_v) = get_inst_attr(&tpl, "messages")
-                {
-                    for m in vm.to_iterable_vec(&msgs_v)? {
-                        let role = get_inst_str(&m, "role").unwrap_or_else(|| "user".to_owned());
-                        let raw_content =
-                            get_inst_str(&m, "content").unwrap_or_else(|| m.to_str_basic());
-                        messages.push((role, render_template_text(&raw_content, &tpl_vals)));
-                    }
-                }
-                if messages.is_empty() {
-                    let fallback = tpl_vals
-                        .values()
-                        .next()
-                        .cloned()
-                        .unwrap_or_else(|| "SAP Business AI Platform orchestration query".to_owned());
-                    messages.push(("user".to_owned(), fallback));
-                }
-
-                // 2. Data Masking (via sap_playground_core::mask_pii)
-                let mut all_masked_entities: Vec<PyValue> = Vec::new();
-                let mut masked_user_text = messages
-                    .iter()
-                    .rev()
-                    .find(|(r, _)| r == "user")
-                    .map(|(_, c)| c.clone())
-                    .unwrap_or_default();
-
-                let input_masking_obj = if let Some(masking) = get_inst_attr(&config, "data_masking")
-                    .or_else(|| get_inst_attr(&config, "masking"))
-                    .filter(|v| !matches!(v, PyValue::None))
-                {
-                    let enabled = extract_masking_entities(vm, &masking);
-                    for (role, content) in &mut messages {
-                        let res = mask_pii(content, &enabled);
-                        *content = res.masked_text.clone();
-                        if role == "user" {
-                            masked_user_text = res.masked_text.clone();
-                        }
-                        for ent in res.entities {
-                            all_masked_entities.push(PyValue::dict(vec![
-                                (PyValue::Str("kind".to_owned()), PyValue::Str(ent.kind)),
-                                (
-                                    PyValue::Str("placeholder".to_owned()),
-                                    PyValue::Str(ent.placeholder),
-                                ),
-                                (
-                                    PyValue::Str("original_len".to_owned()),
-                                    PyValue::Int(ent.original_len as i64),
-                                ),
-                            ]));
-                        }
-                    }
-                    let msg_summary = if all_masked_entities.is_empty() {
-                        "No PII detected".to_owned()
-                    } else {
-                        format!(
-                            "Masked {} PII entit{} via SAP Data Privacy Integration",
-                            all_masked_entities.len(),
-                            if all_masked_entities.len() == 1 { "y" } else { "ies" }
-                        )
-                    };
-                    let masked_tpl: Vec<PyValue> = messages
-                        .iter()
-                        .map(|(r, c)| {
-                            PyValue::dict(vec![
-                                (PyValue::Str("role".to_owned()), PyValue::Str(r.clone())),
-                                (PyValue::Str("content".to_owned()), PyValue::Str(c.clone())),
-                            ])
-                        })
-                        .collect();
-                    make_obj(
-                        "InputMaskingResult",
-                        vec![
-                            ("message", PyValue::Str(msg_summary)),
-                            ("masked_text", PyValue::Str(masked_user_text.clone())),
-                            ("entities", PyValue::list(all_masked_entities.clone())),
-                            (
-                                "data",
-                                PyValue::dict(vec![
-                                    (
-                                        PyValue::Str("masked_template".to_owned()),
-                                        PyValue::list(masked_tpl),
-                                    ),
-                                    (
-                                        PyValue::Str("masked_text".to_owned()),
-                                        PyValue::Str(masked_user_text.clone()),
-                                    ),
-                                    (
-                                        PyValue::Str("entities".to_owned()),
-                                        PyValue::list(all_masked_entities),
-                                    ),
-                                ]),
-                            ),
-                        ],
-                    )
-                } else {
-                    PyValue::None
-                };
-
-                // 3. Content Filter (via sap_playground_core::evaluate_content_filter)
-                let mut blocked_violations: Vec<String> = Vec::new();
-                let input_filtering_obj = if let Some(cf) = get_inst_attr(&config, "content_filter")
-                    .or_else(|| get_inst_attr(&config, "input_filters"))
-                    .or_else(|| get_inst_attr(&config, "filtering"))
-                    .filter(|v| !matches!(v, PyValue::None))
-                {
-                    let threshold = get_inst_attr(&cf, "threshold")
-                        .or_else(|| get_inst_attr(&cf, "violence"))
-                        .and_then(|v| v.as_int())
-                        .unwrap_or(2)
-                        .clamp(0, 6) as u8;
-                    let combined: String = messages
-                        .iter()
-                        .map(|(_, c)| c.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let (passed, violations) = evaluate_content_filter(&combined, threshold);
-                    blocked_violations = violations.clone();
-                    let viol_py =
-                        PyValue::list(violations.into_iter().map(PyValue::Str).collect());
-                    make_obj(
-                        "ContentFilterResult",
-                        vec![
-                            ("passed", PyValue::Bool(passed)),
-                            ("violations", viol_py.clone()),
-                            (
-                                "data",
-                                PyValue::dict(vec![
-                                    (PyValue::Str("passed".to_owned()), PyValue::Bool(passed)),
-                                    (PyValue::Str("violations".to_owned()), viol_py),
-                                ]),
-                            ),
-                        ],
-                    )
-                } else {
-                    PyValue::None
-                };
-
-                // 4. Grounding Module (queries SAP_DOCS_VECTORS in vm.hana)
-                let mut grounded_docs: Vec<(String, String, f64)> = Vec::new();
-                let grounding_obj = if let Some(gm) = get_inst_attr(&config, "grounding")
-                    .filter(|v| !matches!(v, PyValue::None))
-                {
-                    let top_k = get_inst_attr(&gm, "top_k")
-                        .and_then(|v| v.as_int())
-                        .unwrap_or(2)
-                        .clamp(1, 10) as usize;
-                    let query_vec = deterministic_embedding(&masked_user_text);
-                    let sql = format!(
-                        "SELECT TITLE, CONTENT, COSINE_SIMILARITY(EMBEDDING, TO_REAL_VECTOR(?)) AS SCORE \
-                         FROM SAP_DOCS_VECTORS ORDER BY SCORE DESC LIMIT {top_k}"
-                    );
-                    if let Ok(res) = vm.hana.borrow_mut().execute(&sql, &[SqlValue::Vector(query_vec)]) {
-                        for row in res.rows {
-                            let title = row.first().map(SqlValue::display_str).unwrap_or_default();
-                            let content = row.get(1).map(SqlValue::display_str).unwrap_or_default();
-                            let score = row.get(2).and_then(SqlValue::as_f64).unwrap_or(0.0);
-                            grounded_docs.push((title, content, score));
-                        }
-                    }
-                    let docs_py: Vec<PyValue> = grounded_docs
-                        .iter()
-                        .map(|(t, c, s)| {
-                            PyValue::dict(vec![
-                                (PyValue::Str("title".to_owned()), PyValue::Str(t.clone())),
-                                (PyValue::Str("content".to_owned()), PyValue::Str(c.clone())),
-                                (
-                                    PyValue::Str("score".to_owned()),
-                                    PyValue::Float((*s * 1000.0).round() / 1000.0),
-                                ),
-                            ])
-                        })
-                        .collect();
-                    let context_str = grounded_docs
-                        .iter()
-                        .map(|(t, c, s)| format!("{t}: {c} (score={s:.3})"))
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    make_obj(
-                        "GroundingResult",
-                        vec![
-                            ("documents", PyValue::list(docs_py.clone())),
-                            (
-                                "data",
-                                PyValue::dict(vec![
-                                    (
-                                        PyValue::Str("grounding_result".to_owned()),
-                                        PyValue::Str(context_str),
-                                    ),
-                                    (PyValue::Str("documents".to_owned()), PyValue::list(docs_py)),
-                                ]),
-                            ),
-                        ],
-                    )
-                } else {
-                    PyValue::None
-                };
-
-                // 5. Generate Orchestration response
-                let model_name = get_inst_attr(&config, "llm")
-                    .and_then(|l| get_inst_str(&l, "name"))
-                    .unwrap_or_else(|| "gpt-4o".to_owned());
-
-                let (content, finish_reason) = if !blocked_violations.is_empty() {
-                    (
-                        format!(
-                            "[Blocked by SAP Generative AI Hub ContentFilter: {}]",
-                            blocked_violations.join(", ")
-                        ),
-                        "content_filter".to_owned(),
-                    )
-                } else if !grounded_docs.is_empty() {
-                    let cites = grounded_docs
-                        .iter()
-                        .map(|(t, c, _)| format!("{t} ({c})"))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    (
-                        format!(
-                            "[SAP Generative AI Hub Orchestration ({model_name})] Grounded response for \"{masked_user_text}\": Using SAP HANA Cloud Vector Engine grounding ({cites}) on SAP AI Core."
-                        ),
-                        "stop".to_owned(),
-                    )
-                } else {
-                    (
-                        format!(
-                            "[SAP Generative AI Hub Orchestration ({model_name})] Processed prompt: \"{masked_user_text}\" safely via SAP Business AI Platform orchestration."
-                        ),
-                        "stop".to_owned(),
-                    )
-                };
-
-                let msg_obj = make_obj(
-                    "OrchestrationMessage",
-                    vec![
-                        ("role", PyValue::Str("assistant".to_owned())),
-                        ("content", PyValue::Str(content.clone())),
-                    ],
-                );
-                let choice_obj = make_obj(
-                    "OrchestrationChoice",
-                    vec![
-                        ("index", PyValue::Int(0)),
-                        ("message", msg_obj),
-                        ("finish_reason", PyValue::Str(finish_reason)),
-                    ],
-                );
-                let prompt_tokens = masked_user_text.split_whitespace().count().max(1) as i64;
-                let comp_tokens = content.split_whitespace().count().max(1) as i64;
-                let orch_result = make_obj(
-                    "LLMResult",
-                    vec![
-                        ("id", PyValue::Str("orch-sap-genai-hub-001".to_owned())),
-                        ("model", PyValue::Str(model_name)),
-                        ("choices", PyValue::list(vec![choice_obj])),
-                        (
-                            "usage",
-                            make_obj(
-                                "TokenUsage",
-                                vec![
-                                    ("prompt_tokens", PyValue::Int(prompt_tokens)),
-                                    ("completion_tokens", PyValue::Int(comp_tokens)),
-                                    ("total_tokens", PyValue::Int(prompt_tokens + comp_tokens)),
-                                ],
-                            ),
-                        ),
-                    ],
-                );
-
-                let module_results = make_obj(
-                    "ModuleResults",
-                    vec![
-                        ("input_masking", input_masking_obj),
-                        ("input_filtering", input_filtering_obj),
-                        ("grounding", grounding_obj),
-                        (
-                            "templating",
-                            PyValue::list(
-                                messages
-                                    .into_iter()
-                                    .map(|(r, c)| {
-                                        PyValue::dict(vec![
-                                            (PyValue::Str("role".to_owned()), PyValue::Str(r)),
-                                            (PyValue::Str("content".to_owned()), PyValue::Str(c)),
-                                        ])
-                                    })
-                                    .collect(),
-                            ),
-                        ),
-                    ],
-                );
-
-                Ok(make_obj(
-                    "OrchestrationResponse",
-                    vec![
-                        ("orchestration_result", orch_result),
-                        ("module_results", module_results),
-                    ],
-                ))
-            }),
-        );
-    }
+    let service_cls = make_orchestration_service_class();
 
     // Build all submodule hierarchy variants
     let m_service = PyModule::new("gen_ai_hub.orchestration.service");
@@ -793,6 +908,502 @@ pub(crate) fn build_gen_ai_hub_orchestration_modules() -> BTreeMap<String, PyVal
     map.insert(
         "gen_ai_hub.orchestration.models.grounding".to_owned(),
         PyValue::Module(m_grounding),
+    );
+    map
+}
+
+// ==================== gen_ai_hub.orchestration_v2 ====================
+
+pub(crate) fn build_gen_ai_hub_orchestration_v2_modules() -> BTreeMap<String, PyValue> {
+    let service_cls = make_orchestration_service_class();
+
+    // models.config
+    let module_cfg_cls = make_simple_model_class(
+        "ModuleConfig",
+        &[
+            "prompt_templating",
+            "llm",
+            "filtering",
+            "masking",
+            "grounding",
+        ],
+        &[],
+    );
+    let config_cls = make_simple_model_class(
+        "OrchestrationConfig",
+        &["modules", "stream", "template", "llm"],
+        &[],
+    );
+    let prompt_templating_cls =
+        make_simple_model_class("PromptTemplatingModule", &["prompt", "model"], &[]);
+
+    // models.llm_model_details
+    let llm_details_cls = make_simple_model_class(
+        "LLMModelDetails",
+        &["name", "version", "params", "timeout", "max_retries"],
+        &[("name", "gpt-4o"), ("version", "latest")],
+    );
+
+    // models.template
+    let sys_msg_cls = make_simple_model_class("SystemMessage", &["content"], &[("role", "system")]);
+    let dev_msg_cls =
+        make_simple_model_class("DeveloperMessage", &["content"], &[("role", "developer")]);
+    let user_msg_cls = make_simple_model_class("UserMessage", &["content"], &[("role", "user")]);
+    let asst_msg_cls =
+        make_simple_model_class("AssistantMessage", &["content"], &[("role", "assistant")]);
+    let prompt_tpl_cls = make_simple_model_class("PromptTemplate", &["template", "defaults"], &[]);
+    let tpl_cls = make_simple_model_class("Template", &["messages", "defaults"], &[]);
+    let tpl_val_cls = make_simple_model_class("TemplateValue", &["name", "value"], &[]);
+
+    // models.content_filtering
+    let content_filter_cls = make_simple_model_class(
+        "ContentFilter",
+        &["threshold", "type"],
+        &[("type", "azure_content_safety")],
+    );
+    let azure_cs_cls = make_simple_model_class(
+        "AzureContentSafetyFilter",
+        &["hate", "self_harm", "sexual", "violence"],
+        &[],
+    );
+    let llama_guard_cls = make_simple_model_class("LlamaGuard38BFilter", &["categories"], &[]);
+    let input_filt_cls = make_simple_model_class("InputFilteringConfig", &["filters"], &[]);
+    let output_filt_cls = make_simple_model_class("OutputFilteringConfig", &["filters"], &[]);
+    let filtering_cfg_cls = make_simple_model_class("FilteringConfig", &["input", "output"], &[]);
+    let azure_thresh_cls = PyClass::new("AzureThreshold", Vec::new());
+    {
+        let mut a = azure_thresh_cls.attrs.borrow_mut();
+        a.insert("ALLOW_SAFE".to_owned(), PyValue::Int(0));
+        a.insert("ALLOW_SAFE_LOW".to_owned(), PyValue::Int(2));
+        a.insert("ALLOW_SAFE_LOW_MEDIUM".to_owned(), PyValue::Int(4));
+        a.insert("ALLOW_ALL".to_owned(), PyValue::Int(6));
+    }
+
+    // models.grounding
+    let grounding_cfg_cls = make_simple_model_class(
+        "GroundingConfig",
+        &["type", "config", "top_k"],
+        &[("type", "document_grounding_service")],
+    );
+    let grounding_mod_cls = make_simple_model_class(
+        "GroundingModule",
+        &["type", "config", "top_k"],
+        &[("type", "document_grounding_service")],
+    );
+    let doc_ground_filter_cls = make_simple_model_class(
+        "DocumentGroundingFilter",
+        &[
+            "id",
+            "data_repository_type",
+            "data_repositories",
+            "search_config",
+        ],
+        &[("data_repository_type", "vector")],
+    );
+    let ground_search_cfg_cls = make_simple_model_class(
+        "GroundingFilterSearchConfiguration",
+        &["max_chunk_count"],
+        &[],
+    );
+    let data_repo_type_cls = PyClass::new("DataRepositoryType", Vec::new());
+    {
+        let mut a = data_repo_type_cls.attrs.borrow_mut();
+        a.insert("VECTOR".to_owned(), PyValue::Str("vector".to_owned()));
+        a.insert(
+            "HELP_SAP_COM".to_owned(),
+            PyValue::Str("help.sap.com".to_owned()),
+        );
+    }
+
+    // models.masking
+    let masking_cfg_cls =
+        make_simple_model_class("MaskingConfig", &["masking_providers", "entities"], &[]);
+    let dpi_cfg_cls = make_simple_model_class(
+        "DPIConfig",
+        &["method", "entities"],
+        &[("method", "anonymization")],
+    );
+    let dpi_entity_cls =
+        make_simple_model_class("DPIEntityConfig", &["type", "replacement_strategy"], &[]);
+    let dpi_entities_cls = PyClass::new("DPIEntities", Vec::new());
+    {
+        let mut a = dpi_entities_cls.attrs.borrow_mut();
+        a.insert("EMAIL".to_owned(), PyValue::Str("email".to_owned()));
+        a.insert("PHONE".to_owned(), PyValue::Str("phone".to_owned()));
+        a.insert("PERSON".to_owned(), PyValue::Str("person".to_owned()));
+        a.insert(
+            "CREDIT_CARD".to_owned(),
+            PyValue::Str("credit_card".to_owned()),
+        );
+    }
+    let dpi_method_cls = PyClass::new("DPIMethod", Vec::new());
+    {
+        let mut a = dpi_method_cls.attrs.borrow_mut();
+        a.insert(
+            "ANONYMIZATION".to_owned(),
+            PyValue::Str("anonymization".to_owned()),
+        );
+        a.insert(
+            "PSEUDONYMIZATION".to_owned(),
+            PyValue::Str("pseudonymization".to_owned()),
+        );
+    }
+
+    // models.streaming
+    let stream_opts_cls =
+        make_simple_model_class("StreamOptions", &["global", "output_filtering"], &[]);
+    let chunk_stream_cls = make_simple_model_class("ChunkStreamingOptions", &["chunk_size"], &[]);
+
+    // Build submodules
+    let m_service = PyModule::new("gen_ai_hub.orchestration_v2.service");
+    m_service.borrow_mut().attrs.insert(
+        "OrchestrationService".to_owned(),
+        PyValue::Class(Rc::clone(&service_cls)),
+    );
+
+    let m_config = PyModule::new("gen_ai_hub.orchestration_v2.models.config");
+    {
+        let mut a = m_config.borrow_mut();
+        a.attrs.insert(
+            "OrchestrationConfig".to_owned(),
+            PyValue::Class(Rc::clone(&config_cls)),
+        );
+        a.attrs.insert(
+            "ModuleConfig".to_owned(),
+            PyValue::Class(Rc::clone(&module_cfg_cls)),
+        );
+        a.attrs.insert(
+            "PromptTemplatingModule".to_owned(),
+            PyValue::Class(Rc::clone(&prompt_templating_cls)),
+        );
+    }
+
+    let m_llm = PyModule::new("gen_ai_hub.orchestration_v2.models.llm_model_details");
+    m_llm.borrow_mut().attrs.insert(
+        "LLMModelDetails".to_owned(),
+        PyValue::Class(Rc::clone(&llm_details_cls)),
+    );
+
+    let m_template = PyModule::new("gen_ai_hub.orchestration_v2.models.template");
+    {
+        let mut a = m_template.borrow_mut();
+        a.attrs.insert(
+            "PromptTemplate".to_owned(),
+            PyValue::Class(Rc::clone(&prompt_tpl_cls)),
+        );
+        a.attrs
+            .insert("Template".to_owned(), PyValue::Class(Rc::clone(&tpl_cls)));
+        a.attrs.insert(
+            "TemplateValue".to_owned(),
+            PyValue::Class(Rc::clone(&tpl_val_cls)),
+        );
+        a.attrs.insert(
+            "SystemMessage".to_owned(),
+            PyValue::Class(Rc::clone(&sys_msg_cls)),
+        );
+        a.attrs.insert(
+            "DeveloperMessage".to_owned(),
+            PyValue::Class(Rc::clone(&dev_msg_cls)),
+        );
+        a.attrs.insert(
+            "UserMessage".to_owned(),
+            PyValue::Class(Rc::clone(&user_msg_cls)),
+        );
+        a.attrs.insert(
+            "AssistantMessage".to_owned(),
+            PyValue::Class(Rc::clone(&asst_msg_cls)),
+        );
+        a.attrs.insert(
+            "PromptTemplatingModule".to_owned(),
+            PyValue::Class(Rc::clone(&prompt_templating_cls)),
+        );
+    }
+
+    let m_filtering = PyModule::new("gen_ai_hub.orchestration_v2.models.content_filtering");
+    {
+        let mut a = m_filtering.borrow_mut();
+        a.attrs.insert(
+            "ContentFilter".to_owned(),
+            PyValue::Class(Rc::clone(&content_filter_cls)),
+        );
+        a.attrs.insert(
+            "AzureContentSafetyFilter".to_owned(),
+            PyValue::Class(Rc::clone(&azure_cs_cls)),
+        );
+        a.attrs.insert(
+            "AzureThreshold".to_owned(),
+            PyValue::Class(Rc::clone(&azure_thresh_cls)),
+        );
+        a.attrs.insert(
+            "LlamaGuard38BFilter".to_owned(),
+            PyValue::Class(Rc::clone(&llama_guard_cls)),
+        );
+        a.attrs.insert(
+            "InputFilteringConfig".to_owned(),
+            PyValue::Class(Rc::clone(&input_filt_cls)),
+        );
+        a.attrs.insert(
+            "OutputFilteringConfig".to_owned(),
+            PyValue::Class(Rc::clone(&output_filt_cls)),
+        );
+        a.attrs.insert(
+            "FilteringConfig".to_owned(),
+            PyValue::Class(Rc::clone(&filtering_cfg_cls)),
+        );
+    }
+
+    let m_grounding = PyModule::new("gen_ai_hub.orchestration_v2.models.grounding");
+    {
+        let mut a = m_grounding.borrow_mut();
+        a.attrs.insert(
+            "GroundingConfig".to_owned(),
+            PyValue::Class(Rc::clone(&grounding_cfg_cls)),
+        );
+        a.attrs.insert(
+            "GroundingModule".to_owned(),
+            PyValue::Class(Rc::clone(&grounding_mod_cls)),
+        );
+        a.attrs.insert(
+            "DocumentGroundingFilter".to_owned(),
+            PyValue::Class(Rc::clone(&doc_ground_filter_cls)),
+        );
+        a.attrs.insert(
+            "GroundingFilterSearchConfiguration".to_owned(),
+            PyValue::Class(Rc::clone(&ground_search_cfg_cls)),
+        );
+        a.attrs.insert(
+            "DataRepositoryType".to_owned(),
+            PyValue::Class(Rc::clone(&data_repo_type_cls)),
+        );
+    }
+
+    let m_masking = PyModule::new("gen_ai_hub.orchestration_v2.models.masking");
+    {
+        let mut a = m_masking.borrow_mut();
+        a.attrs.insert(
+            "MaskingConfig".to_owned(),
+            PyValue::Class(Rc::clone(&masking_cfg_cls)),
+        );
+        a.attrs.insert(
+            "MaskingModule".to_owned(),
+            PyValue::Class(Rc::clone(&masking_cfg_cls)),
+        );
+        a.attrs.insert(
+            "DPIConfig".to_owned(),
+            PyValue::Class(Rc::clone(&dpi_cfg_cls)),
+        );
+        a.attrs.insert(
+            "DPIEntityConfig".to_owned(),
+            PyValue::Class(Rc::clone(&dpi_entity_cls)),
+        );
+        a.attrs.insert(
+            "DPIEntities".to_owned(),
+            PyValue::Class(Rc::clone(&dpi_entities_cls)),
+        );
+        a.attrs.insert(
+            "DPIMethod".to_owned(),
+            PyValue::Class(Rc::clone(&dpi_method_cls)),
+        );
+    }
+
+    let m_streaming = PyModule::new("gen_ai_hub.orchestration_v2.models.streaming");
+    {
+        let mut a = m_streaming.borrow_mut();
+        a.attrs.insert(
+            "StreamOptions".to_owned(),
+            PyValue::Class(Rc::clone(&stream_opts_cls)),
+        );
+        a.attrs.insert(
+            "ChunkStreamingOptions".to_owned(),
+            PyValue::Class(Rc::clone(&chunk_stream_cls)),
+        );
+    }
+
+    let m_models = PyModule::new("gen_ai_hub.orchestration_v2.models");
+    {
+        let mut a = m_models.borrow_mut();
+        a.attrs
+            .insert("config".to_owned(), PyValue::Module(Rc::clone(&m_config)));
+        a.attrs.insert(
+            "llm_model_details".to_owned(),
+            PyValue::Module(Rc::clone(&m_llm)),
+        );
+        a.attrs.insert(
+            "template".to_owned(),
+            PyValue::Module(Rc::clone(&m_template)),
+        );
+        a.attrs.insert(
+            "content_filtering".to_owned(),
+            PyValue::Module(Rc::clone(&m_filtering)),
+        );
+        a.attrs.insert(
+            "grounding".to_owned(),
+            PyValue::Module(Rc::clone(&m_grounding)),
+        );
+        a.attrs
+            .insert("masking".to_owned(), PyValue::Module(Rc::clone(&m_masking)));
+        a.attrs.insert(
+            "streaming".to_owned(),
+            PyValue::Module(Rc::clone(&m_streaming)),
+        );
+        // Direct re-exports
+        a.attrs.insert(
+            "OrchestrationConfig".to_owned(),
+            PyValue::Class(Rc::clone(&config_cls)),
+        );
+        a.attrs.insert(
+            "ModuleConfig".to_owned(),
+            PyValue::Class(Rc::clone(&module_cfg_cls)),
+        );
+        a.attrs.insert(
+            "PromptTemplatingModule".to_owned(),
+            PyValue::Class(Rc::clone(&prompt_templating_cls)),
+        );
+        a.attrs.insert(
+            "LLMModelDetails".to_owned(),
+            PyValue::Class(Rc::clone(&llm_details_cls)),
+        );
+        a.attrs.insert(
+            "PromptTemplate".to_owned(),
+            PyValue::Class(Rc::clone(&prompt_tpl_cls)),
+        );
+        a.attrs.insert(
+            "SystemMessage".to_owned(),
+            PyValue::Class(Rc::clone(&sys_msg_cls)),
+        );
+        a.attrs.insert(
+            "UserMessage".to_owned(),
+            PyValue::Class(Rc::clone(&user_msg_cls)),
+        );
+        a.attrs.insert(
+            "MaskingConfig".to_owned(),
+            PyValue::Class(Rc::clone(&masking_cfg_cls)),
+        );
+        a.attrs.insert(
+            "DPIConfig".to_owned(),
+            PyValue::Class(Rc::clone(&dpi_cfg_cls)),
+        );
+        a.attrs.insert(
+            "DPIEntities".to_owned(),
+            PyValue::Class(Rc::clone(&dpi_entities_cls)),
+        );
+        a.attrs.insert(
+            "FilteringConfig".to_owned(),
+            PyValue::Class(Rc::clone(&filtering_cfg_cls)),
+        );
+        a.attrs.insert(
+            "InputFilteringConfig".to_owned(),
+            PyValue::Class(Rc::clone(&input_filt_cls)),
+        );
+        a.attrs.insert(
+            "AzureContentSafetyFilter".to_owned(),
+            PyValue::Class(Rc::clone(&azure_cs_cls)),
+        );
+        a.attrs.insert(
+            "GroundingConfig".to_owned(),
+            PyValue::Class(Rc::clone(&grounding_cfg_cls)),
+        );
+        a.attrs.insert(
+            "StreamOptions".to_owned(),
+            PyValue::Class(Rc::clone(&stream_opts_cls)),
+        );
+    }
+
+    let m_root = PyModule::new("gen_ai_hub.orchestration_v2");
+    {
+        let mut a = m_root.borrow_mut();
+        a.attrs
+            .insert("service".to_owned(), PyValue::Module(Rc::clone(&m_service)));
+        a.attrs
+            .insert("models".to_owned(), PyValue::Module(Rc::clone(&m_models)));
+        a.attrs.insert(
+            "OrchestrationService".to_owned(),
+            PyValue::Class(service_cls),
+        );
+        a.attrs
+            .insert("OrchestrationConfig".to_owned(), PyValue::Class(config_cls));
+        a.attrs
+            .insert("ModuleConfig".to_owned(), PyValue::Class(module_cfg_cls));
+        a.attrs.insert(
+            "PromptTemplatingModule".to_owned(),
+            PyValue::Class(prompt_templating_cls),
+        );
+        a.attrs.insert(
+            "LLMModelDetails".to_owned(),
+            PyValue::Class(llm_details_cls),
+        );
+        a.attrs
+            .insert("PromptTemplate".to_owned(), PyValue::Class(prompt_tpl_cls));
+        a.attrs
+            .insert("SystemMessage".to_owned(), PyValue::Class(sys_msg_cls));
+        a.attrs
+            .insert("UserMessage".to_owned(), PyValue::Class(user_msg_cls));
+        a.attrs
+            .insert("MaskingConfig".to_owned(), PyValue::Class(masking_cfg_cls));
+        a.attrs
+            .insert("DPIConfig".to_owned(), PyValue::Class(dpi_cfg_cls));
+        a.attrs
+            .insert("DPIEntities".to_owned(), PyValue::Class(dpi_entities_cls));
+        a.attrs.insert(
+            "FilteringConfig".to_owned(),
+            PyValue::Class(filtering_cfg_cls),
+        );
+        a.attrs.insert(
+            "InputFilteringConfig".to_owned(),
+            PyValue::Class(input_filt_cls),
+        );
+        a.attrs.insert(
+            "AzureContentSafetyFilter".to_owned(),
+            PyValue::Class(azure_cs_cls),
+        );
+        a.attrs.insert(
+            "GroundingConfig".to_owned(),
+            PyValue::Class(grounding_cfg_cls),
+        );
+        a.attrs
+            .insert("StreamOptions".to_owned(), PyValue::Class(stream_opts_cls));
+    }
+
+    let mut map = BTreeMap::new();
+    map.insert(
+        "gen_ai_hub.orchestration_v2".to_owned(),
+        PyValue::Module(m_root),
+    );
+    map.insert(
+        "gen_ai_hub.orchestration_v2.service".to_owned(),
+        PyValue::Module(m_service),
+    );
+    map.insert(
+        "gen_ai_hub.orchestration_v2.models".to_owned(),
+        PyValue::Module(m_models),
+    );
+    map.insert(
+        "gen_ai_hub.orchestration_v2.models.config".to_owned(),
+        PyValue::Module(m_config),
+    );
+    map.insert(
+        "gen_ai_hub.orchestration_v2.models.llm_model_details".to_owned(),
+        PyValue::Module(m_llm),
+    );
+    map.insert(
+        "gen_ai_hub.orchestration_v2.models.template".to_owned(),
+        PyValue::Module(m_template),
+    );
+    map.insert(
+        "gen_ai_hub.orchestration_v2.models.content_filtering".to_owned(),
+        PyValue::Module(m_filtering),
+    );
+    map.insert(
+        "gen_ai_hub.orchestration_v2.models.grounding".to_owned(),
+        PyValue::Module(m_grounding),
+    );
+    map.insert(
+        "gen_ai_hub.orchestration_v2.models.masking".to_owned(),
+        PyValue::Module(m_masking),
+    );
+    map.insert(
+        "gen_ai_hub.orchestration_v2.models.streaming".to_owned(),
+        PyValue::Module(m_streaming),
     );
     map
 }
@@ -1080,10 +1691,688 @@ fn extract_splitter_params(vm: &mut Vm<'_>, val: &PyValue) -> (usize, usize, Vec
 
 pub(crate) fn build_langchain_root() -> PyValue {
     let m = PyModule::new("langchain");
+    {
+        let mut a = m.borrow_mut();
+        a.attrs.insert(
+            "text_splitter".to_owned(),
+            build_text_splitter_module("langchain.text_splitter"),
+        );
+        a.attrs
+            .insert("chains".to_owned(), build_langchain_chains_module());
+    }
+    PyValue::Module(m)
+}
+
+// ==================== langchain_hana.vectorstores (HanaDB) ====================
+
+fn make_document_instance(page_content: String, metadata: PyValue) -> PyValue {
+    let cls = make_simple_model_class("Document", &["page_content", "metadata"], &[]);
+    let inst = PyInstance::instantiate(cls);
+    if let PyValue::Instance(i) = &inst {
+        let mut b = i.borrow_mut();
+        b.attrs
+            .insert("page_content".to_owned(), PyValue::Str(page_content));
+        b.attrs.insert("metadata".to_owned(), metadata);
+    }
+    inst
+}
+
+fn compute_embedding_with_model(
+    vm: &mut Vm<'_>,
+    embedding_opt: Option<&PyValue>,
+    text: &str,
+) -> Result<Vec<f64>, PyException> {
+    if let Some(emb) = embedding_opt
+        && !matches!(emb, PyValue::None)
+        && let Ok(method) = vm.get_attr(emb, "embed_query")
+    {
+        let res = vm.call_value(method, vec![PyValue::Str(text.to_owned())], BTreeMap::new())?;
+        let items = vm.to_iterable_vec(&res)?;
+        let vec: Vec<f64> = items.into_iter().filter_map(|v| v.as_float()).collect();
+        if !vec.is_empty() {
+            return Ok(vec);
+        }
+    }
+    Ok(deterministic_embedding(text))
+}
+
+fn hanadb_search_impl(
+    vm: &mut Vm<'_>,
+    self_v: &PyValue,
+    query: &str,
+    k: usize,
+) -> Result<Vec<(PyValue, f64)>, PyException> {
+    let table_name =
+        get_inst_str(self_v, "table_name").unwrap_or_else(|| "SAP_DOCS_VECTORS".to_owned());
+    let emb_obj = get_inst_attr(self_v, "embedding");
+    let query_vec = compute_embedding_with_model(vm, emb_obj.as_ref(), query)?;
+
+    let table_exists = vm.hana.borrow().get_table(&table_name).is_some();
+    let effective_table = if table_exists {
+        table_name
+    } else {
+        "SAP_DOCS_VECTORS".to_owned()
+    };
+
+    let cols = vm
+        .hana
+        .borrow()
+        .get_table(&effective_table)
+        .map(|t| t.columns.clone())
+        .unwrap_or_default();
+    let content_col = cols
+        .iter()
+        .find(|c| {
+            c.eq_ignore_ascii_case("VEC_TEXT")
+                || c.eq_ignore_ascii_case("CONTENT")
+                || c.eq_ignore_ascii_case("PAGE_CONTENT")
+        })
+        .cloned()
+        .unwrap_or_else(|| "CONTENT".to_owned());
+    let vector_col = cols
+        .iter()
+        .find(|c| c.eq_ignore_ascii_case("VEC_VECTOR") || c.eq_ignore_ascii_case("EMBEDDING"))
+        .cloned()
+        .unwrap_or_else(|| "EMBEDDING".to_owned());
+    let has_title = cols.iter().any(|c| c.eq_ignore_ascii_case("TITLE"));
+    let has_meta = cols
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("VEC_META") || c.eq_ignore_ascii_case("METADATA"));
+    let meta_col = cols
+        .iter()
+        .find(|c| c.eq_ignore_ascii_case("VEC_META") || c.eq_ignore_ascii_case("METADATA"))
+        .cloned()
+        .unwrap_or_else(|| "METADATA".to_owned());
+
+    let sql = if has_meta {
+        format!(
+            "SELECT \"{content_col}\", \"{meta_col}\", COSINE_SIMILARITY(\"{vector_col}\", TO_REAL_VECTOR(?)) AS SCORE \
+             FROM \"{effective_table}\" ORDER BY SCORE DESC LIMIT {k}"
+        )
+    } else if has_title {
+        format!(
+            "SELECT \"{content_col}\", \"TITLE\", COSINE_SIMILARITY(\"{vector_col}\", TO_REAL_VECTOR(?)) AS SCORE \
+             FROM \"{effective_table}\" ORDER BY SCORE DESC LIMIT {k}"
+        )
+    } else {
+        format!(
+            "SELECT \"{content_col}\", COSINE_SIMILARITY(\"{vector_col}\", TO_REAL_VECTOR(?)) AS SCORE \
+             FROM \"{effective_table}\" ORDER BY SCORE DESC LIMIT {k}"
+        )
+    };
+
+    let res = vm
+        .hana
+        .borrow_mut()
+        .execute(&sql, &[SqlValue::Vector(query_vec)])
+        .map_err(|e| PyException::new("RuntimeError", e))?;
+
+    let mut out = Vec::with_capacity(res.rows.len());
+    for row in res.rows {
+        let content = row.first().map(SqlValue::display_str).unwrap_or_default();
+        let (meta_py, score) = if has_meta {
+            let m_str = row.get(1).map(SqlValue::display_str).unwrap_or_default();
+            let parsed_meta = serde_json::from_str::<serde_json::Value>(&m_str)
+                .map(|jv| PyValue::from_json(&jv))
+                .unwrap_or_else(|_| {
+                    PyValue::dict(vec![(
+                        PyValue::Str("source".to_owned()),
+                        PyValue::Str(m_str),
+                    )])
+                });
+            let sc = row.get(2).and_then(SqlValue::as_f64).unwrap_or(0.0);
+            (parsed_meta, sc)
+        } else if has_title {
+            let title = row.get(1).map(SqlValue::display_str).unwrap_or_default();
+            let sc = row.get(2).and_then(SqlValue::as_f64).unwrap_or(0.0);
+            let meta = PyValue::dict(vec![
+                (PyValue::Str("title".to_owned()), PyValue::Str(title)),
+                (
+                    PyValue::Str("table".to_owned()),
+                    PyValue::Str(effective_table.clone()),
+                ),
+            ]);
+            (meta, sc)
+        } else {
+            let sc = row.get(1).and_then(SqlValue::as_f64).unwrap_or(0.0);
+            (PyValue::dict(Vec::new()), sc)
+        };
+        let doc = make_document_instance(content, meta_py);
+        out.push((doc, (score * 10_000.0).round() / 10_000.0));
+    }
+    Ok(out)
+}
+
+pub(crate) fn build_langchain_hana_vectorstores_module() -> PyValue {
+    let retriever_cls = PyClass::new("HanaVectorStoreRetriever", Vec::new());
+    {
+        let mut attrs = retriever_cls.attrs.borrow_mut();
+        let search_fn = PyValue::native_fn("HanaVectorStoreRetriever.invoke", |vm, args, _| {
+            let self_v = args.first().cloned().unwrap_or(PyValue::None);
+            let query = args.get(1).map(|v| v.to_str_basic()).unwrap_or_default();
+            let store = get_inst_attr(&self_v, "vectorstore")
+                .ok_or_else(|| PyException::new("RuntimeError", "Retriever missing vectorstore"))?;
+            let k = get_inst_attr(&self_v, "k")
+                .and_then(|v| v.as_int())
+                .unwrap_or(4)
+                .clamp(1, 50) as usize;
+            let hits = hanadb_search_impl(vm, &store, &query, k)?;
+            Ok(PyValue::list(hits.into_iter().map(|(d, _)| d).collect()))
+        });
+        attrs.insert("invoke".to_owned(), search_fn.clone());
+        attrs.insert("get_relevant_documents".to_owned(), search_fn);
+    }
+
+    let hanadb_cls = PyClass::new("HanaDB", Vec::new());
+    {
+        let hc = Rc::clone(&hanadb_cls);
+        let rc_ret = Rc::clone(&retriever_cls);
+        let mut attrs = hanadb_cls.attrs.borrow_mut();
+
+        attrs.insert(
+            "__new__".to_owned(),
+            PyValue::native_fn("HanaDB.__new__", move |_, args, kwargs| {
+                let connection = kwargs
+                    .get("connection")
+                    .or_else(|| args.get(1))
+                    .cloned()
+                    .unwrap_or(PyValue::None);
+                let embedding = kwargs
+                    .get("embedding")
+                    .or_else(|| args.get(2))
+                    .cloned()
+                    .unwrap_or(PyValue::None);
+                let table_name = kwargs
+                    .get("table_name")
+                    .or_else(|| args.get(3))
+                    .map(|v| v.to_str_basic())
+                    .unwrap_or_else(|| "SAP_DOCS_VECTORS".to_owned());
+                let inst = PyInstance::instantiate(Rc::clone(&hc));
+                if let PyValue::Instance(i) = &inst {
+                    let mut b = i.borrow_mut();
+                    b.attrs.insert("connection".to_owned(), connection);
+                    b.attrs.insert("embedding".to_owned(), embedding);
+                    b.attrs
+                        .insert("table_name".to_owned(), PyValue::Str(table_name));
+                }
+                Ok(inst)
+            }),
+        );
+
+        attrs.insert(
+            "add_documents".to_owned(),
+            PyValue::native_fn("HanaDB.add_documents", |vm, args, kwargs| {
+                let self_v = args.first().cloned().unwrap_or(PyValue::None);
+                let docs_v = args
+                    .get(1)
+                    .or_else(|| kwargs.get("documents"))
+                    .ok_or_else(|| {
+                        PyException::new("TypeError", "add_documents() requires documents")
+                    })?;
+                let table_name = get_inst_str(&self_v, "table_name")
+                    .unwrap_or_else(|| "EMBEDDINGS".to_owned());
+                let emb_obj = get_inst_attr(&self_v, "embedding");
+
+                // Ensure table exists in SAP HANA Cloud sandbox DB
+                let create_sql = format!(
+                    "CREATE TABLE IF NOT EXISTS \"{table_name}\" \
+                     (VEC_TEXT NVARCHAR(5000), VEC_META NVARCHAR(5000), VEC_VECTOR REAL_VECTOR)"
+                );
+                vm.hana
+                    .borrow_mut()
+                    .execute(&create_sql, &[])
+                    .map_err(|e| PyException::new("RuntimeError", e))?;
+
+                let cols = vm
+                    .hana
+                    .borrow()
+                    .get_table(&table_name)
+                    .map(|t| t.columns.clone())
+                    .unwrap_or_default();
+                let is_default_schema = cols.iter().any(|c| c.eq_ignore_ascii_case("VEC_TEXT"));
+
+                let mut ids = Vec::new();
+                for (idx, doc) in vm.to_iterable_vec(docs_v)?.into_iter().enumerate() {
+                    let content = get_inst_str(&doc, "page_content")
+                        .unwrap_or_else(|| doc.to_str_basic());
+                    let meta_json = get_inst_attr(&doc, "metadata")
+                        .and_then(|m| m.to_json().ok())
+                        .map(|jv| jv.to_string())
+                        .unwrap_or_else(|| "{}".to_owned());
+                    let vec = compute_embedding_with_model(vm, emb_obj.as_ref(), &content)?;
+                    let id_str = format!("doc-{}", idx + 1);
+                    if is_default_schema {
+                        let ins = format!(
+                            "INSERT INTO \"{table_name}\" (VEC_TEXT, VEC_META, VEC_VECTOR) VALUES (?, ?, ?)"
+                        );
+                        vm.hana
+                            .borrow_mut()
+                            .execute(
+                                &ins,
+                                &[
+                                    SqlValue::Str(content),
+                                    SqlValue::Str(meta_json),
+                                    SqlValue::Vector(vec),
+                                ],
+                            )
+                            .map_err(|e| PyException::new("RuntimeError", e))?;
+                    } else {
+                        let ins = format!(
+                            "INSERT INTO \"{table_name}\" (ID, TITLE, CONTENT, EMBEDDING) VALUES (?, ?, ?, ?)"
+                        );
+                        vm.hana
+                            .borrow_mut()
+                            .execute(
+                                &ins,
+                                &[
+                                    SqlValue::Str(id_str.clone()),
+                                    SqlValue::Str(meta_json),
+                                    SqlValue::Str(content),
+                                    SqlValue::Vector(vec),
+                                ],
+                            )
+                            .map_err(|e| PyException::new("RuntimeError", e))?;
+                    }
+                    ids.push(PyValue::Str(id_str));
+                }
+                Ok(PyValue::list(ids))
+            }),
+        );
+
+        attrs.insert(
+            "add_texts".to_owned(),
+            PyValue::native_fn("HanaDB.add_texts", |vm, args, kwargs| {
+                let self_v = args.first().cloned().unwrap_or(PyValue::None);
+                let texts_v = args
+                    .get(1)
+                    .or_else(|| kwargs.get("texts"))
+                    .ok_or_else(|| PyException::new("TypeError", "add_texts() requires texts"))?;
+                let metas = match args.get(2).or_else(|| kwargs.get("metadatas")) {
+                    Some(mv) if !matches!(mv, PyValue::None) => vm.to_iterable_vec(mv)?,
+                    _ => Vec::new(),
+                };
+                let docs: Vec<PyValue> = vm
+                    .to_iterable_vec(texts_v)?
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let meta = metas
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| PyValue::dict(Vec::new()));
+                        make_document_instance(t.to_str_basic(), meta)
+                    })
+                    .collect();
+                let add_docs = vm.get_attr(&self_v, "add_documents")?;
+                vm.call_value(add_docs, vec![PyValue::list(docs)], BTreeMap::new())
+            }),
+        );
+
+        attrs.insert(
+            "similarity_search".to_owned(),
+            PyValue::native_fn("HanaDB.similarity_search", |vm, args, kwargs| {
+                let self_v = args.first().cloned().unwrap_or(PyValue::None);
+                let query = args
+                    .get(1)
+                    .or_else(|| kwargs.get("query"))
+                    .map(|v| v.to_str_basic())
+                    .ok_or_else(|| {
+                        PyException::new("TypeError", "similarity_search() requires query")
+                    })?;
+                let k = args
+                    .get(2)
+                    .or_else(|| kwargs.get("k"))
+                    .and_then(PyValue::as_int)
+                    .unwrap_or(4)
+                    .clamp(1, 50) as usize;
+                let hits = hanadb_search_impl(vm, &self_v, &query, k)?;
+                Ok(PyValue::list(hits.into_iter().map(|(d, _)| d).collect()))
+            }),
+        );
+
+        attrs.insert(
+            "similarity_search_with_score".to_owned(),
+            PyValue::native_fn("HanaDB.similarity_search_with_score", |vm, args, kwargs| {
+                let self_v = args.first().cloned().unwrap_or(PyValue::None);
+                let query = args
+                    .get(1)
+                    .or_else(|| kwargs.get("query"))
+                    .map(|v| v.to_str_basic())
+                    .ok_or_else(|| {
+                        PyException::new(
+                            "TypeError",
+                            "similarity_search_with_score() requires query",
+                        )
+                    })?;
+                let k = args
+                    .get(2)
+                    .or_else(|| kwargs.get("k"))
+                    .and_then(PyValue::as_int)
+                    .unwrap_or(4)
+                    .clamp(1, 50) as usize;
+                let hits = hanadb_search_impl(vm, &self_v, &query, k)?;
+                Ok(PyValue::list(
+                    hits.into_iter()
+                        .map(|(d, s)| PyValue::Tuple(vec![d, PyValue::Float(s)]))
+                        .collect(),
+                ))
+            }),
+        );
+
+        attrs.insert(
+            "as_retriever".to_owned(),
+            PyValue::native_fn("HanaDB.as_retriever", move |_, args, kwargs| {
+                let self_v = args.first().cloned().unwrap_or(PyValue::None);
+                let mut k = 4i64;
+                if let Some(PyValue::Dict(sk)) = kwargs.get("search_kwargs")
+                    && let Some(kv) = dict_get(&sk.borrow(), &PyValue::Str("k".to_owned()))
+                    && let Some(ki) = kv.as_int()
+                {
+                    k = ki;
+                }
+                if let Some(kv) = kwargs.get("k").and_then(PyValue::as_int) {
+                    k = kv;
+                }
+                let inst = PyInstance::instantiate(Rc::clone(&rc_ret));
+                if let PyValue::Instance(i) = &inst {
+                    let mut b = i.borrow_mut();
+                    b.attrs.insert("vectorstore".to_owned(), self_v);
+                    b.attrs.insert("k".to_owned(), PyValue::Int(k));
+                }
+                Ok(inst)
+            }),
+        );
+    }
+
+    let m = PyModule::new("langchain_hana.vectorstores");
+    m.borrow_mut()
+        .attrs
+        .insert("HanaDB".to_owned(), PyValue::Class(hanadb_cls));
+    PyValue::Module(m)
+}
+
+pub(crate) fn build_langchain_hana_module() -> PyValue {
+    let vs = build_langchain_hana_vectorstores_module();
+    let m = PyModule::new("langchain_hana");
+    {
+        let mut a = m.borrow_mut();
+        if let PyValue::Module(vs_m) = &vs
+            && let Some(hdb) = vs_m.borrow().attrs.get("HanaDB").cloned()
+        {
+            a.attrs.insert("HanaDB".to_owned(), hdb);
+        }
+        a.attrs.insert("vectorstores".to_owned(), vs);
+    }
+    PyValue::Module(m)
+}
+
+// ==================== langchain_community.document_loaders ====================
+
+pub(crate) fn build_langchain_community_document_loaders_module() -> PyValue {
+    let text_loader_cls = PyClass::new("TextLoader", Vec::new());
+    {
+        let tc = Rc::clone(&text_loader_cls);
+        let mut attrs = text_loader_cls.attrs.borrow_mut();
+        attrs.insert(
+            "__new__".to_owned(),
+            PyValue::native_fn("TextLoader.__new__", move |vm, args, kwargs| {
+                let path_val =
+                    args.get(1)
+                        .or_else(|| kwargs.get("file_path"))
+                        .ok_or_else(|| {
+                            PyException::new("TypeError", "TextLoader() requires file_path")
+                        })?;
+                let path = vm.py_str(path_val)?;
+                let inst = PyInstance::instantiate(Rc::clone(&tc));
+                if let PyValue::Instance(i) = &inst {
+                    i.borrow_mut()
+                        .attrs
+                        .insert("file_path".to_owned(), PyValue::Str(path));
+                }
+                Ok(inst)
+            }),
+        );
+        attrs.insert(
+            "load".to_owned(),
+            PyValue::native_fn("TextLoader.load", |vm, args, _| {
+                let self_v = args.first().cloned().unwrap_or(PyValue::None);
+                let path = get_inst_str(&self_v, "file_path").unwrap_or_default();
+                let content = vm.vfs_read(&path).ok_or_else(|| {
+                    PyException::new(
+                        "FileNotFoundError",
+                        format!("TextLoader: file '{path}' not found in virtual filesystem"),
+                    )
+                })?;
+                let meta = PyValue::dict(vec![(
+                    PyValue::Str("source".to_owned()),
+                    PyValue::Str(path),
+                )]);
+                Ok(PyValue::list(vec![make_document_instance(content, meta)]))
+            }),
+        );
+    }
+
+    let pdf_dir_cls = PyClass::new("PyPDFDirectoryLoader", Vec::new());
+    {
+        let pc = Rc::clone(&pdf_dir_cls);
+        let mut attrs = pdf_dir_cls.attrs.borrow_mut();
+        attrs.insert(
+            "__new__".to_owned(),
+            PyValue::native_fn("PyPDFDirectoryLoader.__new__", move |vm, args, kwargs| {
+                let path = match args.get(1).or_else(|| kwargs.get("path")) {
+                    Some(v) => vm.py_str(v)?,
+                    None => "docs".to_owned(),
+                };
+                let inst = PyInstance::instantiate(Rc::clone(&pc));
+                if let PyValue::Instance(i) = &inst {
+                    i.borrow_mut()
+                        .attrs
+                        .insert("path".to_owned(), PyValue::Str(path));
+                }
+                Ok(inst)
+            }),
+        );
+        attrs.insert(
+            "load".to_owned(),
+            PyValue::native_fn("PyPDFDirectoryLoader.load", |vm, args, _| {
+                let self_v = args.first().cloned().unwrap_or(PyValue::None);
+                let raw_dir = get_inst_str(&self_v, "path").unwrap_or_else(|| "docs".to_owned());
+                let norm = crate::vm::normalize_vfs_path(&raw_dir);
+                let prefix = if norm.is_empty() {
+                    String::new()
+                } else {
+                    format!("{norm}/")
+                };
+                let vfs = vm.vfs_files.borrow();
+                let mut matched: Vec<(String, String)> = vfs
+                    .iter()
+                    .filter(|(k, _)| {
+                        !k.starts_with('.')
+                            && (prefix.is_empty() || k.starts_with(&prefix))
+                            && !k.ends_with(".py")
+                            && !k.ends_with(".ipynb")
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if matched.is_empty() {
+                    // Fall back to seeded docs/* files for educational CodeJams
+                    matched = vfs
+                        .iter()
+                        .filter(|(k, _)| k.starts_with("docs/"))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                }
+                let docs: Vec<PyValue> = matched
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (src, body))| {
+                        let meta = PyValue::dict(vec![
+                            (PyValue::Str("source".to_owned()), PyValue::Str(src)),
+                            (PyValue::Str("page".to_owned()), PyValue::Int(idx as i64)),
+                        ]);
+                        make_document_instance(body, meta)
+                    })
+                    .collect();
+                Ok(PyValue::list(docs))
+            }),
+        );
+    }
+
+    let m = PyModule::new("langchain_community.document_loaders");
+    {
+        let mut a = m.borrow_mut();
+        a.attrs.insert(
+            "TextLoader".to_owned(),
+            PyValue::Class(Rc::clone(&text_loader_cls)),
+        );
+        a.attrs.insert(
+            "PyPDFDirectoryLoader".to_owned(),
+            PyValue::Class(pdf_dir_cls),
+        );
+        a.attrs
+            .insert("PyPDFLoader".to_owned(), PyValue::Class(text_loader_cls));
+    }
+    PyValue::Module(m)
+}
+
+pub(crate) fn build_langchain_community_module() -> PyValue {
+    let m = PyModule::new("langchain_community");
     m.borrow_mut().attrs.insert(
-        "text_splitter".to_owned(),
-        build_text_splitter_module("langchain.text_splitter"),
+        "document_loaders".to_owned(),
+        build_langchain_community_document_loaders_module(),
     );
+    PyValue::Module(m)
+}
+
+// ==================== langchain.chains (RetrievalQA) ====================
+
+pub(crate) fn build_langchain_chains_module() -> PyValue {
+    let qa_cls = PyClass::new("RetrievalQA", Vec::new());
+    {
+        let qc_from = Rc::clone(&qa_cls);
+        let mut attrs = qa_cls.attrs.borrow_mut();
+
+        attrs.insert(
+            "from_chain_type".to_owned(),
+            PyValue::native_fn("RetrievalQA.from_chain_type", move |_, args, kwargs| {
+                let llm = kwargs
+                    .get("llm")
+                    .or_else(|| args.first())
+                    .cloned()
+                    .unwrap_or(PyValue::None);
+                let chain_type = kwargs
+                    .get("chain_type")
+                    .or_else(|| args.get(1))
+                    .map(|v| v.to_str_basic())
+                    .unwrap_or_else(|| "stuff".to_owned());
+                let retriever = kwargs
+                    .get("retriever")
+                    .or_else(|| args.get(2))
+                    .cloned()
+                    .unwrap_or(PyValue::None);
+                let ret_sources = kwargs
+                    .get("return_source_documents")
+                    .cloned()
+                    .unwrap_or(PyValue::Bool(false));
+                let inst = PyInstance::instantiate(Rc::clone(&qc_from));
+                if let PyValue::Instance(i) = &inst {
+                    let mut b = i.borrow_mut();
+                    b.attrs.insert("llm".to_owned(), llm);
+                    b.attrs
+                        .insert("chain_type".to_owned(), PyValue::Str(chain_type));
+                    b.attrs.insert("retriever".to_owned(), retriever);
+                    b.attrs
+                        .insert("return_source_documents".to_owned(), ret_sources);
+                }
+                Ok(inst)
+            }),
+        );
+
+        let run_qa = |vm: &mut Vm<'_>,
+                      self_v: &PyValue,
+                      query: String|
+         -> Result<(String, Vec<PyValue>), PyException> {
+            let docs = if let Some(ret) =
+                get_inst_attr(self_v, "retriever").filter(|v| !matches!(v, PyValue::None))
+            {
+                let inv = vm
+                    .get_attr(&ret, "invoke")
+                    .or_else(|_| vm.get_attr(&ret, "get_relevant_documents"))?;
+                let res = vm.call_value(inv, vec![PyValue::Str(query.clone())], BTreeMap::new())?;
+                vm.to_iterable_vec(&res)?
+            } else {
+                Vec::new()
+            };
+
+            let context = docs
+                .iter()
+                .map(|d| {
+                    format!(
+                        "- {}",
+                        get_inst_str(d, "page_content").unwrap_or_else(|| d.to_str_basic())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let prompt = format!("Context:\n{context}\n\nQuestion: {query}");
+
+            let answer = if let Some(llm) =
+                get_inst_attr(self_v, "llm").filter(|v| !matches!(v, PyValue::None))
+            {
+                let inv = vm.get_attr(&llm, "invoke")?;
+                let msg = vm.call_value(inv, vec![PyValue::Str(prompt)], BTreeMap::new())?;
+                get_inst_str(&msg, "content").unwrap_or_else(|| msg.to_str_basic())
+            } else {
+                format!(
+                    "[SAP Generative AI Hub RetrievalQA] Grounded answer for \"{query}\" using {} retrieved document(s): {context}",
+                    docs.len()
+                )
+            };
+            Ok((answer, docs))
+        };
+
+        attrs.insert(
+            "invoke".to_owned(),
+            PyValue::native_fn("RetrievalQA.invoke", move |vm, args, _| {
+                let self_v = args.first().cloned().unwrap_or(PyValue::None);
+                let query = match args.get(1) {
+                    Some(PyValue::Dict(d)) => {
+                        let e = d.borrow();
+                        dict_get(&e, &PyValue::Str("query".to_owned()))
+                            .or_else(|| dict_get(&e, &PyValue::Str("input".to_owned())))
+                            .map(|v| v.to_str_basic())
+                            .unwrap_or_default()
+                    }
+                    Some(v) => v.to_str_basic(),
+                    None => String::new(),
+                };
+                let (answer, docs) = run_qa(vm, &self_v, query.clone())?;
+                Ok(PyValue::dict(vec![
+                    (PyValue::Str("query".to_owned()), PyValue::Str(query)),
+                    (PyValue::Str("result".to_owned()), PyValue::Str(answer)),
+                    (
+                        PyValue::Str("source_documents".to_owned()),
+                        PyValue::list(docs),
+                    ),
+                ]))
+            }),
+        );
+
+        attrs.insert(
+            "run".to_owned(),
+            PyValue::native_fn("RetrievalQA.run", move |vm, args, _| {
+                let self_v = args.first().cloned().unwrap_or(PyValue::None);
+                let query = args.get(1).map(|v| v.to_str_basic()).unwrap_or_default();
+                let (answer, _) = run_qa(vm, &self_v, query)?;
+                Ok(PyValue::Str(answer))
+            }),
+        );
+    }
+
+    let m = PyModule::new("langchain.chains");
+    m.borrow_mut()
+        .attrs
+        .insert("RetrievalQA".to_owned(), PyValue::Class(qa_cls));
     PyValue::Module(m)
 }
 
@@ -1262,9 +2551,14 @@ pub(crate) fn build_crewai_module() -> PyValue {
                         .or_else(|| args.get(3))
                         .cloned()
                         .unwrap_or(PyValue::Bool(false));
+                    let process = kwargs
+                        .get("process")
+                        .cloned()
+                        .unwrap_or_else(|| PyValue::Str("sequential".to_owned()));
                     b.attrs.insert("agents".to_owned(), agents);
                     b.attrs.insert("tasks".to_owned(), tasks);
                     b.attrs.insert("verbose".to_owned(), verbose);
+                    b.attrs.insert("process".to_owned(), process);
                 }
                 Ok(inst)
             }),
@@ -1392,6 +2686,19 @@ pub(crate) fn build_crewai_module() -> PyValue {
         );
     }
 
+    let process_cls = PyClass::new("Process", Vec::new());
+    {
+        let mut pa = process_cls.attrs.borrow_mut();
+        pa.insert(
+            "sequential".to_owned(),
+            PyValue::Str("sequential".to_owned()),
+        );
+        pa.insert(
+            "hierarchical".to_owned(),
+            PyValue::Str("hierarchical".to_owned()),
+        );
+    }
+
     let m = PyModule::new("crewai");
     {
         let mut a = m.borrow_mut();
@@ -1399,6 +2706,8 @@ pub(crate) fn build_crewai_module() -> PyValue {
             .insert("Agent".to_owned(), PyValue::Class(agent_cls));
         a.attrs.insert("Task".to_owned(), PyValue::Class(task_cls));
         a.attrs.insert("Crew".to_owned(), PyValue::Class(crew_cls));
+        a.attrs
+            .insert("Process".to_owned(), PyValue::Class(process_cls));
         a.attrs
             .insert("tool".to_owned(), build_crewai_tool_decorator());
         a.attrs

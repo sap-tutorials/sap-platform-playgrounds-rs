@@ -11,7 +11,9 @@
 use crate::hana_sql::HanaDatabase;
 use crate::value::{PyClass, PyException, PyInstance, PyModule, PyValue, dict_get, dict_set};
 use crate::vm::Vm;
-use sap_playground_core::{NotebookChartOutput, NotebookChartSeries, NotebookTableOutput};
+use sap_playground_core::{
+    ConsoleLevel, NotebookChartOutput, NotebookChartSeries, NotebookTableOutput, SeedTable,
+};
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -24,13 +26,78 @@ pub(crate) struct HanaDfSpec {
     pub db: Rc<RefCell<HanaDatabase>>,
     pub base_table: Option<String>,
     pub base_sql: Option<String>,
+    pub inline_table: Option<SeedTable>,
     pub select_cols: Option<Vec<String>>,
     pub filters: Vec<String>,
     pub order_by: Vec<(String, bool)>,
     pub limit: Option<usize>,
+    pub rename_map: BTreeMap<String, String>,
+    pub drop_cols: Vec<String>,
+    pub dropna_how: Option<String>,
+    pub dropna_subset: Option<Vec<String>>,
+    pub fillna_val: Option<PyValue>,
+    pub fillna_subset: Option<Vec<String>>,
 }
 
 impl HanaDfSpec {
+    pub fn from_table(db: Rc<RefCell<HanaDatabase>>, table: String) -> Self {
+        Self {
+            db,
+            base_table: Some(table),
+            base_sql: None,
+            inline_table: None,
+            select_cols: None,
+            filters: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            rename_map: BTreeMap::new(),
+            drop_cols: Vec::new(),
+            dropna_how: None,
+            dropna_subset: None,
+            fillna_val: None,
+            fillna_subset: None,
+        }
+    }
+
+    pub fn from_sql(db: Rc<RefCell<HanaDatabase>>, sql: String) -> Self {
+        Self {
+            db,
+            base_table: None,
+            base_sql: Some(sql),
+            inline_table: None,
+            select_cols: None,
+            filters: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            rename_map: BTreeMap::new(),
+            drop_cols: Vec::new(),
+            dropna_how: None,
+            dropna_subset: None,
+            fillna_val: None,
+            fillna_subset: None,
+        }
+    }
+
+    pub fn from_inline(db: Rc<RefCell<HanaDatabase>>, table: SeedTable) -> Self {
+        let name = table.name.clone();
+        Self {
+            db,
+            base_table: Some(name),
+            base_sql: None,
+            inline_table: Some(table),
+            select_cols: None,
+            filters: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            rename_map: BTreeMap::new(),
+            drop_cols: Vec::new(),
+            dropna_how: None,
+            dropna_subset: None,
+            fillna_val: None,
+            fillna_subset: None,
+        }
+    }
+
     pub fn build_sql(&self) -> String {
         if let Some(raw_sql) = &self.base_sql
             && self.select_cols.is_none()
@@ -49,7 +116,7 @@ impl HanaDfSpec {
             _ => "*".to_owned(),
         };
         let from_part = match &self.base_table {
-            Some(t) => format!("\"{}\"", t.trim().trim_matches('"')),
+            Some(t) => format_hana_table_ref(t),
             None => {
                 return self
                     .base_sql
@@ -90,21 +157,229 @@ impl HanaDfSpec {
 
     pub fn collect_df_data(&self) -> Result<DfData, PyException> {
         let sql = self.build_sql();
-        let res = self
-            .db
-            .borrow_mut()
-            .execute(&sql, &[])
-            .map_err(|e| PyException::new("RuntimeError", e))?;
-        let rows: Vec<Vec<PyValue>> = res
+        let res = if let Some(inline) = &self.inline_table {
+            self.db
+                .borrow_mut()
+                .execute_with_inline_table(inline, &sql, &[])
+                .map_err(|e| PyException::new("RuntimeError", e))?
+        } else {
+            self.db
+                .borrow_mut()
+                .execute(&sql, &[])
+                .map_err(|e| PyException::new("RuntimeError", e))?
+        };
+        let mut columns = res.columns;
+        let mut rows: Vec<Vec<PyValue>> = res
             .rows
             .iter()
             .map(|r| r.iter().map(PyValue::from_sql).collect())
             .collect();
+
+        // Apply drop columns
+        if !self.drop_cols.is_empty() {
+            let keep_indices: Vec<usize> = columns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !self.drop_cols.iter().any(|d| d.eq_ignore_ascii_case(c)))
+                .map(|(i, _)| i)
+                .collect();
+            columns = keep_indices.iter().map(|&i| columns[i].clone()).collect();
+            rows = rows
+                .into_iter()
+                .map(|r| {
+                    keep_indices
+                        .iter()
+                        .map(|&i| r.get(i).cloned().unwrap_or(PyValue::None))
+                        .collect()
+                })
+                .collect();
+        }
+
+        // Apply dropna
+        if let Some(how) = &self.dropna_how {
+            let check_indices: Vec<usize> = match &self.dropna_subset {
+                Some(sub) if !sub.is_empty() => sub
+                    .iter()
+                    .filter_map(|s| columns.iter().position(|c| c.eq_ignore_ascii_case(s)))
+                    .collect(),
+                _ => (0..columns.len()).collect(),
+            };
+            let drop_all = how.eq_ignore_ascii_case("all");
+            rows.retain(|r| {
+                if check_indices.is_empty() {
+                    return true;
+                }
+                if drop_all {
+                    check_indices
+                        .iter()
+                        .any(|&ci| !matches!(r.get(ci), None | Some(PyValue::None)))
+                } else {
+                    check_indices
+                        .iter()
+                        .all(|&ci| !matches!(r.get(ci), None | Some(PyValue::None)))
+                }
+            });
+        }
+
+        // Apply fillna
+        if let Some(fill_v) = &self.fillna_val {
+            let target_indices: Vec<usize> = match &self.fillna_subset {
+                Some(sub) if !sub.is_empty() => sub
+                    .iter()
+                    .filter_map(|s| columns.iter().position(|c| c.eq_ignore_ascii_case(s)))
+                    .collect(),
+                _ => (0..columns.len()).collect(),
+            };
+            for row in &mut rows {
+                for &ci in &target_indices {
+                    if ci < row.len() && matches!(row[ci], PyValue::None) {
+                        let replacement = if let PyValue::Dict(d) = fill_v {
+                            dict_get(&d.borrow(), &PyValue::Str(columns[ci].clone()))
+                                .unwrap_or(PyValue::None)
+                        } else {
+                            fill_v.clone()
+                        };
+                        row[ci] = replacement;
+                    }
+                }
+            }
+        }
+
+        // Apply rename_columns
+        if !self.rename_map.is_empty() {
+            for col in &mut columns {
+                if let Some((_, new_name)) = self
+                    .rename_map
+                    .iter()
+                    .find(|(old, _)| old.eq_ignore_ascii_case(col))
+                {
+                    *col = new_name.clone();
+                }
+            }
+        }
+
         Ok(DfData {
-            columns: res.columns,
+            columns,
             rows,
             title: self.base_table.clone(),
         })
+    }
+
+    pub fn compute_describe_seed_table(&self) -> Result<SeedTable, PyException> {
+        let df = self.collect_df_data()?;
+        let cols: Vec<String> = [
+            "column", "count", "unique", "nulls", "mean", "std", "min", "median", "max",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+        let mut rows = Vec::with_capacity(df.columns.len());
+        for (ci, col) in df.columns.iter().enumerate() {
+            let mut count = 0i64;
+            let mut nulls = 0i64;
+            let mut distinct: Vec<PyValue> = Vec::new();
+            let mut nums: Vec<f64> = Vec::new();
+            for row in &df.rows {
+                let v = row.get(ci).cloned().unwrap_or(PyValue::None);
+                if matches!(v, PyValue::None) {
+                    nulls += 1;
+                    continue;
+                }
+                count += 1;
+                if !distinct.iter().any(|d| d.py_eq(&v)) {
+                    distinct.push(v.clone());
+                }
+                if let Some(f) = v.as_float()
+                    && !matches!(v, PyValue::Bool(_))
+                {
+                    nums.push(f);
+                }
+            }
+            nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+            let mut r = BTreeMap::new();
+            r.insert("column".to_owned(), serde_json::json!(col));
+            r.insert("count".to_owned(), serde_json::json!(count));
+            r.insert(
+                "unique".to_owned(),
+                serde_json::json!(distinct.len() as i64),
+            );
+            r.insert("nulls".to_owned(), serde_json::json!(nulls));
+            if nums.is_empty() {
+                r.insert("mean".to_owned(), serde_json::Value::Null);
+                r.insert("std".to_owned(), serde_json::Value::Null);
+                r.insert("min".to_owned(), serde_json::Value::Null);
+                r.insert("median".to_owned(), serde_json::Value::Null);
+                r.insert("max".to_owned(), serde_json::Value::Null);
+            } else {
+                let mean = nums.iter().sum::<f64>() / nums.len() as f64;
+                let std = compute_std(&nums, false);
+                let mid = nums.len() / 2;
+                let median = if nums.len() % 2 == 1 {
+                    nums[mid]
+                } else {
+                    (nums[mid - 1] + nums[mid]) / 2.0
+                };
+                let round4 = |x: f64| (x * 10_000.0).round() / 10_000.0;
+                r.insert("mean".to_owned(), serde_json::json!(round4(mean)));
+                r.insert("std".to_owned(), serde_json::json!(round4(std)));
+                r.insert("min".to_owned(), serde_json::json!(round4(nums[0])));
+                r.insert("median".to_owned(), serde_json::json!(round4(median)));
+                r.insert(
+                    "max".to_owned(),
+                    serde_json::json!(round4(nums[nums.len() - 1])),
+                );
+            }
+            rows.push(r);
+        }
+        Ok(SeedTable {
+            name: "__DESCRIBE_RESULT__".to_owned(),
+            columns: cols,
+            rows,
+        })
+    }
+
+    pub fn infer_table_structure(&self) -> Result<BTreeMap<String, String>, PyException> {
+        let df = self.collect_df_data()?;
+        let mut out = BTreeMap::new();
+        for (ci, col) in df.columns.iter().enumerate() {
+            let mut has_str = false;
+            let mut has_float = false;
+            let mut has_int = false;
+            let mut has_bool = false;
+            for row in &df.rows {
+                match row.get(ci) {
+                    Some(PyValue::Str(_)) => has_str = true,
+                    Some(PyValue::Float(_)) => has_float = true,
+                    Some(PyValue::Int(_)) => has_int = true,
+                    Some(PyValue::Bool(_)) => has_bool = true,
+                    _ => {}
+                }
+            }
+            let ty = if has_str {
+                "NVARCHAR(5000)"
+            } else if has_float {
+                "DOUBLE"
+            } else if has_int {
+                "INTEGER"
+            } else if has_bool {
+                "BOOLEAN"
+            } else {
+                "NVARCHAR(5000)"
+            };
+            out.insert(col.clone(), ty.to_owned());
+        }
+        Ok(out)
+    }
+}
+
+fn format_hana_table_ref(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((schema, tbl)) = trimmed.split_once('.') {
+        let s = schema.trim().trim_matches('"');
+        let t = tbl.trim().trim_matches('"');
+        format!("\"{s}\".\"{t}\"")
+    } else {
+        format!("\"{}\"", trimmed.trim_matches('"'))
     }
 }
 
@@ -1115,6 +1390,57 @@ pub(crate) fn make_dataframe_class() -> Rc<PyClass> {
                             },
                         ))
                     }
+                    PyValue::Tuple(tup) => {
+                        // Support df[row_idx, col_name] or df[col_a, col_b]
+                        if tup.len() == 2
+                            && let Some(row_i) = tup[0].as_int()
+                            && let PyValue::Str(col_name) = &tup[1]
+                        {
+                            let len = data.rows.len() as i64;
+                            let pos = if row_i < 0 { len + row_i } else { row_i };
+                            if pos < 0 || pos >= len {
+                                return Err(PyException::new(
+                                    "IndexError",
+                                    "DataFrame row index out of range",
+                                ));
+                            }
+                            let ci = data.col_index(col_name).ok_or_else(|| {
+                                PyException::new("KeyError", format!("'{col_name}'"))
+                            })?;
+                            return Ok(data.rows[pos as usize]
+                                .get(ci)
+                                .cloned()
+                                .unwrap_or(PyValue::None));
+                        }
+                        let mut col_indices = Vec::new();
+                        let mut new_cols = Vec::new();
+                        for col_v in tup {
+                            let cname = col_v.to_str_basic();
+                            let ci = data.col_index(&cname).ok_or_else(|| {
+                                PyException::new("KeyError", format!("'{cname}'"))
+                            })?;
+                            col_indices.push(ci);
+                            new_cols.push(data.columns[ci].clone());
+                        }
+                        let new_rows: Vec<Vec<PyValue>> = data
+                            .rows
+                            .iter()
+                            .map(|r| {
+                                col_indices
+                                    .iter()
+                                    .map(|&ci| r.get(ci).cloned().unwrap_or(PyValue::None))
+                                    .collect()
+                            })
+                            .collect();
+                        Ok(make_dataframe_instance(
+                            Rc::clone(&cls_getitem),
+                            DfData {
+                                columns: new_cols,
+                                rows: new_rows,
+                                title: data.title,
+                            },
+                        ))
+                    }
                     other => {
                         let n = other.as_int().ok_or_else(|| {
                             PyException::new(
@@ -1628,6 +1954,25 @@ fn make_ndarray_class() -> Rc<PyClass> {
             "__getitem__".to_owned(),
             PyValue::native_fn("ndarray.__getitem__", move |_, args, _| {
                 let arr = extract_ndarray(&args)?;
+                if let Some(PyValue::Tuple(tup)) = args.get(1)
+                    && tup.len() == 2
+                    && arr.shape.len() == 2
+                {
+                    let r = tup[0].as_int().ok_or_else(|| {
+                        PyException::new("TypeError", "ndarray row index must be integer")
+                    })?;
+                    let c = tup[1].as_int().ok_or_else(|| {
+                        PyException::new("TypeError", "ndarray col index must be integer")
+                    })?;
+                    let rows = arr.shape[0] as i64;
+                    let cols = arr.shape[1] as i64;
+                    let rp = if r < 0 { rows + r } else { r };
+                    let cp = if c < 0 { cols + c } else { c };
+                    if rp < 0 || rp >= rows || cp < 0 || cp >= cols {
+                        return Err(PyException::new("IndexError", "ndarray index out of range"));
+                    }
+                    return Ok(PyValue::Float(arr.data[(rp * cols + cp) as usize]));
+                }
                 let idx = args.get(1).and_then(|v| v.as_int()).ok_or_else(|| {
                     PyException::new("TypeError", "ndarray index must be integer")
                 })?;
@@ -2315,10 +2660,24 @@ pub(crate) fn build_unified_report_module() -> PyValue {
         attrs.insert(
             "__new__".to_owned(),
             PyValue::native_fn("UnifiedReport.__new__", move |_, args, kwargs| {
-                let df_arg = args.get(1).or_else(|| kwargs.get("data")).ok_or_else(|| {
-                    PyException::new("TypeError", "UnifiedReport() requires a DataFrame")
-                })?;
-                let source_df = extract_df_data(df_arg)?;
+                let df_arg = args
+                    .get(1)
+                    .or_else(|| kwargs.get("obj"))
+                    .or_else(|| kwargs.get("data"))
+                    .ok_or_else(|| {
+                        PyException::new(
+                            "TypeError",
+                            "UnifiedReport() requires a DataFrame or model",
+                        )
+                    })?;
+                let source_df = if let PyValue::Instance(inst) = df_arg
+                    && let Some(rc) = inst.borrow().native_data.clone()
+                    && let Some(state) = rc.borrow().downcast_ref::<TreeEnsembleState>()
+                {
+                    state.feature_importances_data()?.table
+                } else {
+                    extract_df_data(df_arg)?
+                };
                 Ok(PyInstance::with_native(
                     Rc::clone(&cls_new),
                     Rc::new(RefCell::new(UnifiedReportData {
@@ -2332,19 +2691,60 @@ pub(crate) fn build_unified_report_module() -> PyValue {
 
         attrs.insert(
             "build".to_owned(),
-            PyValue::native_fn("UnifiedReport.build", |_, args, _| {
+            PyValue::native_fn("UnifiedReport.build", |_, args, kwargs| {
                 let Some(PyValue::Instance(inst)) = args.first() else {
                     return Err(PyException::new("TypeError", "expected UnifiedReport"));
                 };
+                let key_col = kwargs.get("key").map(|v| v.to_str_basic());
                 let drc = inst.borrow().native_data.clone().unwrap();
                 {
                     let mut g = drc.borrow_mut();
                     let ur = g.downcast_mut::<UnifiedReportData>().unwrap();
-                    let (summary, chart) = compute_unified_report(&ur.source_df);
+                    let mut df_for_report = ur.source_df.clone();
+                    if let Some(ref k) = key_col
+                        && df_for_report.columns.len() > 1
+                        && let Some(ki) = df_for_report.col_index(k)
+                    {
+                        df_for_report.columns.remove(ki);
+                        for row in &mut df_for_report.rows {
+                            if ki < row.len() {
+                                row.remove(ki);
+                            }
+                        }
+                    }
+                    let (summary, chart) = compute_unified_report(&df_for_report);
                     ur.summary = Some(summary);
                     ur.chart = Some(chart);
                 }
                 Ok(args[0].clone())
+            }),
+        );
+
+        attrs.insert(
+            "display".to_owned(),
+            PyValue::native_fn("UnifiedReport.display", |vm, args, _| {
+                let Some(PyValue::Instance(inst)) = args.first() else {
+                    return Err(PyException::new("TypeError", "expected UnifiedReport"));
+                };
+                let drc = inst.borrow().native_data.clone().unwrap();
+                let (rendered, chart_opt) = {
+                    let mut g = drc.borrow_mut();
+                    let ur = g.downcast_mut::<UnifiedReportData>().unwrap();
+                    if ur.summary.is_none() {
+                        let (s, c) = compute_unified_report(&ur.source_df);
+                        ur.summary = Some(s);
+                        ur.chart = Some(c);
+                    }
+                    (
+                        ur.summary.as_ref().unwrap().format_table(),
+                        ur.chart.clone(),
+                    )
+                };
+                if let Some(ch) = chart_opt {
+                    vm.pending_charts.push(ch);
+                }
+                vm.console.push(ConsoleLevel::Info, rendered);
+                Ok(PyValue::None)
             }),
         );
 
@@ -2441,9 +2841,16 @@ pub(crate) fn build_unified_report_module() -> PyValue {
 
 pub(crate) fn build_hana_ml_visualizers_pkg() -> PyValue {
     let m = PyModule::new("hana_ml.visualizers");
-    m.borrow_mut()
-        .attrs
-        .insert("unified_report".to_owned(), build_unified_report_module());
+    {
+        let mut a = m.borrow_mut();
+        a.attrs
+            .insert("unified_report".to_owned(), build_unified_report_module());
+        a.attrs.insert("eda".to_owned(), build_hana_ml_eda_module());
+        a.attrs.insert(
+            "model_debriefing".to_owned(),
+            build_hana_ml_model_debriefing_module(),
+        );
+    }
     PyValue::Module(m)
 }
 
@@ -2723,6 +3130,7 @@ struct TreeEnsembleState {
     learning_rate: f64,
     random_seed: u64,
     feature_names: Vec<String>,
+    cat_encodings: Vec<BTreeMap<String, f64>>,
     label_col: String,
     classes: Vec<PyValue>,
     trees: Vec<(TreeNode, f64)>,
@@ -2730,6 +3138,19 @@ struct TreeEnsembleState {
 }
 
 impl TreeEnsembleState {
+    fn encode_feature_val(&self, feat_pos: usize, val: &PyValue) -> f64 {
+        if let Some(f) = val.as_float() {
+            return f;
+        }
+        if let PyValue::Str(s) = val
+            && let Some(map) = self.cat_encodings.get(feat_pos)
+            && let Some(&code) = map.get(s)
+        {
+            return code;
+        }
+        0.0
+    }
+
     fn fit(
         &mut self,
         df: &DfData,
@@ -2750,10 +3171,12 @@ impl TreeEnsembleState {
                 .filter(|(ci, c)| {
                     *ci != label_idx
                         && key_col.is_none_or(|k| !c.eq_ignore_ascii_case(k))
+                        && !c.eq_ignore_ascii_case("PASSENGER_ID")
+                        && !c.eq_ignore_ascii_case("ID")
                         && df
                             .rows
                             .iter()
-                            .any(|r| r.get(*ci).and_then(PyValue::as_float).is_some())
+                            .any(|r| !matches!(r.get(*ci), None | Some(PyValue::None)))
                 })
                 .map(|(_, c)| c.clone())
                 .collect(),
@@ -2761,7 +3184,7 @@ impl TreeEnsembleState {
         if feature_cols.is_empty() {
             return Err(PyException::new(
                 "ValueError",
-                "No numeric feature columns available for training",
+                "No feature columns available for training",
             ));
         }
 
@@ -2772,6 +3195,21 @@ impl TreeEnsembleState {
             })?;
             feat_indices.push(fi);
         }
+
+        // Build deterministic categorical encodings for non-numeric columns
+        let mut cat_encodings: Vec<BTreeMap<String, f64>> =
+            vec![BTreeMap::new(); feature_cols.len()];
+        for (pos, &fi) in feat_indices.iter().enumerate() {
+            for row in &df.rows {
+                if let Some(PyValue::Str(s)) = row.get(fi)
+                    && !cat_encodings[pos].contains_key(s)
+                {
+                    let next_code = (cat_encodings[pos].len() + 1) as f64;
+                    cat_encodings[pos].insert(s.clone(), next_code);
+                }
+            }
+        }
+        self.cat_encodings = cat_encodings;
 
         let mut classes: Vec<PyValue> = Vec::new();
         let mut x: Vec<Vec<f64>> = Vec::with_capacity(df.rows.len());
@@ -2791,7 +3229,11 @@ impl TreeEnsembleState {
             };
             let feat_row: Vec<f64> = feat_indices
                 .iter()
-                .map(|&fi| row.get(fi).and_then(PyValue::as_float).unwrap_or(0.0))
+                .enumerate()
+                .map(|(pos, &fi)| {
+                    let v = row.get(fi).unwrap_or(&PyValue::None);
+                    self.encode_feature_val(pos, v)
+                })
                 .collect();
             x.push(feat_row);
             y.push(c_idx);
@@ -2934,7 +3376,11 @@ impl TreeEnsembleState {
         for row in &df.rows {
             let x: Vec<f64> = feat_indices
                 .iter()
-                .map(|&fi| row.get(fi).and_then(PyValue::as_float).unwrap_or(0.0))
+                .enumerate()
+                .map(|(pos, &fi)| {
+                    let v = row.get(fi).unwrap_or(&PyValue::None);
+                    self.encode_feature_val(pos, v)
+                })
                 .collect();
             let mut votes = vec![0.0; n_classes];
             let mut total_w = 0.0;
@@ -3033,6 +3479,9 @@ fn make_feature_importance_instance(df_cls: Rc<PyClass>, fi: FeatureImportanceDa
                 ))
             }),
         );
+
+        let to_tbl_fn = attrs.get("to_table").cloned().unwrap();
+        attrs.insert("collect".to_owned(), to_tbl_fn);
 
         attrs.insert(
             "to_chart".to_owned(),
@@ -3163,6 +3612,7 @@ fn make_tree_classifier_class(
                     learning_rate,
                     random_seed,
                     feature_names: Vec::new(),
+                    cat_encodings: Vec::new(),
                     label_col: String::new(),
                     classes: Vec::new(),
                     trees: Vec::new(),
@@ -3409,6 +3859,16 @@ pub(crate) fn build_hana_ml_pal_pkg() -> PyValue {
         attrs
             .attrs
             .insert("trees".to_owned(), build_pal_trees_module());
+        attrs.attrs.insert(
+            "unified_classification".to_owned(),
+            build_pal_unified_classification_module(),
+        );
+        attrs
+            .attrs
+            .insert("preprocessing".to_owned(), build_pal_preprocessing_module());
+        attrs
+            .attrs
+            .insert("utility".to_owned(), build_pal_utility_module());
     }
     PyValue::Module(m)
 }
@@ -3418,6 +3878,1013 @@ pub(crate) fn build_hana_ml_algorithms_pkg() -> PyValue {
     m.borrow_mut()
         .attrs
         .insert("pal".to_owned(), build_hana_ml_pal_pkg());
+    PyValue::Module(m)
+}
+
+// ==================== hana_ml.algorithms.pal.unified_classification ====================
+
+pub(crate) fn build_pal_unified_classification_module() -> PyValue {
+    let df_cls = make_dataframe_class();
+    let cls = PyClass::new("UnifiedClassification", Vec::new());
+    {
+        let cls_new = Rc::clone(&cls);
+        let df_pred = Rc::clone(&df_cls);
+        let df_fi = Rc::clone(&df_cls);
+        let df_fi_prop = Rc::clone(&df_cls);
+        let mut attrs = cls.attrs.borrow_mut();
+
+        attrs.insert(
+            "__new__".to_owned(),
+            PyValue::native_fn("UnifiedClassification.__new__", move |_, args, kwargs| {
+                let func_name = args
+                    .get(1)
+                    .or_else(|| kwargs.get("func"))
+                    .map(|v| v.to_str_basic())
+                    .unwrap_or_else(|| "RandomDecisionTree".to_owned());
+                let lower = func_name.to_ascii_lowercase();
+                let is_boosted = lower.contains("boost") || lower.contains("hgbt");
+                let n_estimators = kwargs
+                    .get("n_estimators")
+                    .or_else(|| kwargs.get("iter_num"))
+                    .and_then(PyValue::as_int)
+                    .unwrap_or(5)
+                    .clamp(1, 25) as usize;
+                let max_depth = kwargs
+                    .get("max_depth")
+                    .and_then(PyValue::as_int)
+                    .unwrap_or(4)
+                    .clamp(1, 6) as usize;
+                let learning_rate = kwargs
+                    .get("learning_rate")
+                    .and_then(PyValue::as_float)
+                    .unwrap_or(0.35)
+                    .clamp(0.01, 2.0);
+                let random_seed = kwargs
+                    .get("random_seed")
+                    .or_else(|| kwargs.get("seed"))
+                    .and_then(PyValue::as_int)
+                    .unwrap_or(42) as u64;
+
+                let state = TreeEnsembleState {
+                    model_name: format!("UnifiedClassification({func_name})"),
+                    is_boosted,
+                    n_estimators,
+                    max_depth,
+                    learning_rate,
+                    random_seed,
+                    feature_names: Vec::new(),
+                    cat_encodings: Vec::new(),
+                    label_col: String::new(),
+                    classes: Vec::new(),
+                    trees: Vec::new(),
+                    importances: Vec::new(),
+                };
+                let inst =
+                    PyInstance::with_native(Rc::clone(&cls_new), Rc::new(RefCell::new(state)));
+                if let PyValue::Instance(i) = &inst {
+                    let mut b = i.borrow_mut();
+                    b.attrs.insert("func".to_owned(), PyValue::Str(func_name));
+                    b.attrs.insert(
+                        "name".to_owned(),
+                        PyValue::Str("UnifiedClassification".to_owned()),
+                    );
+                }
+                Ok(inst)
+            }),
+        );
+
+        attrs.insert(
+            "fit".to_owned(),
+            PyValue::native_fn("UnifiedClassification.fit", |vm, args, kwargs| {
+                let Some(PyValue::Instance(inst)) = args.first() else {
+                    return Err(PyException::new(
+                        "TypeError",
+                        "expected UnifiedClassification instance",
+                    ));
+                };
+                let data_arg = args.get(1).or_else(|| kwargs.get("data")).ok_or_else(|| {
+                    PyException::new("TypeError", "fit() requires 'data' DataFrame")
+                })?;
+                let df = extract_df_data(data_arg)?;
+                let key_col = kwargs
+                    .get("key")
+                    .or_else(|| args.get(2))
+                    .filter(|v| !matches!(v, PyValue::None))
+                    .map(|v| v.to_str_basic());
+                let features = kwargs
+                    .get("features")
+                    .filter(|v| !matches!(v, PyValue::None))
+                    .map(|v| {
+                        vm.to_iterable_vec(v)
+                            .map(|items| items.into_iter().map(|x| x.to_str_basic()).collect())
+                    })
+                    .transpose()?;
+                let label_col = kwargs
+                    .get("label")
+                    .or_else(|| kwargs.get("dependent_variable"))
+                    .map(|v| v.to_str_basic())
+                    .or_else(|| {
+                        df.columns
+                            .iter()
+                            .find(|c| c.eq_ignore_ascii_case("SURVIVED"))
+                            .cloned()
+                    })
+                    .or_else(|| df.columns.last().cloned())
+                    .ok_or_else(|| {
+                        PyException::new("TypeError", "fit() requires 'label' column")
+                    })?;
+
+                let drc = inst.borrow().native_data.clone().unwrap();
+                {
+                    let mut g = drc.borrow_mut();
+                    let state = g.downcast_mut::<TreeEnsembleState>().unwrap();
+                    state.fit(&df, features, label_col, key_col.as_deref())?;
+                }
+                Ok(args[0].clone())
+            }),
+        );
+
+        attrs.insert(
+            "predict".to_owned(),
+            PyValue::native_fn("UnifiedClassification.predict", move |vm, args, kwargs| {
+                let Some(PyValue::Instance(inst)) = args.first() else {
+                    return Err(PyException::new(
+                        "TypeError",
+                        "expected UnifiedClassification instance",
+                    ));
+                };
+                let data_arg = args.get(1).or_else(|| kwargs.get("data")).ok_or_else(|| {
+                    PyException::new("TypeError", "predict() requires 'data' DataFrame")
+                })?;
+                let df = extract_df_data(data_arg)?;
+                let features = kwargs
+                    .get("features")
+                    .filter(|v| !matches!(v, PyValue::None))
+                    .map(|v| {
+                        vm.to_iterable_vec(v)
+                            .map(|items| items.into_iter().map(|x| x.to_str_basic()).collect())
+                    })
+                    .transpose()?;
+                let drc = inst.borrow().native_data.clone().unwrap();
+                let (preds, model_name) = {
+                    let g = drc.borrow();
+                    let state = g.downcast_ref::<TreeEnsembleState>().unwrap();
+                    (state.predict_rows(&df, features)?, state.model_name.clone())
+                };
+                let key_name = kwargs
+                    .get("key")
+                    .or_else(|| args.get(2))
+                    .filter(|v| !matches!(v, PyValue::None))
+                    .map(|k| k.to_str_basic());
+                let key_idx = key_name
+                    .as_deref()
+                    .and_then(|k| df.col_index(k))
+                    .or_else(|| df.col_index("PASSENGER_ID"))
+                    .or_else(|| df.col_index("ID"));
+                let out_key_col = key_idx
+                    .map(|ki| df.columns[ki].clone())
+                    .unwrap_or_else(|| "ID".to_owned());
+
+                let rows: Vec<Vec<PyValue>> = preds
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ri, (pred, conf))| {
+                        let id_val = key_idx
+                            .and_then(|ki| df.rows[ri].get(ki).cloned())
+                            .unwrap_or(PyValue::Int(ri as i64));
+                        vec![id_val, pred.clone(), pred, PyValue::Float(conf)]
+                    })
+                    .collect();
+                Ok(make_dataframe_instance(
+                    Rc::clone(&df_pred),
+                    DfData {
+                        columns: vec![
+                            out_key_col,
+                            "SCORE".to_owned(),
+                            "PREDICTION".to_owned(),
+                            "CONFIDENCE".to_owned(),
+                        ],
+                        rows,
+                        title: Some(format!("{model_name} Predictions")),
+                    },
+                ))
+            }),
+        );
+
+        attrs.insert(
+            "score".to_owned(),
+            PyValue::native_fn("UnifiedClassification.score", |vm, args, kwargs| {
+                let Some(PyValue::Instance(inst)) = args.first() else {
+                    return Err(PyException::new(
+                        "TypeError",
+                        "expected UnifiedClassification instance",
+                    ));
+                };
+                let data_arg = args.get(1).or_else(|| kwargs.get("data")).ok_or_else(|| {
+                    PyException::new("TypeError", "score() requires 'data' DataFrame")
+                })?;
+                let df = extract_df_data(data_arg)?;
+                let features = kwargs
+                    .get("features")
+                    .filter(|v| !matches!(v, PyValue::None))
+                    .map(|v| {
+                        vm.to_iterable_vec(v)
+                            .map(|items| items.into_iter().map(|x| x.to_str_basic()).collect())
+                    })
+                    .transpose()?;
+                let drc = inst.borrow().native_data.clone().unwrap();
+                let (preds, default_label) = {
+                    let g = drc.borrow();
+                    let state = g.downcast_ref::<TreeEnsembleState>().unwrap();
+                    (state.predict_rows(&df, features)?, state.label_col.clone())
+                };
+                let label_col = kwargs
+                    .get("label")
+                    .or_else(|| kwargs.get("dependent_variable"))
+                    .map(|v| v.to_str_basic())
+                    .unwrap_or(default_label);
+                let label_idx = df.col_index(&label_col).ok_or_else(|| {
+                    PyException::new("KeyError", format!("Label column '{label_col}' not found"))
+                })?;
+                let mut correct = 0usize;
+                let mut total = 0usize;
+                for (ri, (pred, _)) in preds.iter().enumerate() {
+                    let actual = df.rows[ri].get(label_idx).unwrap_or(&PyValue::None);
+                    if matches!(actual, PyValue::None) {
+                        continue;
+                    }
+                    total += 1;
+                    if pred.py_eq(actual) {
+                        correct += 1;
+                    }
+                }
+                let acc = if total == 0 {
+                    0.0
+                } else {
+                    ((correct as f64 / total as f64) * 10_000.0).round() / 10_000.0
+                };
+                Ok(PyValue::Float(acc))
+            }),
+        );
+
+        let fi_fn = PyValue::native_fn(
+            "UnifiedClassification.get_feature_importances",
+            move |_, args, _| {
+                let Some(PyValue::Instance(inst)) = args.first() else {
+                    return Err(PyException::new(
+                        "TypeError",
+                        "expected UnifiedClassification instance",
+                    ));
+                };
+                let drc = inst.borrow().native_data.clone().unwrap();
+                let fi = {
+                    let g = drc.borrow();
+                    let state = g.downcast_ref::<TreeEnsembleState>().unwrap();
+                    state.feature_importances_data()?
+                };
+                Ok(make_feature_importance_instance(Rc::clone(&df_fi), fi))
+            },
+        );
+        attrs.insert("get_feature_importances".to_owned(), fi_fn.clone());
+        attrs.insert("feature_importances".to_owned(), fi_fn);
+
+        let fi_prop_fn =
+            PyValue::native_fn("UnifiedClassification.importance_", move |_, args, _| {
+                let Some(PyValue::Instance(inst)) = args.first() else {
+                    return Err(PyException::new(
+                        "TypeError",
+                        "expected UnifiedClassification instance",
+                    ));
+                };
+                let drc = inst.borrow().native_data.clone().unwrap();
+                let fi = {
+                    let g = drc.borrow();
+                    let state = g.downcast_ref::<TreeEnsembleState>().unwrap();
+                    state.feature_importances_data()?
+                };
+                Ok(make_feature_importance_instance(Rc::clone(&df_fi_prop), fi))
+            });
+        attrs.insert("__prop_importance_".to_owned(), fi_prop_fn.clone());
+        attrs.insert("__prop_feature_importances_".to_owned(), fi_prop_fn);
+    }
+
+    let m = PyModule::new("hana_ml.algorithms.pal.unified_classification");
+    m.borrow_mut()
+        .attrs
+        .insert("UnifiedClassification".to_owned(), PyValue::Class(cls));
+    PyValue::Module(m)
+}
+
+// ==================== hana_ml.algorithms.pal.preprocessing (Imputer) ====================
+
+#[derive(Clone)]
+struct ImputerState {
+    strategy: String,
+    fill_values: BTreeMap<String, PyValue>,
+}
+
+impl ImputerState {
+    fn fit_df(&mut self, df: &DfData) {
+        self.fill_values.clear();
+        for (ci, col) in df.columns.iter().enumerate() {
+            let non_nulls: Vec<PyValue> = df
+                .rows
+                .iter()
+                .filter_map(|r| r.get(ci))
+                .filter(|v| !matches!(v, PyValue::None))
+                .cloned()
+                .collect();
+            if non_nulls.is_empty() {
+                continue;
+            }
+            let nums: Vec<f64> = non_nulls.iter().filter_map(PyValue::as_float).collect();
+            let fill = if !nums.is_empty()
+                && !matches!(non_nulls.first(), Some(PyValue::Bool(_) | PyValue::Str(_)))
+            {
+                let mut sorted = nums.clone();
+                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+                let val = match self.strategy.as_str() {
+                    "median" => {
+                        let mid = sorted.len() / 2;
+                        if sorted.len() % 2 == 1 {
+                            sorted[mid]
+                        } else {
+                            (sorted[mid - 1] + sorted[mid]) / 2.0
+                        }
+                    }
+                    _ => nums.iter().sum::<f64>() / nums.len() as f64,
+                };
+                PyValue::Float((val * 10_000.0).round() / 10_000.0)
+            } else {
+                // Most frequent value
+                let mut counts: Vec<(PyValue, usize)> = Vec::new();
+                for v in non_nulls {
+                    if let Some((_, c)) = counts.iter_mut().find(|(k, _)| k.py_eq(&v)) {
+                        *c += 1;
+                    } else {
+                        counts.push((v, 1));
+                    }
+                }
+                counts.sort_by_key(|a| std::cmp::Reverse(a.1));
+                counts
+                    .into_iter()
+                    .next()
+                    .map(|(v, _)| v)
+                    .unwrap_or(PyValue::None)
+            };
+            self.fill_values.insert(col.to_ascii_uppercase(), fill);
+        }
+    }
+
+    fn transform_df(&self, df: &DfData) -> DfData {
+        if self.strategy == "delete" {
+            let rows = df
+                .rows
+                .iter()
+                .filter(|r| !r.iter().any(|v| matches!(v, PyValue::None)))
+                .cloned()
+                .collect();
+            return DfData {
+                columns: df.columns.clone(),
+                rows,
+                title: df.title.clone(),
+            };
+        }
+        let mut rows = df.rows.clone();
+        for row in &mut rows {
+            for (ci, col) in df.columns.iter().enumerate() {
+                if ci < row.len()
+                    && matches!(row[ci], PyValue::None)
+                    && let Some(val) = self.fill_values.get(&col.to_ascii_uppercase())
+                {
+                    row[ci] = val.clone();
+                }
+            }
+        }
+        DfData {
+            columns: df.columns.clone(),
+            rows,
+            title: df.title.clone(),
+        }
+    }
+}
+
+pub(crate) fn build_pal_preprocessing_module() -> PyValue {
+    let df_cls = make_dataframe_class();
+    let cls = PyClass::new("Imputer", Vec::new());
+    {
+        let cls_new = Rc::clone(&cls);
+        let df_tr = Rc::clone(&df_cls);
+        let df_ft = Rc::clone(&df_cls);
+        let mut attrs = cls.attrs.borrow_mut();
+
+        attrs.insert(
+            "__new__".to_owned(),
+            PyValue::native_fn("Imputer.__new__", move |_, args, kwargs| {
+                let strategy = args
+                    .get(1)
+                    .or_else(|| kwargs.get("strategy"))
+                    .map(|v| v.to_str_basic().to_ascii_lowercase())
+                    .unwrap_or_else(|| "mean".to_owned());
+                Ok(PyInstance::with_native(
+                    Rc::clone(&cls_new),
+                    Rc::new(RefCell::new(ImputerState {
+                        strategy,
+                        fill_values: BTreeMap::new(),
+                    })),
+                ))
+            }),
+        );
+
+        attrs.insert(
+            "fit".to_owned(),
+            PyValue::native_fn("Imputer.fit", |_, args, kwargs| {
+                let Some(PyValue::Instance(inst)) = args.first() else {
+                    return Err(PyException::new("TypeError", "expected Imputer"));
+                };
+                let data_arg = args.get(1).or_else(|| kwargs.get("data")).ok_or_else(|| {
+                    PyException::new("TypeError", "Imputer.fit() requires 'data'")
+                })?;
+                let df = extract_df_data(data_arg)?;
+                let drc = inst.borrow().native_data.clone().unwrap();
+                drc.borrow_mut()
+                    .downcast_mut::<ImputerState>()
+                    .unwrap()
+                    .fit_df(&df);
+                Ok(args[0].clone())
+            }),
+        );
+
+        attrs.insert(
+            "transform".to_owned(),
+            PyValue::native_fn("Imputer.transform", move |_, args, kwargs| {
+                let Some(PyValue::Instance(inst)) = args.first() else {
+                    return Err(PyException::new("TypeError", "expected Imputer"));
+                };
+                let data_arg = args.get(1).or_else(|| kwargs.get("data")).ok_or_else(|| {
+                    PyException::new("TypeError", "Imputer.transform() requires 'data'")
+                })?;
+                let df = extract_df_data(data_arg)?;
+                let drc = inst.borrow().native_data.clone().unwrap();
+                let out = drc
+                    .borrow()
+                    .downcast_ref::<ImputerState>()
+                    .unwrap()
+                    .transform_df(&df);
+                Ok(make_dataframe_instance(Rc::clone(&df_tr), out))
+            }),
+        );
+
+        attrs.insert(
+            "fit_transform".to_owned(),
+            PyValue::native_fn("Imputer.fit_transform", move |_, args, kwargs| {
+                let Some(PyValue::Instance(inst)) = args.first() else {
+                    return Err(PyException::new("TypeError", "expected Imputer"));
+                };
+                let data_arg = args.get(1).or_else(|| kwargs.get("data")).ok_or_else(|| {
+                    PyException::new("TypeError", "Imputer.fit_transform() requires 'data'")
+                })?;
+                let df = extract_df_data(data_arg)?;
+                let drc = inst.borrow().native_data.clone().unwrap();
+                let mut g = drc.borrow_mut();
+                let st = g.downcast_mut::<ImputerState>().unwrap();
+                st.fit_df(&df);
+                let out = st.transform_df(&df);
+                Ok(make_dataframe_instance(Rc::clone(&df_ft), out))
+            }),
+        );
+    }
+
+    let m = PyModule::new("hana_ml.algorithms.pal.preprocessing");
+    m.borrow_mut()
+        .attrs
+        .insert("Imputer".to_owned(), PyValue::Class(cls));
+    PyValue::Module(m)
+}
+
+// ==================== hana_ml.algorithms.pal.utility (Settings) ====================
+
+pub(crate) fn build_pal_utility_module() -> PyValue {
+    let cls = PyClass::new("Settings", Vec::new());
+    {
+        let mut attrs = cls.attrs.borrow_mut();
+        attrs.insert(
+            "set_log_level".to_owned(),
+            PyValue::native_fn("Settings.set_log_level", |_, _, _| Ok(PyValue::None)),
+        );
+        attrs.insert(
+            "enable_sql_trace".to_owned(),
+            PyValue::native_fn("Settings.enable_sql_trace", |_, _, _| Ok(PyValue::None)),
+        );
+        attrs.insert(
+            "disable_sql_trace".to_owned(),
+            PyValue::native_fn("Settings.disable_sql_trace", |_, _, _| Ok(PyValue::None)),
+        );
+        attrs.insert(
+            "get_settings".to_owned(),
+            PyValue::native_fn("Settings.get_settings", |_, _, _| {
+                Ok(PyValue::dict(vec![
+                    (
+                        PyValue::Str("engine".to_owned()),
+                        PyValue::Str("SAP HANA Cloud PAL Educational Sandbox".to_owned()),
+                    ),
+                    (PyValue::Str("sql_trace".to_owned()), PyValue::Bool(false)),
+                ]))
+            }),
+        );
+    }
+    let m = PyModule::new("hana_ml.algorithms.pal.utility");
+    m.borrow_mut()
+        .attrs
+        .insert("Settings".to_owned(), PyValue::Class(cls));
+    PyValue::Module(m)
+}
+
+// ==================== hana_ml.visualizers.eda (EDAVisualizer) ====================
+
+pub(crate) fn build_hana_ml_eda_module() -> PyValue {
+    let cls = PyClass::new("EDAVisualizer", Vec::new());
+    {
+        let cls_new = Rc::clone(&cls);
+        let mut attrs = cls.attrs.borrow_mut();
+
+        attrs.insert(
+            "__new__".to_owned(),
+            PyValue::native_fn("EDAVisualizer.__new__", move |_, _, _| {
+                Ok(PyInstance::instantiate(Rc::clone(&cls_new)))
+            }),
+        );
+
+        attrs.insert(
+            "distribution_plot".to_owned(),
+            PyValue::native_fn("EDAVisualizer.distribution_plot", |vm, args, kwargs| {
+                let data_arg = args.get(1).or_else(|| kwargs.get("data")).ok_or_else(|| {
+                    PyException::new("TypeError", "distribution_plot() requires 'data'")
+                })?;
+                let df = extract_df_data(data_arg)?;
+                let col = args
+                    .get(2)
+                    .or_else(|| kwargs.get("column"))
+                    .map(|v| v.to_str_basic())
+                    .or_else(|| df.columns.first().cloned())
+                    .ok_or_else(|| {
+                        PyException::new("TypeError", "distribution_plot() requires 'column'")
+                    })?;
+                let ci = df
+                    .col_index(&col)
+                    .ok_or_else(|| PyException::new("KeyError", format!("'{col}'")))?;
+                let bins = kwargs
+                    .get("bins")
+                    .or_else(|| args.get(3))
+                    .and_then(PyValue::as_int)
+                    .unwrap_or(5)
+                    .clamp(2, 20) as usize;
+
+                let nums: Vec<f64> = df
+                    .rows
+                    .iter()
+                    .filter_map(|r| r.get(ci).and_then(PyValue::as_float))
+                    .collect();
+
+                let series: Vec<NotebookChartSeries> = if !nums.is_empty() {
+                    let min_v = nums.iter().copied().fold(f64::INFINITY, f64::min);
+                    let max_v = nums.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let span = (max_v - min_v).max(1e-6);
+                    let mut counts = vec![0usize; bins];
+                    for &x in &nums {
+                        let b = (((x - min_v) / span) * (bins as f64)).floor() as usize;
+                        counts[b.min(bins - 1)] += 1;
+                    }
+                    (0..bins)
+                        .map(|b| {
+                            let lo = min_v + (b as f64) * span / (bins as f64);
+                            let hi = min_v + ((b + 1) as f64) * span / (bins as f64);
+                            NotebookChartSeries {
+                                label: format!("{lo:.1}-{hi:.1}"),
+                                value: counts[b] as f64,
+                            }
+                        })
+                        .collect()
+                } else {
+                    let mut counts: Vec<(String, usize)> = Vec::new();
+                    for r in &df.rows {
+                        let label = r
+                            .get(ci)
+                            .map(|v| v.to_str_basic())
+                            .unwrap_or_else(|| "NULL".to_owned());
+                        if let Some((_, c)) = counts.iter_mut().find(|(k, _)| k == &label) {
+                            *c += 1;
+                        } else {
+                            counts.push((label, 1));
+                        }
+                    }
+                    counts
+                        .into_iter()
+                        .map(|(label, c)| NotebookChartSeries {
+                            label,
+                            value: c as f64,
+                        })
+                        .collect()
+                };
+
+                let title = kwargs
+                    .get("title")
+                    .map(|v| v.to_str_basic())
+                    .unwrap_or_else(|| format!("Distribution of {col}"));
+                let chart = NotebookChartOutput {
+                    title,
+                    kind: "bar".to_owned(),
+                    x_label: Some(col),
+                    y_label: Some("Count".to_owned()),
+                    series,
+                };
+                vm.pending_charts.push(chart.clone());
+                Ok(make_chart_spec_instance(chart))
+            }),
+        );
+
+        attrs.insert(
+            "correlation_plot".to_owned(),
+            PyValue::native_fn("EDAVisualizer.correlation_plot", |vm, args, kwargs| {
+                let data_arg = args.get(1).or_else(|| kwargs.get("data")).ok_or_else(|| {
+                    PyException::new("TypeError", "correlation_plot() requires 'data'")
+                })?;
+                let df = extract_df_data(data_arg)?;
+                let mut num_cols: Vec<(String, Vec<f64>)> = Vec::new();
+                for (ci, col) in df.columns.iter().enumerate() {
+                    let vals: Vec<f64> = df
+                        .rows
+                        .iter()
+                        .map(|r| r.get(ci).and_then(PyValue::as_float).unwrap_or(0.0))
+                        .collect();
+                    if df
+                        .rows
+                        .iter()
+                        .any(|r| r.get(ci).and_then(PyValue::as_float).is_some())
+                    {
+                        num_cols.push((col.clone(), vals));
+                    }
+                }
+                let mut series = Vec::new();
+                if num_cols.len() >= 2 {
+                    let (ref base_name, ref base_vals) = num_cols[0];
+                    for (other_name, other_vals) in num_cols.iter().skip(1) {
+                        let r = pearson_corr(base_vals, other_vals);
+                        series.push(NotebookChartSeries {
+                            label: format!("{base_name} vs {other_name}"),
+                            value: (r * 1000.0).round() / 1000.0,
+                        });
+                    }
+                }
+                let title = kwargs
+                    .get("title")
+                    .map(|v| v.to_str_basic())
+                    .unwrap_or_else(|| "Feature Correlation Plot".to_owned());
+                let chart = NotebookChartOutput {
+                    title,
+                    kind: "bar".to_owned(),
+                    x_label: Some("Feature Pair".to_owned()),
+                    y_label: Some("Pearson r".to_owned()),
+                    series,
+                };
+                vm.pending_charts.push(chart.clone());
+                Ok(make_chart_spec_instance(chart))
+            }),
+        );
+
+        attrs.insert(
+            "box_plot".to_owned(),
+            PyValue::native_fn("EDAVisualizer.box_plot", |vm, args, kwargs| {
+                let data_arg = args
+                    .get(1)
+                    .or_else(|| kwargs.get("data"))
+                    .ok_or_else(|| PyException::new("TypeError", "box_plot() requires 'data'"))?;
+                let df = extract_df_data(data_arg)?;
+                let col = args
+                    .get(2)
+                    .or_else(|| kwargs.get("column"))
+                    .map(|v| v.to_str_basic())
+                    .or_else(|| df.columns.first().cloned())
+                    .ok_or_else(|| PyException::new("TypeError", "box_plot() requires 'column'"))?;
+                let ci = df
+                    .col_index(&col)
+                    .ok_or_else(|| PyException::new("KeyError", format!("'{col}'")))?;
+                let mut nums: Vec<f64> = df
+                    .rows
+                    .iter()
+                    .filter_map(|r| r.get(ci).and_then(PyValue::as_float))
+                    .collect();
+                nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+                let series = if nums.is_empty() {
+                    Vec::new()
+                } else {
+                    let q = |p: f64| -> f64 {
+                        let idx = ((nums.len() - 1) as f64 * p).round() as usize;
+                        (nums[idx] * 1000.0).round() / 1000.0
+                    };
+                    vec![
+                        NotebookChartSeries {
+                            label: "Min".to_owned(),
+                            value: q(0.0),
+                        },
+                        NotebookChartSeries {
+                            label: "Q1".to_owned(),
+                            value: q(0.25),
+                        },
+                        NotebookChartSeries {
+                            label: "Median".to_owned(),
+                            value: q(0.5),
+                        },
+                        NotebookChartSeries {
+                            label: "Q3".to_owned(),
+                            value: q(0.75),
+                        },
+                        NotebookChartSeries {
+                            label: "Max".to_owned(),
+                            value: q(1.0),
+                        },
+                    ]
+                };
+                let title = kwargs
+                    .get("title")
+                    .map(|v| v.to_str_basic())
+                    .unwrap_or_else(|| format!("Box Plot of {col}"));
+                let chart = NotebookChartOutput {
+                    title,
+                    kind: "bar".to_owned(),
+                    x_label: Some("Quartile".to_owned()),
+                    y_label: Some(col),
+                    series,
+                };
+                vm.pending_charts.push(chart.clone());
+                Ok(make_chart_spec_instance(chart))
+            }),
+        );
+    }
+
+    let m = PyModule::new("hana_ml.visualizers.eda");
+    m.borrow_mut()
+        .attrs
+        .insert("EDAVisualizer".to_owned(), PyValue::Class(cls));
+    PyValue::Module(m)
+}
+
+fn pearson_corr(xs: &[f64], ys: &[f64]) -> f64 {
+    let n = xs.len().min(ys.len());
+    if n < 2 {
+        return 0.0;
+    }
+    let mx = xs[..n].iter().sum::<f64>() / n as f64;
+    let my = ys[..n].iter().sum::<f64>() / n as f64;
+    let mut num = 0.0;
+    let mut dx = 0.0;
+    let mut dy = 0.0;
+    for i in 0..n {
+        let a = xs[i] - mx;
+        let b = ys[i] - my;
+        num += a * b;
+        dx += a * a;
+        dy += b * b;
+    }
+    let denom = (dx * dy).sqrt();
+    if denom <= 1e-12 { 0.0 } else { num / denom }
+}
+
+// ==================== hana_ml.visualizers.model_debriefing ====================
+
+pub(crate) fn build_hana_ml_model_debriefing_module() -> PyValue {
+    let cls = PyClass::new("TreeModelDebriefing", Vec::new());
+    {
+        let mut attrs = cls.attrs.borrow_mut();
+        let debrief_fn =
+            PyValue::native_fn("TreeModelDebriefing.tree_debrief", |vm, args, kwargs| {
+                let model_arg = args
+                    .iter()
+                    .find(|a| matches!(a, PyValue::Instance(i) if i.borrow().native_data.is_some()))
+                    .or_else(|| kwargs.get("model"))
+                    .cloned();
+                let summary = if let Some(PyValue::Instance(inst)) = model_arg
+                    && let Some(rc) = inst.borrow().native_data.clone()
+                    && let Some(state) = rc.borrow().downcast_ref::<TreeEnsembleState>()
+                {
+                    let fi = state.feature_importances_data()?;
+                    vm.pending_charts.push(fi.chart.clone());
+                    format!(
+                        "TreeModelDebriefing for {} (trees={}, max_depth={}):\n{}",
+                        state.model_name,
+                        state.trees.len(),
+                        state.max_depth,
+                        fi.table.format_table()
+                    )
+                } else {
+                    "TreeModelDebriefing: SAP HANA Cloud PAL tree model summary".to_owned()
+                };
+                vm.console.push(ConsoleLevel::Info, summary.clone());
+                Ok(PyValue::Str(summary))
+            });
+        attrs.insert("tree_debrief".to_owned(), debrief_fn.clone());
+        attrs.insert("tree_debrief_with_dot".to_owned(), debrief_fn.clone());
+        attrs.insert("plot_tree".to_owned(), debrief_fn);
+    }
+
+    let m = PyModule::new("hana_ml.visualizers.model_debriefing");
+    m.borrow_mut()
+        .attrs
+        .insert("TreeModelDebriefing".to_owned(), PyValue::Class(cls));
+    PyValue::Module(m)
+}
+
+// ==================== hana_ml.model_storage (ModelStorage) ====================
+
+pub(crate) fn build_hana_ml_model_storage_module() -> PyValue {
+    let df_cls = make_dataframe_class();
+    let cls = PyClass::new("ModelStorage", Vec::new());
+    {
+        let cls_new = Rc::clone(&cls);
+        let df_list = Rc::clone(&df_cls);
+        let mut attrs = cls.attrs.borrow_mut();
+
+        attrs.insert(
+            "__new__".to_owned(),
+            PyValue::native_fn("ModelStorage.__new__", move |_, args, kwargs| {
+                let cc = args
+                    .get(1)
+                    .or_else(|| kwargs.get("connection_context"))
+                    .cloned()
+                    .unwrap_or(PyValue::None);
+                let schema = args
+                    .get(2)
+                    .or_else(|| kwargs.get("schema"))
+                    .map(|v| v.to_str_basic())
+                    .unwrap_or_else(|| "TITANIC".to_owned());
+                let inst = PyInstance::instantiate(Rc::clone(&cls_new));
+                if let PyValue::Instance(i) = &inst {
+                    let mut b = i.borrow_mut();
+                    b.attrs.insert("connection_context".to_owned(), cc);
+                    b.attrs.insert("schema".to_owned(), PyValue::Str(schema));
+                }
+                Ok(inst)
+            }),
+        );
+
+        attrs.insert(
+            "save_model".to_owned(),
+            PyValue::native_fn("ModelStorage.save_model", |vm, args, kwargs| {
+                let model = args
+                    .get(1)
+                    .or_else(|| kwargs.get("model"))
+                    .cloned()
+                    .ok_or_else(|| {
+                        PyException::new("TypeError", "save_model() requires 'model'")
+                    })?;
+                let if_exists = kwargs
+                    .get("if_exists")
+                    .map(|v| v.to_str_basic())
+                    .unwrap_or_else(|| "upgrade".to_owned());
+                let model_name = vm
+                    .get_attr(&model, "name")
+                    .map(|v| v.to_str_basic())
+                    .unwrap_or_else(|_| model.type_name());
+                let max_ver = vm
+                    .model_registry
+                    .keys()
+                    .filter(|(n, _)| n == &model_name)
+                    .map(|(_, v)| *v)
+                    .max()
+                    .unwrap_or(0);
+                let version = if if_exists.eq_ignore_ascii_case("replace") && max_ver > 0 {
+                    max_ver
+                } else {
+                    max_ver + 1
+                };
+                let _ = vm.set_attr(&model, "version", PyValue::Int(version));
+                let cls_name = model.type_name();
+                vm.model_registry
+                    .insert((model_name, version), (model, cls_name));
+                Ok(PyValue::None)
+            }),
+        );
+
+        attrs.insert(
+            "list_models".to_owned(),
+            PyValue::native_fn("ModelStorage.list_models", move |vm, args, kwargs| {
+                let name_filter = args
+                    .get(1)
+                    .or_else(|| kwargs.get("name"))
+                    .filter(|v| !matches!(v, PyValue::None))
+                    .map(|v| v.to_str_basic());
+                let version_filter = args
+                    .get(2)
+                    .or_else(|| kwargs.get("version"))
+                    .and_then(PyValue::as_int);
+
+                let mut rows = Vec::new();
+                for ((name, ver), (_, cls_name)) in &vm.model_registry {
+                    if let Some(ref nf) = name_filter
+                        && name != nf
+                    {
+                        continue;
+                    }
+                    if let Some(vf) = version_filter
+                        && *ver != vf
+                    {
+                        continue;
+                    }
+                    rows.push(vec![
+                        PyValue::Str(name.clone()),
+                        PyValue::Int(*ver),
+                        PyValue::Str("PAL".to_owned()),
+                        PyValue::Str(cls_name.clone()),
+                        PyValue::Str("2027-01-01 12:00:00".to_owned()),
+                    ]);
+                }
+                Ok(make_dataframe_instance(
+                    Rc::clone(&df_list),
+                    DfData {
+                        columns: vec![
+                            "NAME".to_owned(),
+                            "VERSION".to_owned(),
+                            "LIBRARY".to_owned(),
+                            "CLASS".to_owned(),
+                            "TIMESTAMP".to_owned(),
+                        ],
+                        rows,
+                        title: Some("SAP HANA Cloud ModelStorage".to_owned()),
+                    },
+                ))
+            }),
+        );
+
+        attrs.insert(
+            "load_model".to_owned(),
+            PyValue::native_fn("ModelStorage.load_model", |vm, args, kwargs| {
+                let name = args
+                    .get(1)
+                    .or_else(|| kwargs.get("name"))
+                    .map(|v| v.to_str_basic())
+                    .ok_or_else(|| PyException::new("TypeError", "load_model() requires 'name'"))?;
+                let version = args
+                    .get(2)
+                    .or_else(|| kwargs.get("version"))
+                    .and_then(PyValue::as_int);
+
+                let target_ver = match version {
+                    Some(v) => v,
+                    None => vm
+                        .model_registry
+                        .keys()
+                        .filter(|(n, _)| n == &name)
+                        .map(|(_, v)| *v)
+                        .max()
+                        .ok_or_else(|| {
+                            PyException::new(
+                                "KeyError",
+                                format!("Model '{name}' not found in ModelStorage"),
+                            )
+                        })?,
+                };
+                vm.model_registry
+                    .get(&(name.clone(), target_ver))
+                    .map(|(m, _)| m.clone())
+                    .ok_or_else(|| {
+                        PyException::new(
+                            "KeyError",
+                            format!(
+                                "Model '{name}' version {target_ver} not found in ModelStorage"
+                            ),
+                        )
+                    })
+            }),
+        );
+
+        attrs.insert(
+            "delete_model".to_owned(),
+            PyValue::native_fn("ModelStorage.delete_model", |vm, args, kwargs| {
+                let name = args
+                    .get(1)
+                    .or_else(|| kwargs.get("name"))
+                    .map(|v| v.to_str_basic())
+                    .ok_or_else(|| {
+                        PyException::new("TypeError", "delete_model() requires 'name'")
+                    })?;
+                let version = args
+                    .get(2)
+                    .or_else(|| kwargs.get("version"))
+                    .and_then(PyValue::as_int);
+                if let Some(v) = version {
+                    vm.model_registry.remove(&(name, v));
+                } else {
+                    vm.model_registry.retain(|(n, _), _| n != &name);
+                }
+                Ok(PyValue::None)
+            }),
+        );
+    }
+
+    let m = PyModule::new("hana_ml.model_storage");
+    m.borrow_mut()
+        .attrs
+        .insert("ModelStorage".to_owned(), PyValue::Class(cls));
     PyValue::Module(m)
 }
 

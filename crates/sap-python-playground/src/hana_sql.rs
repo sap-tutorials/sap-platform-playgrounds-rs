@@ -160,6 +160,9 @@ impl HanaDatabase {
             db.insert_seed_table(t);
         }
         db.insert_seed_table(hana_vector_seed_table());
+        for t in titanic_seed_tables() {
+            db.insert_seed_table(t);
+        }
         db
     }
 
@@ -187,6 +190,26 @@ impl HanaDatabase {
 
     pub fn snapshot_tables(&self) -> Vec<SeedTable> {
         self.tables.values().cloned().collect()
+    }
+
+    pub fn execute_with_inline_table(
+        &mut self,
+        inline: &SeedTable,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<SqlResult, String> {
+        let key = normalize_table_name(&inline.name);
+        let prev = self.tables.insert(key.clone(), inline.clone());
+        let res = self.execute(sql, params);
+        match prev {
+            Some(old) => {
+                self.tables.insert(key, old);
+            }
+            None => {
+                self.tables.remove(&key);
+            }
+        }
+        res
     }
 
     pub fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<SqlResult, String> {
@@ -430,14 +453,18 @@ impl HanaDatabase {
                     .get(&key)
                     .ok_or_else(|| format!("SAP HANA Cloud SQL error: unknown table '{name}'"))?;
                 let prefix = alias.unwrap_or(&table.name);
+                let short_name = strip_quotes_and_schema(&table.name).to_ascii_uppercase();
                 let mut envs = Vec::with_capacity(table.rows.len());
                 for r in &table.rows {
                     let mut env = json_row_to_sql_env(r);
                     for (k, v) in r {
+                        let uk = k.to_ascii_uppercase();
+                        let sv = SqlValue::from_json(v);
                         env.insert(
-                            format!("{}.{}", prefix.to_ascii_uppercase(), k.to_ascii_uppercase()),
-                            SqlValue::from_json(v),
+                            format!("{}.{}", prefix.to_ascii_uppercase(), uk),
+                            sv.clone(),
                         );
+                        env.insert(format!("{short_name}.{uk}"), sv);
                     }
                     envs.push(env);
                 }
@@ -927,7 +954,15 @@ fn eval_expr(expr: &SqlExpr, env: &BTreeMap<String, SqlValue>) -> Result<SqlValu
             {
                 return Ok(v.clone());
             }
-            Ok(SqlValue::Null)
+            match key.as_str() {
+                "CURRENT_TIMESTAMP" | "CURRENT_UTCTIMESTAMP" => {
+                    Ok(SqlValue::Str("2027-01-01 12:00:00.000000".to_owned()))
+                }
+                "CURRENT_DATE" | "CURRENT_UTCDATE" => Ok(SqlValue::Str("2027-01-01".to_owned())),
+                "CURRENT_USER" | "SESSION_USER" => Ok(SqlValue::Str("DBADMIN".to_owned())),
+                "CURRENT_SCHEMA" => Ok(SqlValue::Str("TITANIC".to_owned())),
+                _ => Ok(SqlValue::Null),
+            }
         }
         SqlExpr::Unary { op, operand } => {
             let v = eval_expr(operand, env)?;
@@ -1176,6 +1211,12 @@ fn eval_scalar_func(name: &str, args: Vec<SqlValue>) -> Result<SqlValue, String>
             Ok(SqlValue::Str(slice.to_owned()))
         }
         "CAST" => Ok(args.into_iter().next().unwrap_or(SqlValue::Null)),
+        "NOW" | "CURRENT_TIMESTAMP" | "CURRENT_UTCTIMESTAMP" => {
+            Ok(SqlValue::Str("2027-01-01 12:00:00.000000".to_owned()))
+        }
+        "CURRENT_DATE" | "CURRENT_UTCDATE" => Ok(SqlValue::Str("2027-01-01".to_owned())),
+        "CURRENT_USER" | "SESSION_USER" => Ok(SqlValue::Str("DBADMIN".to_owned())),
+        "CURRENT_SCHEMA" => Ok(SqlValue::Str("TITANIC".to_owned())),
         _ => Err(format!("Unsupported SAP HANA Cloud SQL function '{name}'")),
     }
 }
@@ -2457,4 +2498,95 @@ fn is_clause_kw(s: &str) -> bool {
             | "SET"
             | "VALUES"
     )
+}
+
+fn titanic_seed_tables() -> Vec<SeedTable> {
+    let columns: Vec<String> = [
+        "PASSENGER_ID",
+        "SURVIVED",
+        "PCLASS",
+        "SEX",
+        "AGE",
+        "SIBSP",
+        "PARCH",
+        "FARE",
+        "EMBARKED",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect();
+
+    // (id, survived, pclass, sex, age, sibsp, parch, fare, embarked)
+    type TitanicRow = (
+        i64,
+        i64,
+        i64,
+        &'static str,
+        Option<f64>,
+        i64,
+        i64,
+        f64,
+        &'static str,
+    );
+    let specs: [TitanicRow; 20] = [
+        (1, 0, 3, "male", Some(22.0), 1, 0, 7.25, "S"),
+        (2, 1, 1, "female", Some(38.0), 1, 0, 71.28, "C"),
+        (3, 1, 3, "female", Some(26.0), 0, 0, 7.92, "S"),
+        (4, 1, 1, "female", Some(35.0), 1, 0, 53.10, "S"),
+        (5, 0, 3, "male", Some(35.0), 0, 0, 8.05, "S"),
+        (6, 0, 3, "male", None, 0, 0, 8.46, "Q"),
+        (7, 0, 1, "male", Some(54.0), 0, 0, 51.86, "S"),
+        (8, 0, 3, "male", Some(2.0), 3, 1, 21.08, "S"),
+        (9, 1, 3, "female", Some(27.0), 0, 2, 11.13, "S"),
+        (10, 1, 2, "female", Some(14.0), 1, 0, 30.07, "C"),
+        (11, 1, 1, "female", Some(58.0), 0, 0, 82.17, "C"),
+        (12, 0, 3, "male", Some(20.0), 0, 0, 7.89, "S"),
+        (13, 0, 3, "male", Some(39.0), 1, 5, 31.28, "S"),
+        (14, 1, 2, "female", Some(29.0), 0, 0, 26.00, "S"),
+        (15, 0, 3, "male", None, 0, 0, 7.75, "Q"),
+        (16, 1, 1, "female", Some(42.0), 0, 1, 91.08, "C"),
+        (17, 0, 2, "male", Some(34.0), 0, 0, 13.00, "S"),
+        (18, 1, 1, "female", Some(24.0), 0, 0, 79.20, "C"),
+        (19, 0, 3, "male", Some(28.0), 0, 0, 7.90, "S"),
+        (20, 1, 1, "female", Some(31.0), 1, 0, 113.28, "C"),
+    ];
+
+    let build_rows = |impute_age: bool| -> Vec<BTreeMap<String, JsonValue>> {
+        specs
+            .iter()
+            .map(
+                |&(id, survived, pclass, sex, age, sibsp, parch, fare, embarked)| {
+                    let mut row = BTreeMap::new();
+                    row.insert("PASSENGER_ID".to_owned(), serde_json::json!(id));
+                    row.insert("SURVIVED".to_owned(), serde_json::json!(survived));
+                    row.insert("PCLASS".to_owned(), serde_json::json!(pclass));
+                    row.insert("SEX".to_owned(), serde_json::json!(sex));
+                    let age_val = match (age, impute_age) {
+                        (Some(a), _) => serde_json::json!(a),
+                        (None, true) => serde_json::json!(29.5),
+                        (None, false) => JsonValue::Null,
+                    };
+                    row.insert("AGE".to_owned(), age_val);
+                    row.insert("SIBSP".to_owned(), serde_json::json!(sibsp));
+                    row.insert("PARCH".to_owned(), serde_json::json!(parch));
+                    row.insert("FARE".to_owned(), serde_json::json!(fare));
+                    row.insert("EMBARKED".to_owned(), serde_json::json!(embarked));
+                    row
+                },
+            )
+            .collect()
+    };
+
+    vec![
+        SeedTable {
+            name: "TITANIC.DATA_LABELED".to_owned(),
+            columns: columns.clone(),
+            rows: build_rows(false),
+        },
+        SeedTable {
+            name: "DATA_LABELED_FE".to_owned(),
+            columns,
+            rows: build_rows(true),
+        },
+    ]
 }

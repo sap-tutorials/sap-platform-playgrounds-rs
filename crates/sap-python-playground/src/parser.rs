@@ -138,6 +138,7 @@ pub enum ExprKind {
         op: UnaryOp,
         operand: Box<Expr>,
     },
+    Await(Box<Expr>),
     BinOp {
         left: Box<Expr>,
         op: BinOp,
@@ -416,6 +417,7 @@ impl Parser {
             TokenKind::At => out.push(self.parse_decorated()?),
             TokenKind::With => out.push(self.parse_with()?),
             TokenKind::Try => out.push(self.parse_try()?),
+            TokenKind::Async => out.push(self.parse_async_stmt(Vec::new())?),
             _ => {
                 self.parse_simple_stmt_line(out)?;
             }
@@ -821,15 +823,30 @@ impl Parser {
         }
         match self.peek().kind {
             TokenKind::Def => self.parse_funcdef(decorators),
+            TokenKind::Async => self.parse_async_stmt(decorators),
             TokenKind::Class => self.parse_classdef(decorators),
             _ => {
                 let sp = self.peek().span;
                 Err(SyntaxError::new(
-                    "Expected 'def' or 'class' after decorator",
+                    "Expected 'def', 'async def', or 'class' after decorator",
                     sp.line,
                     sp.col,
                 ))
             }
+        }
+    }
+
+    fn parse_async_stmt(&mut self, decorators: Vec<Expr>) -> Result<Stmt, SyntaxError> {
+        let sp = self.advance().span; // async
+        match self.peek().kind {
+            TokenKind::Def => self.parse_funcdef(decorators),
+            TokenKind::For if decorators.is_empty() => self.parse_for(),
+            TokenKind::With if decorators.is_empty() => self.parse_with(),
+            _ => Err(SyntaxError::new(
+                "Expected 'def', 'for', or 'with' after 'async'",
+                sp.line,
+                sp.col,
+            )),
         }
     }
 
@@ -1436,6 +1453,15 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, SyntaxError> {
+        if self.check(&TokenKind::Await) {
+            let sp = self.advance().span;
+            let inner = self.parse_postfix()?;
+            return Ok(Expr {
+                kind: ExprKind::Await(Box::new(inner)),
+                line: sp.line,
+                col: sp.col,
+            });
+        }
         let mut expr = self.parse_atom()?;
         loop {
             let line = expr.line;
@@ -1495,7 +1521,7 @@ impl Parser {
                 args.push(CallArg::Keyword(name, val));
             } else {
                 let first = self.parse_expr()?;
-                if self.check(&TokenKind::For) {
+                if self.is_comprehension_start() {
                     let generators = self.parse_comprehensions()?;
                     let gen_expr = Expr {
                         line: first.line,
@@ -1518,6 +1544,28 @@ impl Parser {
     }
 
     fn parse_subscript_index(&mut self) -> Result<SubscriptIndex, SyntaxError> {
+        let sp = self.peek().span;
+        let first = self.parse_single_subscript_item()?;
+        if !self.check(&TokenKind::Comma) {
+            return Ok(first);
+        }
+        let mut tuple_items = vec![ListItem::Normal(subscript_item_to_expr(first, sp))];
+        while self.match_tok(&TokenKind::Comma) {
+            if self.check(&TokenKind::RBracket) {
+                break;
+            }
+            let item_sp = self.peek().span;
+            let item = self.parse_single_subscript_item()?;
+            tuple_items.push(ListItem::Normal(subscript_item_to_expr(item, item_sp)));
+        }
+        Ok(SubscriptIndex::Index(Box::new(Expr {
+            kind: ExprKind::Tuple(tuple_items),
+            line: sp.line,
+            col: sp.col,
+        })))
+    }
+
+    fn parse_single_subscript_item(&mut self) -> Result<SubscriptIndex, SyntaxError> {
         let lower = if !self.check(&TokenKind::Colon) {
             Some(Box::new(self.parse_expr()?))
         } else {
@@ -1532,14 +1580,17 @@ impl Parser {
             return Ok(SubscriptIndex::Index(idx));
         }
 
-        let upper = if !self.check(&TokenKind::Colon) && !self.check(&TokenKind::RBracket) {
+        let upper = if !self.check(&TokenKind::Colon)
+            && !self.check(&TokenKind::RBracket)
+            && !self.check(&TokenKind::Comma)
+        {
             Some(Box::new(self.parse_expr()?))
         } else {
             None
         };
 
         let step = if self.match_tok(&TokenKind::Colon) {
-            if !self.check(&TokenKind::RBracket) {
+            if !self.check(&TokenKind::RBracket) && !self.check(&TokenKind::Comma) {
                 Some(Box::new(self.parse_expr()?))
             } else {
                 None
@@ -1668,7 +1719,7 @@ impl Parser {
         };
 
         if let ListItem::Normal(elt) = &first
-            && self.check(&TokenKind::For)
+            && self.is_comprehension_start()
         {
             let elt = elt.clone();
             let generators = self.parse_comprehensions()?;
@@ -1734,7 +1785,7 @@ impl Parser {
         };
 
         if let ListItem::Normal(elt) = &first
-            && self.check(&TokenKind::For)
+            && self.is_comprehension_start()
         {
             let elt = elt.clone();
             let generators = self.parse_comprehensions()?;
@@ -1794,7 +1845,7 @@ impl Parser {
         let first_expr = self.parse_expr()?;
         if self.match_tok(&TokenKind::Colon) {
             let val_expr = self.parse_expr()?;
-            if self.check(&TokenKind::For) {
+            if self.is_comprehension_start() {
                 let generators = self.parse_comprehensions()?;
                 self.expect(&TokenKind::RBrace, "Expected '}' after dict comprehension")?;
                 return Ok(Expr {
@@ -1810,7 +1861,7 @@ impl Parser {
             return self.finish_dict(sp, vec![DictEntry::Pair(first_expr, val_expr)]);
         }
 
-        if self.check(&TokenKind::For) {
+        if self.is_comprehension_start() {
             let generators = self.parse_comprehensions()?;
             self.expect(&TokenKind::RBrace, "Expected '}' after set comprehension")?;
             return Ok(Expr {
@@ -1867,9 +1918,16 @@ impl Parser {
         })
     }
 
+    fn is_comprehension_start(&self) -> bool {
+        self.check(&TokenKind::For)
+            || (self.check(&TokenKind::Async) && self.peek_offset(1).kind == TokenKind::For)
+    }
+
     fn parse_comprehensions(&mut self) -> Result<Vec<Comprehension>, SyntaxError> {
         let mut gens = Vec::new();
-        while self.match_tok(&TokenKind::For) {
+        while self.is_comprehension_start() {
+            self.match_tok(&TokenKind::Async);
+            self.expect(&TokenKind::For, "Expected 'for' in comprehension")?;
             let target = self.parse_for_target()?;
             self.expect(&TokenKind::In, "Expected 'in' in comprehension")?;
             let iter = self.parse_or()?;
@@ -1880,6 +1938,35 @@ impl Parser {
             gens.push(Comprehension { target, iter, ifs });
         }
         Ok(gens)
+    }
+}
+
+fn subscript_item_to_expr(item: SubscriptIndex, sp: Span) -> Expr {
+    match item {
+        SubscriptIndex::Index(e) => *e,
+        SubscriptIndex::Slice { lower, upper, step } => {
+            let none_expr = || Expr {
+                kind: ExprKind::None,
+                line: sp.line,
+                col: sp.col,
+            };
+            Expr {
+                kind: ExprKind::Call {
+                    func: Box::new(Expr {
+                        kind: ExprKind::Name("slice".to_owned()),
+                        line: sp.line,
+                        col: sp.col,
+                    }),
+                    args: vec![
+                        CallArg::Positional(lower.map(|b| *b).unwrap_or_else(none_expr)),
+                        CallArg::Positional(upper.map(|b| *b).unwrap_or_else(none_expr)),
+                        CallArg::Positional(step.map(|b| *b).unwrap_or_else(none_expr)),
+                    ],
+                },
+                line: sp.line,
+                col: sp.col,
+            }
+        }
     }
 }
 

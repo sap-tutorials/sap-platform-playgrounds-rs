@@ -174,15 +174,21 @@ impl CapWorkspaceRuntime {
         // 2. Run CAP 10 Clean-Core Linter
         diagnostics.extend(lint_cap_workspace(files));
 
-        // 3. Parse JS handlers and bind them to services
+        // 3. Parse JS/TS handlers and helper modules, and bind handlers to services
         let mut parsed_programs = Vec::new();
         for file in files {
             let lower = file.name.to_ascii_lowercase();
             let is_test_file = lower.starts_with("test/")
                 || lower.ends_with(".test.js")
                 || lower.ends_with(".spec.js")
-                || lower.ends_with(".test.mjs");
-            if (lower.ends_with(".js") || lower.ends_with(".mjs")) && !is_test_file {
+                || lower.ends_with(".test.mjs")
+                || lower.ends_with(".test.ts")
+                || lower.ends_with(".spec.ts");
+            let is_dts = lower.ends_with(".d.ts");
+            if (lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".ts"))
+                && !is_test_file
+                && !is_dts
+            {
                 match parse_js_handler(&file.content, &file.name) {
                     Ok(prog) => parsed_programs.push(prog),
                     Err(diag) => diagnostics.push(*diag),
@@ -318,6 +324,7 @@ impl CapWorkspaceRuntime {
             &mut console,
             mesh,
             &mut emitted_events,
+            0,
         );
 
         let ok = response.status < 500;
@@ -383,8 +390,16 @@ pub fn run_cap_tests(
     let found_file = if test_file.trim().is_empty() {
         files.iter().find(|f| {
             let l = f.name.to_ascii_lowercase();
-            l.starts_with("test/") && (l.ends_with(".test.js") || l.ends_with(".js"))
+            l.starts_with("test/")
+                && (l.ends_with(".test.js")
+                    || l.ends_with(".test.mjs")
+                    || l.ends_with(".test.ts")
+                    || l.ends_with(".js")
+                    || l.ends_with(".mjs")
+                    || l.ends_with(".ts"))
                 || l.ends_with(".test.js")
+                || l.ends_with(".test.mjs")
+                || l.ends_with(".test.ts")
         })
     } else {
         files
@@ -631,6 +646,13 @@ fn bind_js_programs_to_services(
         None
     };
 
+    // Preserve all parsed workspace programs for fast relative module imports
+    if !programs.is_empty() {
+        bindings.insert("__workspace_modules__".to_owned(), programs.clone());
+    }
+
+    let mut unmatched = Vec::new();
+
     for prog in programs {
         let js_stem = strip_ext(&prog.file_name);
         let js_base = prog
@@ -640,7 +662,7 @@ fn bind_js_programs_to_services(
             .unwrap_or(&prog.file_name)
             .to_ascii_lowercase();
 
-        if js_base == "server.js" || js_base == "server.mjs" {
+        if js_base == "server.js" || js_base == "server.mjs" || js_base == "server.ts" {
             for svc_name in model.services.keys() {
                 bindings
                     .entry(svc_name.clone())
@@ -671,7 +693,16 @@ fn bind_js_programs_to_services(
             }
         }
 
-        if !matched_any && let Some(only_svc) = &single_service {
+        if !matched_any {
+            unmatched.push(prog);
+        }
+    }
+
+    // Fall back to binding unmatched handler files only if the single service has no matched handler yet
+    if let Some(only_svc) = &single_service
+        && bindings.get(only_svc).is_none_or(Vec::is_empty)
+    {
+        for prog in unmatched {
             bindings.entry(only_svc.clone()).or_default().push(prog);
         }
     }
@@ -2542,5 +2573,662 @@ describe('CatalogService OData V4', () => {
                 .iter()
                 .any(|s| s == "CatalogService")
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // v0.2.1 P0 Security & CodeJam Execution Unblocker Unit Tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_odata_batch_nested_fanout_fuel_guards_and_v2_compatibility() {
+        let files = vec![
+            bookshop_schema(),
+            catalog_service_cds(),
+            catalog_service_js(),
+        ];
+        let mut rt = CapWorkspaceRuntime::compile(&files);
+        let ctx = RuntimeContext::default();
+
+        // 1. Nested $batch inside $batch -> sub-response HTTP 400 BATCH_NESTED_NOT_ALLOWED
+        let mut nested_req = VirtualHttpRequest::get("/odata/v4/catalog/$batch");
+        nested_req.method = "POST".into();
+        nested_req.body = Some(
+            json!({
+                "requests": [
+                    {
+                        "id": "nested-1",
+                        "method": "POST",
+                        "url": "$batch",
+                        "body": {
+                            "requests": [
+                                { "id": "inner", "method": "GET", "url": "Books?$top=1" }
+                            ]
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        );
+        let nested_res = rt.handle_request(nested_req, &ctx, None);
+        assert_eq!(nested_res.response.status, 200);
+        let inner = &nested_res.response.json.unwrap()["responses"][0];
+        assert_eq!(inner["status"], 400);
+        assert_eq!(inner["body"]["error"]["code"], "BATCH_NESTED_NOT_ALLOWED");
+
+        // 2. >50 sub-requests in $batch -> HTTP 400 BATCH_TOO_MANY_REQUESTS
+        let too_many: Vec<Value> = (1..=51)
+            .map(|i| json!({ "id": i.to_string(), "method": "GET", "url": "Books?$top=1" }))
+            .collect();
+        let mut fanout_req = VirtualHttpRequest::get("/odata/v4/catalog/$batch");
+        fanout_req.method = "POST".into();
+        fanout_req.body = Some(json!({ "requests": too_many }).to_string());
+        let fanout_res = rt.handle_request(fanout_req, &ctx, None);
+        assert_eq!(fanout_res.response.status, 400);
+        assert_eq!(
+            fanout_res.response.json.unwrap()["error"]["code"],
+            "BATCH_TOO_MANY_REQUESTS"
+        );
+
+        // 3. Flat $batch charges 100 fuel per sub-request against shared FuelMeter
+        let ten_reqs: Vec<Value> = (1..=10)
+            .map(|i| json!({ "id": i.to_string(), "method": "GET", "url": "Authors(101)" }))
+            .collect();
+        let mut fuel_batch = VirtualHttpRequest::get("/odata/v4/catalog/$batch");
+        fuel_batch.method = "POST".into();
+        fuel_batch.body = Some(json!({ "requests": ten_reqs }).to_string());
+        let tight_ctx = RuntimeContext {
+            max_fuel: Some(500),
+            ..RuntimeContext::default()
+        };
+        let fuel_res = rt.handle_request(fuel_batch, &tight_ctx, None);
+        assert_eq!(fuel_res.response.status, 500);
+        assert!(fuel_res.response.body.contains("SANDBOX_FUEL_LIMIT"));
+        assert!(fuel_res.fuel_used > 500);
+
+        // 4. OData V2 prefix alias `/v2/<service>/...` + GET/POST function-import `callFunction`
+        let v2_books = rt.handle_request(
+            VirtualHttpRequest::get("/v2/catalog/Books?$top=2&$orderby=ID asc"),
+            &ctx,
+            None,
+        );
+        assert_eq!(
+            v2_books.response.status, 200,
+            "body: {}",
+            v2_books.response.body
+        );
+        assert_eq!(
+            v2_books.response.json.unwrap()["value"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // OData V2 GET function-import style `callFunction` for action with urlParameters
+        let v2_get_order = rt.handle_request(
+            VirtualHttpRequest::get("/v2/catalog/submitOrder?book=201&quantity=2"),
+            &ctx,
+            None,
+        );
+        assert_eq!(
+            v2_get_order.response.status, 200,
+            "body: {}",
+            v2_get_order.response.body
+        );
+        assert_eq!(v2_get_order.response.json.unwrap()["stock"], 10);
+
+        // OData V2 POST function-import style for function with query params
+        let mut v2_post_fn = VirtualHttpRequest::get("/v2/catalog/getTopBooks?limit=1");
+        v2_post_fn.method = "POST".into();
+        let v2_fn_res = rt.handle_request(v2_post_fn, &ctx, None);
+        assert_eq!(
+            v2_fn_res.response.status, 200,
+            "body: {}",
+            v2_fn_res.response.body
+        );
+        assert_eq!(
+            v2_fn_res.response.json.unwrap()["value"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_cds_parser_context_define_assoc_typedef_keywords_annotate_and_lineitem_value() {
+        let cds = wf(
+            "db/codejam-schema.cds",
+            r#"
+namespace my.codejam;
+using { cuid, managed } from '@sap/cds/common';
+
+define type Currency : Association to sap.common.Currencies;
+
+context foo.bar {
+  aspect Audited {
+    auditedBy : String(100);
+  }
+
+  define entity Appointments : cuid, managed, Audited {
+    title : String(120);
+    status : String(20);
+  }
+
+  entity Bookings : cuid {
+    service : Association to Appointments;
+    action : String(40);
+    function : String(40);
+    type : String(40);
+    event : String(40);
+    view : String(40);
+    default : String(40);
+    to : String(40);
+    on : String(40);
+    key : String(40);
+    from : String(40);
+    as : String(40);
+    enum : String(40);
+    mixin : String(40);
+    virtual : Boolean;
+    currency : Currency;
+  }
+
+  view ActiveAppointments as select from Appointments {
+    key ID,
+    title
+  };
+}
+
+annotate cuid:ID with @title: 'ID';
+annotate my.codejam.foo.bar.Bookings:service with @Common.Label: 'Booked Service';
+
+service IntegrationService @(path: '/odata/v4/integration') {
+  @UI.LineItem: {
+    $value: [
+      { $Type: 'UI.DataField', Value: title },
+      { $Type: 'UI.DataField', Value: status, ![@UI.Importance]: #High }
+    ]
+  }
+  entity Appointments as projection on my.codejam.foo.bar.Appointments;
+  entity Bookings as projection on my.codejam.foo.bar.Bookings;
+}
+"#,
+        );
+
+        let compiled = compile_cap_workspace(&[cds]);
+        assert!(compiled.ok, "diagnostics: {:?}", compiled.diagnostics);
+        assert!(
+            !compiled
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CDS_UNEXPECTED_TOKEN"),
+            "unexpected CDS token warnings: {:?}",
+            compiled.diagnostics
+        );
+
+        let defs = compiled.csn["definitions"].as_object().unwrap();
+
+        // 1. `context foo.bar { ... }` prefixes contained entities, aspects, and views
+        assert!(defs.contains_key("my.codejam.foo.bar.Appointments"));
+        assert!(defs.contains_key("my.codejam.foo.bar.Bookings"));
+        assert!(defs.contains_key("my.codejam.foo.bar.Audited"));
+        assert!(defs.contains_key("my.codejam.foo.bar.ActiveAppointments"));
+
+        // 2. `define type Currency : Association to sap.common.Currencies;`
+        let cur_td = &defs["my.codejam.Currency"];
+        assert_eq!(cur_td["type"], "cds.Association");
+        assert_eq!(cur_td["target"], "sap.common.Currencies");
+
+        // 3. Contextual keywords parsed cleanly as entity element names
+        let booking_elems = defs["my.codejam.foo.bar.Bookings"]["elements"]
+            .as_object()
+            .unwrap();
+        assert_eq!(booking_elems["service"]["type"], "cds.Association");
+        assert_eq!(booking_elems["service"]["target"], "Appointments");
+        for kw in [
+            "action", "function", "type", "event", "view", "default", "to", "on", "key", "from",
+            "as", "enum", "mixin", "virtual",
+        ] {
+            assert!(
+                booking_elems.contains_key(kw),
+                "missing contextual keyword field '{kw}'"
+            );
+        }
+
+        // 4. `annotate cuid:ID with @title: 'ID';` & `annotate Entity:element with ...;`
+        assert_eq!(defs["cuid"]["elements"]["ID"]["@title"], "ID");
+        assert_eq!(
+            defs["my.codejam.foo.bar.Appointments"]["elements"]["ID"]["@title"],
+            "ID"
+        );
+        assert_eq!(booking_elems["service"]["@Common.Label"], "Booked Service");
+
+        // 5. `@UI.LineItem: { $value: [...] }` preserved cleanly in CSN
+        let line_item = &defs["IntegrationService.Appointments"]["@UI.LineItem"];
+        let arr = line_item["$value"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["Value"], "title");
+        assert_eq!(arr[1]["@UI.Importance"], "#High");
+    }
+
+    #[test]
+    fn test_cds_import_openapi_yaml() {
+        let openapi_yaml = r#"
+openapi: 3.0.3
+info:
+  title: AI Integrations Weather API
+  version: 1.0.0
+components:
+  schemas:
+    LocationForecast:
+      type: object
+      required:
+        - id
+        - city
+      properties:
+        id:
+          type: string
+          format: uuid
+        city:
+          type: string
+          maxLength: 80
+        latitude:
+          type: number
+          format: double
+        temperatureC:
+          type: number
+        condition:
+          type: string
+          enum:
+            - sunny
+            - rainy
+        alerts:
+          type: array
+          items:
+            $ref: '#/components/schemas/WeatherAlert'
+    WeatherAlert:
+      type: object
+      properties:
+        id:
+          type: integer
+        severity:
+          type: string
+"#;
+
+        let res = import_external_service("weather-api.yaml", openapi_yaml);
+        assert!(res.ok, "diags: {:?}", res.diagnostics);
+        assert_eq!(
+            res.cds_file_name,
+            "srv/external/AIIntegrationsWeatherAPI.cds"
+        );
+        assert!(res.entities.contains(&"LocationForecast".to_owned()));
+        assert!(res.entities.contains(&"WeatherAlert".to_owned()));
+        assert!(res.cds_content.contains("key id : UUID;"));
+        assert!(res.cds_content.contains("city : String(80) not null;"));
+        assert!(res.cds_content.contains("latitude : Double;"));
+        assert!(
+            res.cds_content
+                .contains("alerts : Association to many WeatherAlert;")
+        );
+
+        // Also test YAML fallback when given a `.json` or extensionless filename
+        let fallback_res = import_external_service("weather-spec", openapi_yaml);
+        assert!(fallback_res.ok, "diags: {:?}", fallback_res.diagnostics);
+
+        // Re-compile emitted CDS with CAP compiler
+        let compiled = compile_cap_workspace(&[wf(&res.cds_file_name, &res.cds_content)]);
+        assert!(compiled.ok, "diags: {:?}", compiled.diagnostics);
+    }
+
+    #[test]
+    fn test_multifile_esm_cjs_exports_pow_and_tagged_templates() {
+        let srv_cds = wf(
+            "srv/geo-service.cds",
+            r#"
+using { my.bookshop as my } from '../db/schema';
+service GeoService @(path: '/odata/v4/geo') {
+  entity Books as projection on my.Books;
+  function computeMetrics(latDeg: Double, bookId: Integer) returns {
+    powVal: Integer;
+    rightAssoc: Integer;
+    havPart: Double;
+    helperSum: Integer;
+    aliased: String;
+    cjsTag: String;
+    taggedBookTitle: String;
+    colCount: Integer;
+    customTag: String;
+  };
+}
+"#,
+        );
+        let helper_a = wf(
+            "srv/helper/ai-helper.js",
+            r#"
+export const FACTOR = 2;
+export function addScaled(a, b) {
+  return (a + b) * FACTOR;
+}
+async function formatTag(label) {
+  return `AI:${label}`;
+}
+const secret = 'ok';
+export { formatTag as tagLabel, secret };
+"#,
+        );
+        let helper_cjs = wf(
+            "srv/helper/cjs-util.js",
+            r#"
+function makeBadge(name) {
+  return `[${name}]`;
+}
+module.exports = { makeBadge };
+"#,
+        );
+        let srv_js = wf(
+            "srv/geo-service.js",
+            r#"
+import cds from '@sap/cds';
+import * as AIHelper from './helper/ai-helper.js';
+import { addScaled, tagLabel } from './helper/ai-helper.js';
+const { makeBadge } = require('./helper/cjs-util');
+
+function customFmt(strings, val) {
+  return `${strings[0]}<${val}>${strings[1]}`;
+}
+
+export default class GeoService extends cds.ApplicationService {
+  async init() {
+    const { Books } = this.entities;
+    this.on('computeMetrics', async (req) => {
+      const powVal = 2 ** 3;
+      const rightAssoc = 2 ** 3 ** 2;
+      const dLat = (req.data.latDeg * Math.PI) / 180;
+      const havPart = Math.round(Math.sin(dLat / 2) ** 2 * 10000) / 10000;
+      const helperSum = addScaled(3, 4) + AIHelper.FACTOR;
+      const aliased = await tagLabel(AIHelper.secret);
+      const cjsTag = makeBadge('CAP');
+
+      // Tagged template CQL query & CQL column helper `c`.*``
+      const found = await SELECT.one`from Books where ID = ${req.data.bookId}`;
+      const allCols = await SELECT.from(Books).columns(c => { c`.*`; });
+      const customTag = customFmt`book=${found.ID}`;
+
+      return {
+        powVal,
+        rightAssoc,
+        havPart,
+        helperSum,
+        aliased,
+        cjsTag,
+        taggedBookTitle: found.title,
+        colCount: allCols.length,
+        customTag
+      };
+    });
+    await super.init();
+  }
+}
+"#,
+        );
+
+        let files = vec![bookshop_schema(), srv_cds, helper_a, helper_cjs, srv_js];
+        let mut rt = CapWorkspaceRuntime::compile(&files);
+        assert!(
+            rt.compile_result().ok,
+            "diagnostics: {:?}",
+            rt.compile_result().diagnostics
+        );
+
+        let res = rt.handle_request(
+            VirtualHttpRequest::get("/odata/v4/geo/computeMetrics(latDeg=60,bookId=201)"),
+            &RuntimeContext::default(),
+            None,
+        );
+        assert_eq!(res.response.status, 200, "body: {}", res.response.body);
+        let j = res.response.json.unwrap();
+        assert_eq!(j["powVal"], 8);
+        assert_eq!(j["rightAssoc"], 512);
+        // sin(30 deg)^2 = 0.25
+        assert_eq!(j["havPart"], 0.25);
+        assert_eq!(j["helperSum"], 16); // (3+4)*2 + 2
+        assert_eq!(j["aliased"], "AI:ok");
+        assert_eq!(j["cjsTag"], "[CAP]");
+        assert_eq!(j["taggedBookTitle"], "Wuthering Heights");
+        assert_eq!(j["colCount"], 5);
+        assert_eq!(j["customTag"], "book=<201>");
+    }
+
+    #[test]
+    fn test_typescript_stripping_and_execution() {
+        let srv_cds = wf(
+            "srv/ts-agent-service.cds",
+            r#"
+service TsAgentService @(path: '/odata/v4/ts-agent') {
+  action scoreLead(name: String, weight: Integer) returns {
+    label: String;
+    score: Integer;
+  };
+}
+"#,
+        );
+        let types_ts = wf(
+            "srv/types.ts",
+            r#"
+export interface LeadInput {
+  name: string;
+  weight?: number;
+}
+export type ScoreResult = {
+  label: string;
+  score: number;
+};
+export const BASE_BONUS: number = 10;
+"#,
+        );
+        let srv_ts = wf(
+            "srv/ts-agent-service.ts",
+            r#"
+import cds from '@sap/cds';
+import type { LeadInput, ScoreResult } from './types';
+import { type ScoreResult as SR, BASE_BONUS } from './types.js';
+
+interface InternalState {
+  prefix: string;
+}
+
+type WeightMap = Record<string, number>;
+
+function computeScore(name: string, weight: number, extra: Record<string, any> = {}): ScoreResult {
+  const bonus: number = (extra.bonus as number) || BASE_BONUS;
+  const total: number = weight ** 2 + bonus;
+  return {
+    label: `${name}:${total}`,
+    score: total
+  } as ScoreResult;
+}
+
+export default class TsAgentService extends cds.ApplicationService {
+  private readonly tag: string = 'TS';
+
+  async init(): Promise<void> {
+    this.on('scoreLead', async (req: any): Promise<ScoreResult> => {
+      const input = req.data as LeadInput;
+      const w: number = (input.weight as number) || 1;
+      const res: SR = computeScore(input.name, w, { bonus: 5 });
+      return res;
+    });
+    await super.init();
+  }
+}
+"#,
+        );
+
+        let files = vec![srv_cds, types_ts, srv_ts];
+        let mut rt = CapWorkspaceRuntime::compile(&files);
+        assert!(
+            rt.compile_result().ok,
+            "diagnostics: {:?}",
+            rt.compile_result().diagnostics
+        );
+
+        let mut req = VirtualHttpRequest::get("/odata/v4/ts-agent/scoreLead");
+        req.method = "POST".into();
+        req.body = Some(json!({ "name": "Acme", "weight": 4 }).to_string());
+        let res = rt.handle_request(req, &RuntimeContext::default(), None);
+        assert_eq!(res.response.status, 200, "body: {}", res.response.body);
+        let j = res.response.json.unwrap();
+        assert_eq!(j["score"], 21); // 4**2 + 5
+        assert_eq!(j["label"], "Acme:21");
+    }
+
+    #[test]
+    fn test_cap9_10_cds_test_class_and_node_test_module() {
+        let test_mjs = wf(
+            "test/cap10-tour.test.mjs",
+            r#"
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import cds from '@sap/cds';
+
+const { Test } = cds.test;
+const mytest = new Test(import.meta.dirname);
+
+describe('CAP 10 Tour node:test Suite', () => {
+  it('reads Books via new cds.test.Test()', async () => {
+    const res = await mytest.GET('/odata/v4/catalog/Books?$orderby=ID asc');
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.data.value.length, 5);
+    assert.strictEqual(res.data.value[0].ID, 201);
+  });
+
+  it('invokes submitOrder via POST on mytest', async () => {
+    const res = await mytest.POST('/odata/v4/catalog/submitOrder', { book: 201, quantity: 1 });
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.data.stock, 11);
+  });
+});
+"#,
+        );
+
+        let files = vec![
+            bookshop_schema(),
+            catalog_service_cds(),
+            catalog_service_js(),
+            test_mjs,
+        ];
+        let suite = run_cap_tests(
+            &files,
+            "test/cap10-tour.test.mjs",
+            &RuntimeContext::default(),
+            None,
+        );
+        assert!(
+            suite.ok,
+            "cases: {:?}, diags: {:?}",
+            suite.cases, suite.diagnostics
+        );
+        assert_eq!(suite.total, 2);
+        assert_eq!(suite.passed, 2);
+        assert_eq!(suite.failed, 0);
+    }
+
+    #[test]
+    fn test_rpt_textsplitter_textloader_path_and_dotenv_shims() {
+        let doc_txt = wf(
+            "docs/sap-guide.txt",
+            "SAP Business AI Platform provides CAP, HANA Cloud Vector Engine, and RPT tabular models.\n\nDevelopers build clean-core services with CDS and OData V4.",
+        );
+        let srv_cds = wf(
+            "srv/shims-service.cds",
+            r#"
+service ShimsService @(path: '/odata/v4/shims') {
+  action runPipeline() returns {
+    predictedCostCenter: String;
+    rptModel: String;
+    chunkCount: Integer;
+    firstChunkHasSap: Boolean;
+    joinedPath: String;
+    baseName: String;
+    dirName: String;
+    extName: String;
+  };
+}
+"#,
+        );
+        let srv_js = wf(
+            "srv/shims-service.js",
+            r#"
+import 'dotenv/config';
+import path from 'node:path';
+import cds from '@sap/cds';
+import { RptClient } from '@sap-ai-sdk/rpt';
+import { RecursiveCharacterTextSplitter } from '@langchain/textsplitters';
+import { TextLoader } from '@langchain/classic/document_loaders/fs/text';
+
+export default class ShimsService extends cds.ApplicationService {
+  async init() {
+    this.on('runPipeline', async () => {
+      const rpt = new RptClient({ model: 'sap-rpt-1-small' });
+      const pred = await rpt.predict({
+        prediction_config: {
+          target_columns: [{ name: 'COSTCENTER', prediction_placeholder: '[PREDICT]' }]
+        },
+        rows: [
+          { PRODUCT: 'Server', COSTCENTER: 'CC-100' },
+          { PRODUCT: 'Laptop', COSTCENTER: '[PREDICT]' }
+        ]
+      });
+
+      const docPath = path.join('docs', 'sap-guide.txt');
+      const loader = new TextLoader(docPath);
+      const docs = await loader.load();
+
+      const splitter = new RecursiveCharacterTextSplitter({
+        chunkSize: 60,
+        chunkOverlap: 10
+      });
+      const splitDocs = await splitter.splitDocuments(docs);
+
+      return {
+        predictedCostCenter: pred.predictions[0].COSTCENTER[0].prediction,
+        rptModel: pred.metadata.model,
+        chunkCount: splitDocs.length,
+        firstChunkHasSap: splitDocs[0].pageContent.includes('SAP Business AI Platform'),
+        joinedPath: docPath,
+        baseName: path.basename(docPath, '.txt'),
+        dirName: path.dirname(docPath),
+        extName: path.extname(docPath)
+      };
+    });
+    await super.init();
+  }
+}
+"#,
+        );
+
+        let files = vec![doc_txt, srv_cds, srv_js];
+        let mut rt = CapWorkspaceRuntime::compile(&files);
+        assert!(
+            rt.compile_result().ok,
+            "diagnostics: {:?}",
+            rt.compile_result().diagnostics
+        );
+
+        let mut req = VirtualHttpRequest::get("/odata/v4/shims/runPipeline");
+        req.method = "POST".into();
+        req.body = Some("{}".into());
+        let res = rt.handle_request(req, &RuntimeContext::default(), None);
+        assert_eq!(res.response.status, 200, "body: {}", res.response.body);
+        let j = res.response.json.unwrap();
+        assert_eq!(j["predictedCostCenter"], "CC-100");
+        assert_eq!(j["rptModel"], "sap-rpt-1-small");
+        assert!(j["chunkCount"].as_i64().unwrap() >= 2);
+        assert_eq!(j["firstChunkHasSap"], true);
+        assert_eq!(j["joinedPath"], "docs/sap-guide.txt");
+        assert_eq!(j["baseName"], "sap-guide");
+        assert_eq!(j["dirName"], "docs");
+        assert_eq!(j["extName"], ".txt");
     }
 }

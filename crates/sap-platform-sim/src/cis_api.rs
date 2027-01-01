@@ -3,7 +3,8 @@
 
 use crate::security::mint_simulated_jwt;
 use crate::topology::{
-    CfOrg, CfSpace, PlatformTopology, Subaccount, deterministic_uuid, service_display_name,
+    CfOrg, CfSpace, Directory, PlatformTopology, Subaccount, deterministic_uuid,
+    service_display_name,
 };
 use sap_playground_core::WorkspaceFile;
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,28 @@ impl CisHttpResponse {
             body,
         }
     }
+}
+
+/// Serializes a `Directory` into the standard CIS Accounts Service v1 JSON shape.
+pub fn directory_to_cis_json(dir: &Directory, global_account_guid: &str, actor: &str) -> Value {
+    json!({
+        "guid": dir.guid(),
+        "id": dir.id,
+        "displayName": dir.name,
+        "globalAccountGUID": global_account_guid,
+        "parentGUID": dir.parent_id.as_deref().unwrap_or(global_account_guid),
+        "directoryType": "FOLDER",
+        "directoryFeatures": ["DEFAULT"],
+        "entityState": "OK",
+        "state": "OK",
+        "stateMessage": "Directory created.",
+        "subaccountsCount": dir.subaccount_ids.len(),
+        "subaccountIds": dir.subaccount_ids,
+        "createdBy": actor,
+        "createdDate": "2027-01-01T00:00:00Z",
+        "modifiedDate": "2027-01-01T00:00:00Z",
+        "platform": "SAP Business AI Platform"
+    })
 }
 
 /// Serializes a `Subaccount` into the standard CIS Accounts Service v1 JSON shape.
@@ -250,6 +273,7 @@ pub fn handle_cis_request(
                         apps: Vec::new(),
                         service_instances: Vec::new(),
                         service_bindings: Vec::new(),
+                        service_keys: Vec::new(),
                         routes: Vec::new(),
                     }],
                 };
@@ -371,8 +395,163 @@ pub fn handle_cis_request(
         }
     }
 
+    // Directories Service v1
+    if path == "/accounts/v1/directories" {
+        match method_upper.as_str() {
+            "GET" => {
+                let items: Vec<Value> = topology
+                    .directories
+                    .iter()
+                    .map(|d| directory_to_cis_json(d, &ga_guid, &actor))
+                    .collect();
+                return CisHttpResponse::json(200, "OK", json!({ "value": items }));
+            }
+            "POST" => {
+                let raw_body = body.unwrap_or("{}");
+                let payload: Value = match serde_json::from_str(raw_body) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return CisHttpResponse::json(
+                            400,
+                            "Bad Request",
+                            json!({
+                                "error": {
+                                    "code": 400,
+                                    "message": format!("Invalid JSON request body for POST /accounts/v1/directories: {err}")
+                                }
+                            }),
+                        );
+                    }
+                };
+                let display_name = payload
+                    .get("displayName")
+                    .or_else(|| payload.get("display_name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("API Sandbox Directory")
+                    .to_owned();
+                let parent_id = payload
+                    .get("parentGUID")
+                    .or_else(|| payload.get("parentId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| Some(ga_guid.clone()));
+                let slug = slugify(&display_name);
+                let guid = deterministic_uuid(&format!(
+                    "cis-directory:{}:{}",
+                    slug,
+                    topology.directories.len()
+                ));
+                let created = Directory {
+                    id: guid.clone(),
+                    name: display_name.clone(),
+                    parent_id,
+                    subaccount_ids: Vec::new(),
+                };
+                let response_json = directory_to_cis_json(&created, &ga_guid, &actor);
+                topology.directories.push(created);
+                topology.record_audit(
+                    actor,
+                    "cis.directory.create",
+                    guid,
+                    "SUCCESS",
+                    format!(
+                        "Created directory '{display_name}' via SAP Cloud Management service on SAP platform"
+                    ),
+                );
+                return CisHttpResponse::json(201, "Created", response_json);
+            }
+            _ => return method_not_allowed(&method_upper, &path),
+        }
+    }
+
+    if let Some(target_guid) = path.strip_prefix("/accounts/v1/directories/") {
+        let target_guid = target_guid.trim();
+        if target_guid.contains('/') || target_guid.is_empty() {
+            return not_found(&path);
+        }
+        match method_upper.as_str() {
+            "GET" => {
+                if let Some(dir) = topology.directories.iter().find(|d| {
+                    d.id == target_guid || d.name == target_guid || d.guid() == target_guid
+                }) {
+                    return CisHttpResponse::json(
+                        200,
+                        "OK",
+                        directory_to_cis_json(dir, &ga_guid, &actor),
+                    );
+                }
+                return CisHttpResponse::json(
+                    404,
+                    "Not Found",
+                    json!({
+                        "error": {
+                            "code": 404,
+                            "message": format!("Directory '{target_guid}' not found.")
+                        }
+                    }),
+                );
+            }
+            "DELETE" => {
+                let idx = topology.directories.iter().position(|d| {
+                    d.id == target_guid || d.name == target_guid || d.guid() == target_guid
+                });
+                let Some(pos) = idx else {
+                    return CisHttpResponse::json(
+                        404,
+                        "Not Found",
+                        json!({
+                            "error": {
+                                "code": 404,
+                                "message": format!("Directory '{target_guid}' not found.")
+                            }
+                        }),
+                    );
+                };
+                let removed = topology.directories.remove(pos);
+                let removed_guid = removed.guid();
+                let removed_id = removed.id.clone();
+                for sub in &mut topology.subaccounts {
+                    if sub.directory_id.as_deref() == Some(removed_id.as_str())
+                        || sub.directory_id.as_deref() == Some(removed_guid.as_str())
+                    {
+                        sub.directory_id = None;
+                    }
+                }
+                let mut deleted_json = directory_to_cis_json(&removed, &ga_guid, &actor);
+                if let Some(obj) = deleted_json.as_object_mut() {
+                    obj.insert(
+                        "entityState".to_owned(),
+                        Value::String("DELETED".to_owned()),
+                    );
+                    obj.insert("state".to_owned(), Value::String("DELETED".to_owned()));
+                    obj.insert(
+                        "stateMessage".to_owned(),
+                        Value::String("Directory deleted.".to_owned()),
+                    );
+                }
+                topology.record_audit(
+                    actor,
+                    "cis.directory.delete",
+                    removed_guid,
+                    "SUCCESS",
+                    format!(
+                        "Deleted directory '{}' via SAP Cloud Management service on SAP platform",
+                        removed.name
+                    ),
+                );
+                return CisHttpResponse::json(200, "OK", deleted_json);
+            }
+            _ => return method_not_allowed(&method_upper, &path),
+        }
+    }
+
     // Entitlements Service v1
-    if path == "/entitlements/v1/assignments" {
+    if path == "/entitlements/v1/assignments" || path == "/entitlements/v1/globalAccountAssignments"
+    {
         if method_upper != "GET" {
             return method_not_allowed(&method_upper, &path);
         }
@@ -479,7 +658,7 @@ fn not_found(path: &str) -> CisHttpResponse {
             "error": {
                 "code": 404,
                 "message": format!(
-                    "Endpoint '{path}' not found in SAP Cloud Management service on SAP platform simulator. Supported paths: /accounts/v1/globalAccount, /accounts/v1/subaccounts, /accounts/v1/subaccounts/{{guid}}, /entitlements/v1/assignments, /provisioning/v1/environments, /oauth/token."
+                    "Endpoint '{path}' not found in SAP Cloud Management service on SAP platform simulator. Supported paths: /accounts/v1/globalAccount, /accounts/v1/subaccounts, /accounts/v1/subaccounts/{{guid}}, /accounts/v1/directories, /accounts/v1/directories/{{guid}}, /entitlements/v1/assignments, /entitlements/v1/globalAccountAssignments, /provisioning/v1/environments, /oauth/token."
                 )
             }
         }),
@@ -526,7 +705,12 @@ pub fn exec_curl_cli(
                 "  GET    https://accounts-service.cfapps.eu10.hana.ondemand.com/accounts/v1/subaccounts/{guid}".to_owned(),
                 "  POST   https://accounts-service.cfapps.eu10.hana.ondemand.com/accounts/v1/subaccounts".to_owned(),
                 "  DELETE https://accounts-service.cfapps.eu10.hana.ondemand.com/accounts/v1/subaccounts/{guid}".to_owned(),
+                "  GET    https://accounts-service.cfapps.eu10.hana.ondemand.com/accounts/v1/directories".to_owned(),
+                "  POST   https://accounts-service.cfapps.eu10.hana.ondemand.com/accounts/v1/directories".to_owned(),
+                "  GET    https://accounts-service.cfapps.eu10.hana.ondemand.com/accounts/v1/directories/{guid}".to_owned(),
+                "  DELETE https://accounts-service.cfapps.eu10.hana.ondemand.com/accounts/v1/directories/{guid}".to_owned(),
                 "  GET    https://entitlements-service.cfapps.eu10.hana.ondemand.com/entitlements/v1/assignments".to_owned(),
+                "  GET    https://entitlements-service.cfapps.eu10.hana.ondemand.com/entitlements/v1/globalAccountAssignments".to_owned(),
                 "  POST   https://accounts-service.cfapps.eu10.hana.ondemand.com/oauth/token".to_owned(),
             ],
             false,

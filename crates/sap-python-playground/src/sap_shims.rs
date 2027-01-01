@@ -25,6 +25,12 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 pub fn load_sap_shim_module(vm: &Vm<'_>, name: &str) -> Option<PyValue> {
+    if name.starts_with("gen_ai_hub.orchestration_v2") {
+        let mods = agents_shims::build_gen_ai_hub_orchestration_v2_modules();
+        if let Some(m) = mods.get(name) {
+            return Some(m.clone());
+        }
+    }
     if name.starts_with("gen_ai_hub.orchestration") {
         let mods = agents_shims::build_gen_ai_hub_orchestration_modules();
         if let Some(m) = mods.get(name) {
@@ -36,12 +42,24 @@ pub fn load_sap_shim_module(vm: &Vm<'_>, name: &str) -> Option<PyValue> {
         "hdbcli.dbapi" => Some(build_hdbcli_dbapi(Rc::clone(&vm.hana))),
         "hana_ml" => Some(build_hana_ml_root(Rc::clone(&vm.hana))),
         "hana_ml.dataframe" => Some(build_hana_ml_dataframe(Rc::clone(&vm.hana))),
+        "hana_ml.model_storage" => Some(ml_algorithms::build_hana_ml_model_storage_module()),
         "hana_ml.visualizers" => Some(ml_algorithms::build_hana_ml_visualizers_pkg()),
         "hana_ml.visualizers.unified_report" => Some(ml_algorithms::build_unified_report_module()),
+        "hana_ml.visualizers.eda" => Some(ml_algorithms::build_hana_ml_eda_module()),
+        "hana_ml.visualizers.model_debriefing" => {
+            Some(ml_algorithms::build_hana_ml_model_debriefing_module())
+        }
         "hana_ml.algorithms" => Some(ml_algorithms::build_hana_ml_algorithms_pkg()),
         "hana_ml.algorithms.pal" => Some(ml_algorithms::build_hana_ml_pal_pkg()),
         "hana_ml.algorithms.pal.partition" => Some(ml_algorithms::build_pal_partition_module()),
         "hana_ml.algorithms.pal.trees" => Some(ml_algorithms::build_pal_trees_module()),
+        "hana_ml.algorithms.pal.unified_classification" => {
+            Some(ml_algorithms::build_pal_unified_classification_module())
+        }
+        "hana_ml.algorithms.pal.preprocessing" => {
+            Some(ml_algorithms::build_pal_preprocessing_module())
+        }
+        "hana_ml.algorithms.pal.utility" => Some(ml_algorithms::build_pal_utility_module()),
         "pandas" => Some(ml_algorithms::build_pandas_module()),
         "numpy" => Some(ml_algorithms::build_numpy_module()),
         "numpy.linalg" => {
@@ -61,9 +79,18 @@ pub fn load_sap_shim_module(vm: &Vm<'_>, name: &str) -> Option<PyValue> {
         "langchain.text_splitter" => Some(agents_shims::build_text_splitter_module(
             "langchain.text_splitter",
         )),
+        "langchain.chains" => Some(agents_shims::build_langchain_chains_module()),
         "langchain_text_splitters" => Some(agents_shims::build_text_splitter_module(
             "langchain_text_splitters",
         )),
+        "langchain_hana" => Some(agents_shims::build_langchain_hana_module()),
+        "langchain_hana.vectorstores" => {
+            Some(agents_shims::build_langchain_hana_vectorstores_module())
+        }
+        "langchain_community" => Some(agents_shims::build_langchain_community_module()),
+        "langchain_community.document_loaders" => {
+            Some(agents_shims::build_langchain_community_document_loaders_module())
+        }
         "crewai" => Some(agents_shims::build_crewai_module()),
         "crewai.tools" => Some(agents_shims::build_crewai_tools_module()),
         "langgraph" => Some(agents_shims::build_langgraph_root()),
@@ -479,13 +506,23 @@ fn make_hana_df_class(collected_cls: Rc<PyClass>) -> Rc<PyClass> {
         let cls_filter = Rc::clone(&cls);
         let cls_select = Rc::clone(&cls);
         let cls_sort = Rc::clone(&cls);
+        let cls_desc = Rc::clone(&cls);
+        let cls_rename = Rc::clone(&cls);
+        let cls_drop = Rc::clone(&cls);
+        let cls_dropna = Rc::clone(&cls);
+        let cls_fillna = Rc::clone(&cls);
         let mut attrs = cls.attrs.borrow_mut();
 
         attrs.insert(
             "head".to_owned(),
-            PyValue::native_fn("hana_ml.DataFrame.head", move |_, args, _| {
+            PyValue::native_fn("hana_ml.DataFrame.head", move |_, args, kwargs| {
                 let spec = extract_df_spec(&args)?;
-                let n = args.get(1).and_then(|v| v.as_int()).unwrap_or(5).max(0) as usize;
+                let n = args
+                    .get(1)
+                    .or_else(|| kwargs.get("n"))
+                    .and_then(|v| v.as_int())
+                    .unwrap_or(5)
+                    .max(0) as usize;
                 let mut next = spec;
                 next.limit = Some(n);
                 Ok(PyInstance::with_native(
@@ -497,11 +534,15 @@ fn make_hana_df_class(collected_cls: Rc<PyClass>) -> Rc<PyClass> {
 
         attrs.insert(
             "filter".to_owned(),
-            PyValue::native_fn("hana_ml.DataFrame.filter", move |_, args, _| {
+            PyValue::native_fn("hana_ml.DataFrame.filter", move |_, args, kwargs| {
                 let mut next = extract_df_spec(&args)?;
-                let cond = args.get(1).map(|v| v.to_str_basic()).ok_or_else(|| {
-                    PyException::new("TypeError", "filter() requires condition string")
-                })?;
+                let cond = args
+                    .get(1)
+                    .or_else(|| kwargs.get("condition"))
+                    .map(|v| v.to_str_basic())
+                    .ok_or_else(|| {
+                        PyException::new("TypeError", "filter() requires condition string")
+                    })?;
                 next.filters.push(cond);
                 Ok(PyInstance::with_native(
                     Rc::clone(&cls_filter),
@@ -539,6 +580,7 @@ fn make_hana_df_class(collected_cls: Rc<PyClass>) -> Rc<PyClass> {
                 let mut next = extract_df_spec(&args)?;
                 let cols_arg = args
                     .get(1)
+                    .or_else(|| kwargs.get("cols"))
                     .ok_or_else(|| PyException::new("TypeError", "sort() requires column(s)"))?;
                 let desc = args
                     .get(2)
@@ -562,16 +604,161 @@ fn make_hana_df_class(collected_cls: Rc<PyClass>) -> Rc<PyClass> {
         );
 
         attrs.insert(
+            "describe".to_owned(),
+            PyValue::native_fn("hana_ml.DataFrame.describe", move |_, args, _| {
+                let spec = extract_df_spec(&args)?;
+                let seed_tbl = spec.compute_describe_seed_table()?;
+                let desc_spec = HanaDfSpec::from_inline(Rc::clone(&spec.db), seed_tbl);
+                Ok(PyInstance::with_native(
+                    Rc::clone(&cls_desc),
+                    Rc::new(RefCell::new(desc_spec)),
+                ))
+            }),
+        );
+
+        attrs.insert(
+            "get_table_structure".to_owned(),
+            PyValue::native_fn("hana_ml.DataFrame.get_table_structure", |_, args, _| {
+                let spec = extract_df_spec(&args)?;
+                let structure = spec.infer_table_structure()?;
+                let entries: Vec<(PyValue, PyValue)> = structure
+                    .into_iter()
+                    .map(|(k, v)| (PyValue::Str(k), PyValue::Str(v)))
+                    .collect();
+                Ok(PyValue::dict(entries))
+            }),
+        );
+
+        attrs.insert(
+            "rename_columns".to_owned(),
+            PyValue::native_fn(
+                "hana_ml.DataFrame.rename_columns",
+                move |vm, args, kwargs| {
+                    let mut next = extract_df_spec(&args)?;
+                    let names_arg =
+                        args.get(1).or_else(|| kwargs.get("names")).ok_or_else(|| {
+                            PyException::new("TypeError", "rename_columns() requires 'names'")
+                        })?;
+                    match names_arg {
+                        PyValue::Dict(d) => {
+                            for (k, v) in d.borrow().iter() {
+                                next.rename_map.insert(k.to_str_basic(), v.to_str_basic());
+                            }
+                        }
+                        other => {
+                            let new_names: Vec<String> = vm
+                                .to_iterable_vec(other)?
+                                .into_iter()
+                                .map(|v| v.to_str_basic())
+                                .collect();
+                            let cur_df = next.collect_df_data()?;
+                            for (old, new_n) in cur_df.columns.into_iter().zip(new_names) {
+                                next.rename_map.insert(old, new_n);
+                            }
+                        }
+                    }
+                    Ok(PyInstance::with_native(
+                        Rc::clone(&cls_rename),
+                        Rc::new(RefCell::new(next)),
+                    ))
+                },
+            ),
+        );
+
+        attrs.insert(
+            "drop".to_owned(),
+            PyValue::native_fn("hana_ml.DataFrame.drop", move |vm, args, kwargs| {
+                let mut next = extract_df_spec(&args)?;
+                let cols_arg = args.get(1).or_else(|| kwargs.get("cols")).ok_or_else(|| {
+                    PyException::new("TypeError", "drop() requires column name(s)")
+                })?;
+                match cols_arg {
+                    PyValue::Str(s) => next.drop_cols.push(s.clone()),
+                    other => {
+                        for item in vm.to_iterable_vec(other)? {
+                            next.drop_cols.push(item.to_str_basic());
+                        }
+                    }
+                }
+                Ok(PyInstance::with_native(
+                    Rc::clone(&cls_drop),
+                    Rc::new(RefCell::new(next)),
+                ))
+            }),
+        );
+
+        attrs.insert(
+            "dropna".to_owned(),
+            PyValue::native_fn("hana_ml.DataFrame.dropna", move |vm, args, kwargs| {
+                let mut next = extract_df_spec(&args)?;
+                let how = args
+                    .get(1)
+                    .or_else(|| kwargs.get("how"))
+                    .map(|v| v.to_str_basic())
+                    .unwrap_or_else(|| "any".to_owned());
+                let subset = kwargs
+                    .get("subset")
+                    .or_else(|| args.get(3))
+                    .filter(|v| !matches!(v, PyValue::None))
+                    .map(|v| match v {
+                        PyValue::Str(s) => Ok(vec![s.clone()]),
+                        other => vm
+                            .to_iterable_vec(other)
+                            .map(|items| items.into_iter().map(|x| x.to_str_basic()).collect()),
+                    })
+                    .transpose()?;
+                next.dropna_how = Some(how);
+                next.dropna_subset = subset;
+                Ok(PyInstance::with_native(
+                    Rc::clone(&cls_dropna),
+                    Rc::new(RefCell::new(next)),
+                ))
+            }),
+        );
+
+        attrs.insert(
+            "fillna".to_owned(),
+            PyValue::native_fn("hana_ml.DataFrame.fillna", move |vm, args, kwargs| {
+                let mut next = extract_df_spec(&args)?;
+                let val = args
+                    .get(1)
+                    .or_else(|| kwargs.get("value"))
+                    .cloned()
+                    .ok_or_else(|| PyException::new("TypeError", "fillna() requires 'value'"))?;
+                let subset = args
+                    .get(2)
+                    .or_else(|| kwargs.get("subset"))
+                    .filter(|v| !matches!(v, PyValue::None))
+                    .map(|v| match v {
+                        PyValue::Str(s) => Ok(vec![s.clone()]),
+                        other => vm
+                            .to_iterable_vec(other)
+                            .map(|items| items.into_iter().map(|x| x.to_str_basic()).collect()),
+                    })
+                    .transpose()?;
+                next.fillna_val = Some(val);
+                next.fillna_subset = subset;
+                Ok(PyInstance::with_native(
+                    Rc::clone(&cls_fillna),
+                    Rc::new(RefCell::new(next)),
+                ))
+            }),
+        );
+
+        attrs.insert(
             "count".to_owned(),
             PyValue::native_fn("hana_ml.DataFrame.count", |_, args, _| {
                 let spec = extract_df_spec(&args)?;
-                let sql = spec.build_sql();
-                let res = spec
-                    .db
-                    .borrow_mut()
-                    .execute(&sql, &[])
-                    .map_err(|e| PyException::new("RuntimeError", e))?;
-                Ok(PyValue::Int(res.rows.len() as i64))
+                let df = spec.collect_df_data()?;
+                Ok(PyValue::Int(df.rows.len() as i64))
+            }),
+        );
+
+        attrs.insert(
+            "__prop_select_statement".to_owned(),
+            PyValue::native_fn("hana_ml.DataFrame.select_statement", |_, args, _| {
+                let spec = extract_df_spec(&args)?;
+                Ok(PyValue::Str(spec.build_sql()))
             }),
         );
 
@@ -579,27 +766,22 @@ fn make_hana_df_class(collected_cls: Rc<PyClass>) -> Rc<PyClass> {
             "__prop_columns".to_owned(),
             PyValue::native_fn("hana_ml.DataFrame.columns", |_, args, _| {
                 let spec = extract_df_spec(&args)?;
-                if let Some(cols) = &spec.select_cols {
-                    return Ok(PyValue::list(
-                        cols.iter().cloned().map(PyValue::Str).collect(),
-                    ));
-                }
-                if let Some(tbl) = &spec.base_table
-                    && let Some(t) = spec.db.borrow().get_table(tbl)
-                {
-                    return Ok(PyValue::list(
-                        t.columns.iter().cloned().map(PyValue::Str).collect(),
-                    ));
-                }
-                let sql = spec.build_sql();
-                let res = spec
-                    .db
-                    .borrow_mut()
-                    .execute(&sql, &[])
-                    .map_err(|e| PyException::new("RuntimeError", e))?;
+                let df = spec.collect_df_data()?;
                 Ok(PyValue::list(
-                    res.columns.into_iter().map(PyValue::Str).collect(),
+                    df.columns.into_iter().map(PyValue::Str).collect(),
                 ))
+            }),
+        );
+
+        attrs.insert(
+            "__prop_shape".to_owned(),
+            PyValue::native_fn("hana_ml.DataFrame.shape", |_, args, _| {
+                let spec = extract_df_spec(&args)?;
+                let df = spec.collect_df_data()?;
+                Ok(PyValue::Tuple(vec![
+                    PyValue::Int(df.rows.len() as i64),
+                    PyValue::Int(df.columns.len() as i64),
+                ]))
             }),
         );
 
@@ -653,29 +835,33 @@ fn build_hana_ml_dataframe(db: Rc<RefCell<HanaDatabase>>) -> PyValue {
 
         attrs.insert(
             "table".to_owned(),
-            PyValue::native_fn("ConnectionContext.table", move |_, args, _| {
+            PyValue::native_fn("ConnectionContext.table", move |_, args, kwargs| {
                 let Some(PyValue::Instance(inst)) = args.first() else {
                     return Err(PyException::new("TypeError", "expected ConnectionContext"));
                 };
                 let table_name = args
                     .get(1)
+                    .or_else(|| kwargs.get("table"))
                     .map(|v| v.to_str_basic())
                     .ok_or_else(|| PyException::new("TypeError", "table() requires table name"))?;
+                let schema = args
+                    .get(2)
+                    .or_else(|| kwargs.get("schema"))
+                    .filter(|v| !matches!(v, PyValue::None))
+                    .map(|v| v.to_str_basic());
+                let full_name = match schema {
+                    Some(s) if !s.is_empty() && !table_name.contains('.') => {
+                        format!("{s}.{table_name}")
+                    }
+                    _ => table_name,
+                };
                 let drc = inst.borrow().native_data.clone().unwrap();
                 let db_rc = drc
                     .borrow()
                     .downcast_ref::<Rc<RefCell<HanaDatabase>>>()
                     .unwrap()
                     .clone();
-                let spec = HanaDfSpec {
-                    db: db_rc,
-                    base_table: Some(table_name),
-                    base_sql: None,
-                    select_cols: None,
-                    filters: Vec::new(),
-                    order_by: Vec::new(),
-                    limit: None,
-                };
+                let spec = HanaDfSpec::from_table(db_rc, full_name);
                 Ok(PyInstance::with_native(
                     Rc::clone(&df_tbl),
                     Rc::new(RefCell::new(spec)),
@@ -685,31 +871,36 @@ fn build_hana_ml_dataframe(db: Rc<RefCell<HanaDatabase>>) -> PyValue {
 
         attrs.insert(
             "sql".to_owned(),
-            PyValue::native_fn("ConnectionContext.sql", move |_, args, _| {
+            PyValue::native_fn("ConnectionContext.sql", move |_, args, kwargs| {
                 let Some(PyValue::Instance(inst)) = args.first() else {
                     return Err(PyException::new("TypeError", "expected ConnectionContext"));
                 };
-                let query = args.get(1).map(|v| v.to_str_basic()).ok_or_else(|| {
-                    PyException::new("TypeError", "sql() requires SQL query string")
-                })?;
+                let query = args
+                    .get(1)
+                    .or_else(|| kwargs.get("sql"))
+                    .map(|v| v.to_str_basic())
+                    .ok_or_else(|| {
+                        PyException::new("TypeError", "sql() requires SQL query string")
+                    })?;
                 let drc = inst.borrow().native_data.clone().unwrap();
                 let db_rc = drc
                     .borrow()
                     .downcast_ref::<Rc<RefCell<HanaDatabase>>>()
                     .unwrap()
                     .clone();
-                let spec = HanaDfSpec {
-                    db: db_rc,
-                    base_table: None,
-                    base_sql: Some(query),
-                    select_cols: None,
-                    filters: Vec::new(),
-                    order_by: Vec::new(),
-                    limit: None,
-                };
+                let spec = HanaDfSpec::from_sql(db_rc, query);
                 Ok(PyInstance::with_native(
                     Rc::clone(&df_sql),
                     Rc::new(RefCell::new(spec)),
+                ))
+            }),
+        );
+
+        attrs.insert(
+            "hana_version".to_owned(),
+            PyValue::native_fn("ConnectionContext.hana_version", |_, _, _| {
+                Ok(PyValue::Str(
+                    "4.00.000.00 (SAP HANA Cloud Educational Sandbox)".to_owned(),
                 ))
             }),
         );
@@ -762,6 +953,10 @@ fn build_hana_ml_root(db: Rc<RefCell<HanaDatabase>>) -> PyValue {
     let m = PyModule::new("hana_ml");
     {
         let mut a = m.borrow_mut();
+        a.attrs.insert(
+            "__version__".to_owned(),
+            PyValue::Str("2.24.0-sandbox".to_owned()),
+        );
         a.attrs
             .insert("dataframe".to_owned(), build_hana_ml_dataframe(db));
         a.attrs.insert(
@@ -771,6 +966,10 @@ fn build_hana_ml_root(db: Rc<RefCell<HanaDatabase>>) -> PyValue {
         a.attrs.insert(
             "algorithms".to_owned(),
             ml_algorithms::build_hana_ml_algorithms_pkg(),
+        );
+        a.attrs.insert(
+            "model_storage".to_owned(),
+            ml_algorithms::build_hana_ml_model_storage_module(),
         );
     }
     PyValue::Module(m)
@@ -1154,11 +1353,16 @@ fn build_gen_ai_hub_proxy() -> PyValue {
 fn build_gen_ai_hub_root() -> PyValue {
     let m = PyModule::new("gen_ai_hub");
     let orch_mods = agents_shims::build_gen_ai_hub_orchestration_modules();
+    let orch_v2_mods = agents_shims::build_gen_ai_hub_orchestration_v2_modules();
     {
         let mut a = m.borrow_mut();
         a.attrs.insert("proxy".to_owned(), build_gen_ai_hub_proxy());
         if let Some(orch) = orch_mods.get("gen_ai_hub.orchestration") {
             a.attrs.insert("orchestration".to_owned(), orch.clone());
+        }
+        if let Some(orch_v2) = orch_v2_mods.get("gen_ai_hub.orchestration_v2") {
+            a.attrs
+                .insert("orchestration_v2".to_owned(), orch_v2.clone());
         }
     }
     PyValue::Module(m)

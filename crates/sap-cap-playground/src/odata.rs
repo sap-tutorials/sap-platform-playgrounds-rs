@@ -15,7 +15,10 @@ use sap_playground_core::{
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
-/// Dispatch a single OData V4 `VirtualHttpRequest` against the compiled CAP workspace.
+const MAX_BATCH_REQUESTS: usize = 50;
+const BATCH_SUBREQUEST_FUEL: u64 = 100;
+
+/// Dispatch a single OData V4/V2 `VirtualHttpRequest` against the compiled CAP workspace.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_odata_request<'m>(
     model: &CdsModel,
@@ -38,10 +41,11 @@ pub fn dispatch_odata_request<'m>(
         console,
         mesh,
         &mut events,
+        0,
     )
 }
 
-/// Dispatch a single OData V4 `VirtualHttpRequest`, capturing any emitted `CloudEvent`s.
+/// Dispatch a single OData V4/V2 `VirtualHttpRequest`, capturing any emitted `CloudEvent`s.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_odata_request_with_events<'m>(
     model: &CdsModel,
@@ -53,14 +57,20 @@ pub fn dispatch_odata_request_with_events<'m>(
     console: &mut ConsoleBuffer,
     mut mesh: Option<&mut (dyn VirtualMeshHandler + 'm)>,
     emitted_events: &mut Vec<CloudEvent>,
+    batch_depth: usize,
 ) -> VirtualHttpResponse {
     let method = req.method.trim().to_ascii_uppercase();
     let (clean_path, merged_query) = split_path_and_query(&req.path, &req.query);
     let effective_ctx = merge_caller_context(req, ctx);
 
-    // 1. Service index at `/` or `/odata/v4` or `/odata/v4/`
+    // 1. Service index at `/`, `/odata/v4`, `/odata/v2`, or `/v2`
     let trimmed_path = clean_path.trim_end_matches('/');
-    if trimmed_path.is_empty() || trimmed_path.eq_ignore_ascii_case("/odata/v4") {
+    let trimmed_lower = trimmed_path.to_ascii_lowercase();
+    if trimmed_path.is_empty()
+        || trimmed_lower == "/odata/v4"
+        || trimmed_lower == "/odata/v2"
+        || trimmed_lower == "/v2"
+    {
         if method != "GET" {
             return VirtualHttpResponse::error(
                 405,
@@ -71,24 +81,26 @@ pub fn dispatch_odata_request_with_events<'m>(
         return build_service_index(model);
     }
 
+    let is_v2 = trimmed_lower.starts_with("/v2/") || trimmed_lower.starts_with("/odata/v2/");
+
     // 2. Match a mounted CdsService
     let Some((svc, remainder)) = match_service(model, &clean_path) else {
         return VirtualHttpResponse::error(
             404,
             "SERVICE_NOT_FOUND",
-            format!("No CAP OData V4 service mounted at '{clean_path}'"),
+            format!("No CAP OData service mounted at '{clean_path}'"),
         );
     };
 
     let rem = remainder.trim_matches('/');
 
-    // 3. Service document: GET /odata/v4/<svc>/
+    // 3. Service document: GET /odata/v4/<svc>/ or /v2/<svc>/
     if rem.is_empty() {
         if method != "GET" {
             return VirtualHttpResponse::error(
                 405,
                 "METHOD_NOT_ALLOWED",
-                "OData V4 service document only supports GET",
+                "OData service document only supports GET",
             );
         }
         return build_service_document(svc);
@@ -112,6 +124,13 @@ pub fn dispatch_odata_request_with_events<'m>(
                 "OData V4 $batch requires POST",
             );
         }
+        if batch_depth > 0 {
+            return VirtualHttpResponse::error(
+                400,
+                "BATCH_NESTED_NOT_ALLOWED",
+                "Nested OData V4 $batch requests are not allowed on SAP Business AI Platform",
+            );
+        }
         return handle_json_batch(
             model,
             svc,
@@ -123,6 +142,7 @@ pub fn dispatch_odata_request_with_events<'m>(
             console,
             mesh,
             emitted_events,
+            batch_depth,
         );
     }
 
@@ -157,6 +177,7 @@ pub fn dispatch_odata_request_with_events<'m>(
                         console,
                         mesh.as_deref_mut(),
                         emitted_events,
+                        is_v2,
                     );
                 }
             } else if segments.len() == 3 {
@@ -181,6 +202,7 @@ pub fn dispatch_odata_request_with_events<'m>(
                         console,
                         mesh.as_deref_mut(),
                         emitted_events,
+                        is_v2,
                     );
                 }
             } else if segments.len() == 2 {
@@ -234,6 +256,7 @@ pub fn dispatch_odata_request_with_events<'m>(
                 console,
                 mesh.as_deref_mut(),
                 emitted_events,
+                is_v2,
             );
         }
 
@@ -339,7 +362,15 @@ fn handle_json_batch<'m>(
     console: &mut ConsoleBuffer,
     mut mesh: Option<&mut (dyn VirtualMeshHandler + 'm)>,
     emitted_events: &mut Vec<CloudEvent>,
+    batch_depth: usize,
 ) -> VirtualHttpResponse {
+    if batch_depth > 0 {
+        return VirtualHttpResponse::error(
+            400,
+            "BATCH_NESTED_NOT_ALLOWED",
+            "Nested OData V4 $batch requests are not allowed on SAP Business AI Platform",
+        );
+    }
     let body_str = req.body.as_deref().unwrap_or("{}");
     let parsed: Value = match serde_json::from_str(body_str) {
         Ok(v) => v,
@@ -358,11 +389,24 @@ fn handle_json_batch<'m>(
             "OData V4 JSON $batch payload must contain a 'requests' array",
         );
     };
+    if requests.len() > MAX_BATCH_REQUESTS {
+        return VirtualHttpResponse::error(
+            400,
+            "BATCH_TOO_MANY_REQUESTS",
+            format!(
+                "OData V4 $batch contains {} sub-requests, exceeding the limit of {MAX_BATCH_REQUESTS} on SAP Business AI Platform",
+                requests.len()
+            ),
+        );
+    }
 
     let base = svc.path.trim_end_matches('/');
     let mut responses = Vec::with_capacity(requests.len());
 
     for (idx, sub) in requests.iter().enumerate() {
+        if let Err(err) = fuel.consume(BATCH_SUBREQUEST_FUEL) {
+            return VirtualHttpResponse::error(500, "SANDBOX_LIMIT", err.to_string());
+        }
         let id = sub
             .get("id")
             .and_then(Value::as_str)
@@ -416,6 +460,7 @@ fn handle_json_batch<'m>(
             console,
             mesh.as_deref_mut(),
             emitted_events,
+            batch_depth + 1,
         );
         let body_json = sub_resp.json.unwrap_or(Value::String(sub_resp.body));
         responses.push(json!({
@@ -1039,37 +1084,60 @@ fn handle_action_or_function<'m>(
     console: &mut ConsoleBuffer,
     mesh: Option<&mut (dyn VirtualMeshHandler + 'm)>,
     emitted_events: &mut Vec<CloudEvent>,
+    is_v2: bool,
 ) -> VirtualHttpResponse {
-    if action.kind == ActionKind::Action && method != "POST" {
-        return VirtualHttpResponse::error(
-            405,
-            "METHOD_NOT_ALLOWED",
-            format!(
-                "OData V4 action '{}' must be invoked with POST",
-                action.name
-            ),
-        );
-    }
-    if action.kind == ActionKind::Function && method != "GET" {
-        return VirtualHttpResponse::error(
-            405,
-            "METHOD_NOT_ALLOWED",
-            format!(
-                "OData V4 function '{}' must be invoked with GET",
-                action.name
-            ),
-        );
+    if is_v2 {
+        if method != "GET" && method != "POST" {
+            return VirtualHttpResponse::error(
+                405,
+                "METHOD_NOT_ALLOWED",
+                format!(
+                    "OData V2 function import '{}' must be invoked with GET or POST",
+                    action.name
+                ),
+            );
+        }
+    } else {
+        if action.kind == ActionKind::Action && method != "POST" {
+            return VirtualHttpResponse::error(
+                405,
+                "METHOD_NOT_ALLOWED",
+                format!(
+                    "OData V4 action '{}' must be invoked with POST",
+                    action.name
+                ),
+            );
+        }
+        if action.kind == ActionKind::Function && method != "GET" {
+            return VirtualHttpResponse::error(
+                405,
+                "METHOD_NOT_ALLOWED",
+                format!(
+                    "OData V4 function '{}' must be invoked with GET",
+                    action.name
+                ),
+            );
+        }
     }
 
     if let Some(err) = check_rbac(svc, bound_ent, Some(action), &action.name, ctx) {
         return err;
     }
 
-    let data = if action.kind == ActionKind::Action {
-        match parse_json_body(req.body.as_deref()) {
+    let data = if method == "POST" && (action.kind == ActionKind::Action || is_v2) {
+        let mut body_val = match parse_json_body(req.body.as_deref()) {
             Ok(v) => v,
             Err(resp) => return resp,
+        };
+        if is_v2 && let Value::Object(ref mut map) = body_val {
+            let extra = parse_function_args(fn_args_raw, action, query);
+            if let Value::Object(extra_map) = extra {
+                for (k, v) in extra_map {
+                    map.entry(k).or_insert(v);
+                }
+            }
         }
+        body_val
     } else {
         parse_function_args(fn_args_raw, action, query)
     };
@@ -1788,11 +1856,31 @@ fn match_service<'a>(model: &'a CdsModel, path: &str) -> Option<(&'a CdsService,
 
     for svc in model.services.values() {
         let slug = service_slug(&svc.short_name);
+        let svc_path_lower = svc.path.trim_end_matches('/').to_ascii_lowercase();
+        let v2_from_path = if let Some(rest) = svc_path_lower.strip_prefix("/odata/v4/") {
+            format!("/v2/{rest}")
+        } else if svc_path_lower.starts_with('/') {
+            format!("/v2{svc_path_lower}")
+        } else {
+            format!("/v2/{svc_path_lower}")
+        };
+        let odata_v2_from_path = if let Some(rest) = svc_path_lower.strip_prefix("/odata/v4/") {
+            format!("/odata/v2/{rest}")
+        } else {
+            format!("/odata/v2/{slug}")
+        };
         let candidates = [
-            svc.path.trim_end_matches('/').to_ascii_lowercase(),
+            svc_path_lower,
             format!("/odata/v4/{slug}"),
             format!("/odata/v4/{}", svc.short_name.to_ascii_lowercase()),
             format!("/odata/v4/{}", svc.name.to_ascii_lowercase()),
+            v2_from_path,
+            odata_v2_from_path,
+            format!("/v2/{slug}"),
+            format!("/v2/{}", svc.short_name.to_ascii_lowercase()),
+            format!("/v2/{}", svc.name.to_ascii_lowercase()),
+            format!("/odata/v2/{}", svc.short_name.to_ascii_lowercase()),
+            format!("/odata/v2/{}", svc.name.to_ascii_lowercase()),
             format!("/{slug}"),
             format!("/{}", svc.short_name.to_ascii_lowercase()),
         ];
@@ -1881,6 +1969,12 @@ fn parse_function_args(
             && let Some(qv) = query.get(&p.name)
         {
             map.insert(p.name.clone(), parse_odata_literal(qv));
+        }
+    }
+    // Also forward any remaining non-system OData V2 urlParameters query args
+    for (k, v) in query {
+        if !k.starts_with('$') && !k.eq_ignore_ascii_case("sap-language") && !map.contains_key(k) {
+            map.insert(k.clone(), parse_odata_literal(v));
         }
     }
     Value::Object(map)

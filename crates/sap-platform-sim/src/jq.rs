@@ -1,7 +1,17 @@
 //! Pure-Rust, zero-OS `jq` expression lexer, parser, and evaluator for the
 //! SAP Business AI Platform CLI sandbox (WASM-compatible).
 
+use sap_playground_core::WorkspaceFile;
 use serde_json::{Map, Number, Value};
+
+/// Maximum nesting / recursion depth permitted during `jq` parsing and evaluation.
+pub const MAX_JQ_DEPTH: usize = 32;
+
+/// Maximum serialized output size in bytes permitted from `jq` formatting.
+pub const MAX_JQ_OUTPUT_BYTES: usize = 128 * 1024;
+
+/// Maximum number of intermediate values emitted by a single `jq` expression node.
+const MAX_JQ_VALUES: usize = 8_192;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
@@ -242,11 +252,30 @@ enum Expr {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn enter_depth(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_JQ_DEPTH {
+            return Err(format!(
+                "jq filter nesting depth exceeded (max {MAX_JQ_DEPTH})"
+            ));
+        }
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn peek(&self) -> Option<&Token> {
@@ -384,14 +413,17 @@ impl Parser {
                         expr = Expr::Iter(Box::new(expr));
                     } else if self.peek() == Some(&Token::Colon) {
                         self.next();
+                        self.enter_depth()?;
                         let end = if self.peek() == Some(&Token::RBracket) {
                             None
                         } else {
                             Some(Box::new(self.parse_pipe()?))
                         };
+                        self.leave_depth();
                         self.expect(&Token::RBracket)?;
                         expr = Expr::Slice(Box::new(expr), None, end);
                     } else {
+                        self.enter_depth()?;
                         let first = self.parse_pipe()?;
                         if self.peek() == Some(&Token::Colon) {
                             self.next();
@@ -400,9 +432,11 @@ impl Parser {
                             } else {
                                 Some(Box::new(self.parse_pipe()?))
                             };
+                            self.leave_depth();
                             self.expect(&Token::RBracket)?;
                             expr = Expr::Slice(Box::new(expr), Some(Box::new(first)), end);
                         } else {
+                            self.leave_depth();
                             self.expect(&Token::RBracket)?;
                             expr = Expr::Index(Box::new(expr), Box::new(first));
                         }
@@ -435,7 +469,9 @@ impl Parser {
                 Ok(Expr::Literal(Value::Number(num)))
             }
             Some(Token::LParen) => {
+                self.enter_depth()?;
                 let inner = self.parse_pipe()?;
+                self.leave_depth();
                 self.expect(&Token::RParen)?;
                 Ok(inner)
             }
@@ -444,12 +480,19 @@ impl Parser {
                     self.next();
                     Ok(Expr::Array(None))
                 } else {
+                    self.enter_depth()?;
                     let inner = self.parse_pipe()?;
+                    self.leave_depth();
                     self.expect(&Token::RBracket)?;
                     Ok(Expr::Array(Some(Box::new(inner))))
                 }
             }
-            Some(Token::LBrace) => self.parse_object(),
+            Some(Token::LBrace) => {
+                self.enter_depth()?;
+                let obj = self.parse_object()?;
+                self.leave_depth();
+                Ok(obj)
+            }
             Some(Token::Ident(name)) => match name.as_str() {
                 "true" => Ok(Expr::Literal(Value::Bool(true))),
                 "false" => Ok(Expr::Literal(Value::Bool(false))),
@@ -458,6 +501,7 @@ impl Parser {
                     let mut args = Vec::new();
                     if self.peek() == Some(&Token::LParen) {
                         self.next();
+                        self.enter_depth()?;
                         if self.peek() != Some(&Token::RParen) {
                             args.push(self.parse_pipe()?);
                             while self.peek() == Some(&Token::Comma) {
@@ -465,6 +509,7 @@ impl Parser {
                                 args.push(self.parse_pipe()?);
                             }
                         }
+                        self.leave_depth();
                         self.expect(&Token::RParen)?;
                     }
                     Ok(Expr::Call(name, args))
@@ -531,12 +576,27 @@ fn is_truthy(v: &Value) -> bool {
     !matches!(v, Value::Null | Value::Bool(false))
 }
 
-fn eval_expr(expr: &Expr, input: &Value) -> Result<Vec<Value>, String> {
+fn check_jq_values_limit(len: usize) -> Result<(), String> {
+    if len > MAX_JQ_VALUES {
+        return Err(format!(
+            "jq evaluation exceeded maximum value count ({MAX_JQ_VALUES})"
+        ));
+    }
+    Ok(())
+}
+
+fn eval_expr(expr: &Expr, input: &Value, depth: usize) -> Result<Vec<Value>, String> {
+    if depth > MAX_JQ_DEPTH {
+        return Err(format!(
+            "jq evaluation recursion depth exceeded (max {MAX_JQ_DEPTH})"
+        ));
+    }
+    let next_depth = depth + 1;
     match expr {
         Expr::Identity => Ok(vec![input.clone()]),
         Expr::Literal(v) => Ok(vec![v.clone()]),
         Expr::Field(base, key) => {
-            let bases = eval_expr(base, input)?;
+            let bases = eval_expr(base, input, next_depth)?;
             let mut out = Vec::with_capacity(bases.len());
             for b in bases {
                 match b {
@@ -555,12 +615,18 @@ fn eval_expr(expr: &Expr, input: &Value) -> Result<Vec<Value>, String> {
             Ok(out)
         }
         Expr::Iter(base) => {
-            let bases = eval_expr(base, input)?;
+            let bases = eval_expr(base, input, next_depth)?;
             let mut out = Vec::new();
             for b in bases {
                 match b {
-                    Value::Array(arr) => out.extend(arr),
-                    Value::Object(map) => out.extend(map.into_values()),
+                    Value::Array(arr) => {
+                        check_jq_values_limit(out.len().saturating_add(arr.len()))?;
+                        out.extend(arr);
+                    }
+                    Value::Object(map) => {
+                        check_jq_values_limit(out.len().saturating_add(map.len()))?;
+                        out.extend(map.into_values());
+                    }
                     other => {
                         return Err(format!(
                             "Cannot iterate over {} ({})",
@@ -573,11 +639,12 @@ fn eval_expr(expr: &Expr, input: &Value) -> Result<Vec<Value>, String> {
             Ok(out)
         }
         Expr::Index(base, idx_expr) => {
-            let bases = eval_expr(base, input)?;
-            let indices = eval_expr(idx_expr, input)?;
+            let bases = eval_expr(base, input, next_depth)?;
+            let indices = eval_expr(idx_expr, input, next_depth)?;
             let mut out = Vec::new();
             for b in &bases {
                 for idx in &indices {
+                    check_jq_values_limit(out.len() + 1)?;
                     match (b, idx) {
                         (Value::Array(arr), Value::Number(n)) => {
                             let Some(i) = n.as_i64() else {
@@ -608,13 +675,17 @@ fn eval_expr(expr: &Expr, input: &Value) -> Result<Vec<Value>, String> {
             Ok(out)
         }
         Expr::Slice(base, start_expr, end_expr) => {
-            let bases = eval_expr(base, input)?;
+            let bases = eval_expr(base, input, next_depth)?;
             let start = match start_expr {
-                Some(e) => eval_expr(e, input)?.first().and_then(Value::as_i64),
+                Some(e) => eval_expr(e, input, next_depth)?
+                    .first()
+                    .and_then(Value::as_i64),
                 None => None,
             };
             let end = match end_expr {
-                Some(e) => eval_expr(e, input)?.first().and_then(Value::as_i64),
+                Some(e) => eval_expr(e, input, next_depth)?
+                    .first()
+                    .and_then(Value::as_i64),
                 None => None,
             };
             let mut out = Vec::new();
@@ -650,25 +721,29 @@ fn eval_expr(expr: &Expr, input: &Value) -> Result<Vec<Value>, String> {
             }
             Ok(out)
         }
-        Expr::Optional(inner) => Ok(eval_expr(inner, input).unwrap_or_default()),
+        Expr::Optional(inner) => Ok(eval_expr(inner, input, next_depth).unwrap_or_default()),
         Expr::Pipe(left, right) => {
-            let intermediates = eval_expr(left, input)?;
+            let intermediates = eval_expr(left, input, next_depth)?;
             let mut out = Vec::new();
             for item in intermediates {
-                out.extend(eval_expr(right, &item)?);
+                let produced = eval_expr(right, &item, next_depth)?;
+                check_jq_values_limit(out.len().saturating_add(produced.len()))?;
+                out.extend(produced);
             }
             Ok(out)
         }
         Expr::Comma(items) => {
             let mut out = Vec::new();
             for item in items {
-                out.extend(eval_expr(item, input)?);
+                let produced = eval_expr(item, input, next_depth)?;
+                check_jq_values_limit(out.len().saturating_add(produced.len()))?;
+                out.extend(produced);
             }
             Ok(out)
         }
         Expr::Array(None) => Ok(vec![Value::Array(Vec::new())]),
         Expr::Array(Some(inner)) => {
-            let vals = eval_expr(inner, input)?;
+            let vals = eval_expr(inner, input, next_depth)?;
             Ok(vec![Value::Array(vals)])
         }
         Expr::Object(entries) => {
@@ -676,7 +751,7 @@ fn eval_expr(expr: &Expr, input: &Value) -> Result<Vec<Value>, String> {
             for (k_spec, v_expr) in entries {
                 let keys: Vec<String> = match k_spec {
                     ObjKey::Static(s) => vec![s.clone()],
-                    ObjKey::Dynamic(ke) => eval_expr(ke, input)?
+                    ObjKey::Dynamic(ke) => eval_expr(ke, input, next_depth)?
                         .into_iter()
                         .map(|kv| match kv {
                             Value::String(s) => Ok(s),
@@ -687,11 +762,12 @@ fn eval_expr(expr: &Expr, input: &Value) -> Result<Vec<Value>, String> {
                         })
                         .collect::<Result<Vec<_>, _>>()?,
                 };
-                let vals = eval_expr(v_expr, input)?;
+                let vals = eval_expr(v_expr, input, next_depth)?;
                 let mut next_objects = Vec::new();
                 for obj in &objects {
                     for k in &keys {
                         for v in &vals {
+                            check_jq_values_limit(next_objects.len() + 1)?;
                             let mut cloned = obj.clone();
                             cloned.insert(k.clone(), v.clone());
                             next_objects.push(cloned);
@@ -703,7 +779,7 @@ fn eval_expr(expr: &Expr, input: &Value) -> Result<Vec<Value>, String> {
             Ok(objects.into_iter().map(Value::Object).collect())
         }
         Expr::UnaryNeg(inner) => {
-            let vals = eval_expr(inner, input)?;
+            let vals = eval_expr(inner, input, next_depth)?;
             let mut out = Vec::with_capacity(vals.len());
             for v in vals {
                 match v {
@@ -726,18 +802,19 @@ fn eval_expr(expr: &Expr, input: &Value) -> Result<Vec<Value>, String> {
             Ok(out)
         }
         Expr::Binary(op, left, right) => {
-            let lvals = eval_expr(left, input)?;
-            let rvals = eval_expr(right, input)?;
+            let lvals = eval_expr(left, input, next_depth)?;
+            let rvals = eval_expr(right, input, next_depth)?;
             let mut out = Vec::new();
             for lv in &lvals {
                 for rv in &rvals {
+                    check_jq_values_limit(out.len() + 1)?;
                     let res = eval_binop(op, lv, rv)?;
                     out.push(res);
                 }
             }
             Ok(out)
         }
-        Expr::Call(name, args) => eval_builtin(name, args, input),
+        Expr::Call(name, args) => eval_builtin(name, args, input, next_depth),
     }
 }
 
@@ -877,13 +954,23 @@ fn value_type_name(v: &Value) -> &'static str {
     }
 }
 
-fn eval_builtin(name: &str, args: &[Expr], input: &Value) -> Result<Vec<Value>, String> {
+fn eval_builtin(
+    name: &str,
+    args: &[Expr],
+    input: &Value,
+    depth: usize,
+) -> Result<Vec<Value>, String> {
+    if depth > MAX_JQ_DEPTH {
+        return Err(format!(
+            "jq evaluation recursion depth exceeded (max {MAX_JQ_DEPTH})"
+        ));
+    }
     match name {
         "select" => {
             let cond = args
                 .first()
                 .ok_or_else(|| "select/1 requires a condition expression".to_owned())?;
-            let results = eval_expr(cond, input)?;
+            let results = eval_expr(cond, input, depth)?;
             let mut out = Vec::new();
             for r in results {
                 if is_truthy(&r) {
@@ -900,14 +987,18 @@ fn eval_builtin(name: &str, args: &[Expr], input: &Value) -> Result<Vec<Value>, 
                 Value::Array(arr) => {
                     let mut mapped = Vec::new();
                     for elem in arr {
-                        mapped.extend(eval_expr(inner, elem)?);
+                        let produced = eval_expr(inner, elem, depth)?;
+                        check_jq_values_limit(mapped.len().saturating_add(produced.len()))?;
+                        mapped.extend(produced);
                     }
                     Ok(vec![Value::Array(mapped)])
                 }
                 Value::Object(map) => {
                     let mut mapped = Vec::new();
                     for val in map.values() {
-                        mapped.extend(eval_expr(inner, val)?);
+                        let produced = eval_expr(inner, val, depth)?;
+                        check_jq_values_limit(mapped.len().saturating_add(produced.len()))?;
+                        mapped.extend(produced);
                     }
                     Ok(vec![Value::Array(mapped)])
                 }
@@ -963,7 +1054,7 @@ fn eval_builtin(name: &str, args: &[Expr], input: &Value) -> Result<Vec<Value>, 
         "type" => Ok(vec![Value::String(value_type_name(input).to_owned())]),
         "first" => {
             if let Some(arg) = args.first() {
-                let vals = eval_expr(arg, input)?;
+                let vals = eval_expr(arg, input, depth)?;
                 Ok(vals.into_iter().take(1).collect())
             } else {
                 match input {
@@ -974,7 +1065,7 @@ fn eval_builtin(name: &str, args: &[Expr], input: &Value) -> Result<Vec<Value>, 
         }
         "last" => {
             if let Some(arg) = args.first() {
-                let vals = eval_expr(arg, input)?;
+                let vals = eval_expr(arg, input, depth)?;
                 Ok(vals.into_iter().last().into_iter().collect())
             } else {
                 match input {
@@ -1043,7 +1134,7 @@ fn eval_builtin(name: &str, args: &[Expr], input: &Value) -> Result<Vec<Value>, 
             let arg = args
                 .first()
                 .ok_or_else(|| "contains/1 requires an argument".to_owned())?;
-            let needles = eval_expr(arg, input)?;
+            let needles = eval_expr(arg, input, depth)?;
             let mut out = Vec::new();
             for needle in needles {
                 let found = match (input, &needle) {
@@ -1061,7 +1152,7 @@ fn eval_builtin(name: &str, args: &[Expr], input: &Value) -> Result<Vec<Value>, 
             let arg = args
                 .first()
                 .ok_or_else(|| "startswith/1 requires a string prefix".to_owned())?;
-            let prefixes = eval_expr(arg, input)?;
+            let prefixes = eval_expr(arg, input, depth)?;
             let mut out = Vec::new();
             for p in prefixes {
                 match (input, p) {
@@ -1079,7 +1170,7 @@ fn eval_builtin(name: &str, args: &[Expr], input: &Value) -> Result<Vec<Value>, 
             let arg = args
                 .first()
                 .ok_or_else(|| "endswith/1 requires a string suffix".to_owned())?;
-            let suffixes = eval_expr(arg, input)?;
+            let suffixes = eval_expr(arg, input, depth)?;
             let mut out = Vec::new();
             for p in suffixes {
                 match (input, p) {
@@ -1097,7 +1188,7 @@ fn eval_builtin(name: &str, args: &[Expr], input: &Value) -> Result<Vec<Value>, 
             let arg = args
                 .first()
                 .ok_or_else(|| "has/1 requires a key argument".to_owned())?;
-            let keys = eval_expr(arg, input)?;
+            let keys = eval_expr(arg, input, depth)?;
             let mut out = Vec::new();
             for k in keys {
                 let present = match (input, k) {
@@ -1130,17 +1221,37 @@ pub fn eval_jq(filter: &str, input: &Value) -> Result<Vec<Value>, String> {
             parser.tokens[parser.pos]
         ));
     }
-    eval_expr(&ast, input)
+    eval_expr(&ast, input, 0)
 }
 
-/// Formats evaluated `jq` values into terminal output lines.
-pub fn format_jq_output(values: &[Value], raw: bool, compact: bool) -> Vec<String> {
+fn format_jq_output_bounded(
+    values: &[Value],
+    raw: bool,
+    compact: bool,
+    max_bytes: usize,
+) -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
+    let mut total_bytes: usize = 0;
+
+    let mut push_checked = |line: String| -> Result<(), String> {
+        total_bytes = total_bytes.saturating_add(line.len() + 1);
+        if total_bytes > max_bytes {
+            return Err(format!(
+                "jq output size limit exceeded (max {max_bytes} bytes)"
+            ));
+        }
+        lines.push(line);
+        Ok(())
+    };
+
     for val in values {
         if raw && let Value::String(s) = val {
-            lines.extend(s.lines().map(str::to_owned));
             if s.is_empty() {
-                lines.push(String::new());
+                push_checked(String::new())?;
+            } else {
+                for l in s.lines() {
+                    push_checked(l.to_owned())?;
+                }
             }
             continue;
         }
@@ -1149,66 +1260,166 @@ pub fn format_jq_output(values: &[Value], raw: bool, compact: bool) -> Vec<Strin
         } else {
             serde_json::to_string_pretty(val).unwrap_or_else(|_| "null".to_owned())
         };
-        lines.extend(rendered.lines().map(str::to_owned));
+        for l in rendered.lines() {
+            push_checked(l.to_owned())?;
+        }
+    }
+    Ok(lines)
+}
+
+/// Formats evaluated `jq` values into terminal output lines (capped at [`MAX_JQ_OUTPUT_BYTES`]).
+pub fn format_jq_output(values: &[Value], raw: bool, compact: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut total_bytes: usize = 0;
+    for val in values {
+        if raw && let Value::String(s) = val {
+            if s.is_empty() {
+                total_bytes = total_bytes.saturating_add(1);
+                if total_bytes > MAX_JQ_OUTPUT_BYTES {
+                    break;
+                }
+                lines.push(String::new());
+            } else {
+                for l in s.lines() {
+                    total_bytes = total_bytes.saturating_add(l.len() + 1);
+                    if total_bytes > MAX_JQ_OUTPUT_BYTES {
+                        return lines;
+                    }
+                    lines.push(l.to_owned());
+                }
+            }
+            continue;
+        }
+        let rendered = if compact {
+            serde_json::to_string(val).unwrap_or_else(|_| "null".to_owned())
+        } else {
+            serde_json::to_string_pretty(val).unwrap_or_else(|_| "null".to_owned())
+        };
+        for l in rendered.lines() {
+            total_bytes = total_bytes.saturating_add(l.len() + 1);
+            if total_bytes > MAX_JQ_OUTPUT_BYTES {
+                return lines;
+            }
+            lines.push(l.to_owned());
+        }
     }
     lines
 }
 
+fn find_jq_file<'a>(files: &'a [WorkspaceFile], target: &str) -> Option<&'a WorkspaceFile> {
+    let norm = target
+        .trim_start_matches("/workspace/")
+        .trim_start_matches("./")
+        .to_ascii_lowercase();
+    let slash_target = format!("/{norm}");
+    files.iter().find(|f| {
+        let lower = f.name.to_ascii_lowercase();
+        lower == norm || lower.ends_with(&slash_target)
+    })
+}
+
 /// Executes a `jq` CLI invocation (`jq [-r] [-c] '<filter>'`) against piped JSON `stdin_text`.
 pub fn run_jq_cli(args: &[String], stdin_text: &str) -> Result<Vec<String>, String> {
+    run_jq_cli_with_files(args, stdin_text, &[])
+}
+
+/// Executes a `jq` CLI invocation (`jq [-r] [-c] [-n] '<filter>' [file ...]`) against piped
+/// JSON `stdin_text` or virtual workspace `files`.
+pub fn run_jq_cli_with_files(
+    args: &[String],
+    stdin_text: &str,
+    files: &[WorkspaceFile],
+) -> Result<Vec<String>, String> {
     let mut raw = false;
     let mut compact = false;
+    let mut null_input = false;
     let mut filter: Option<String> = None;
+    let mut file_args: Vec<String> = Vec::new();
 
     for arg in args {
         match arg.as_str() {
             "-r" | "--raw-output" => raw = true,
             "-c" | "--compact-output" => compact = true,
+            "-n" | "--null-input" => null_input = true,
+            "-e" | "--exit-status" | "-S" | "--sort-keys" => {}
             "-rc" | "-cr" => {
                 raw = true;
                 compact = true;
             }
+            "-rn" | "-nr" => {
+                raw = true;
+                null_input = true;
+            }
             "-h" | "--help" => {
                 return Ok(vec![
                     "jq (pure-Rust sandbox evaluator for SAP Business AI Platform CLI)".to_owned(),
-                    "Usage: <cmd> | jq [-r] [-c] '<filter>'".to_owned(),
+                    "Usage: <cmd> | jq [-r] [-c] [-n] '<filter>' [file ...]".to_owned(),
                     "Examples:".to_owned(),
                     "  btp --format json list accounts/subaccount | jq -r '.subaccounts[] | .displayName'".to_owned(),
+                    "  jq -r '.datacenters[0].region' regions.json".to_owned(),
                     "  curl -s .../accounts/v1/subaccounts | jq '[.value[] | {id: .guid, name: .displayName}]'".to_owned(),
                 ]);
             }
             other if other.starts_with('-') && filter.is_none() => {
-                return Err(format!("Unsupported jq flag '{other}'. Supported: -r, -c."));
+                return Err(format!(
+                    "Unsupported jq flag '{other}'. Supported: -r, -c, -n."
+                ));
             }
             other => {
                 if filter.is_none() {
                     filter = Some(other.to_owned());
+                } else {
+                    file_args.push(other.to_owned());
                 }
             }
         }
     }
 
     let filter = filter.unwrap_or_else(|| ".".to_owned());
-    let trimmed = stdin_text.trim();
-    if trimmed.is_empty() {
+
+    if null_input {
+        let outputs = eval_jq(&filter, &Value::Null)?;
+        return format_jq_output_bounded(&outputs, raw, compact, MAX_JQ_OUTPUT_BYTES);
+    }
+
+    let mut inputs: Vec<String> = Vec::new();
+    if !file_args.is_empty() {
+        for path in &file_args {
+            let Some(ws) = find_jq_file(files, path) else {
+                return Err(format!(
+                    "jq: Could not open file {path}: No such workspace file"
+                ));
+            };
+            inputs.push(ws.content.clone());
+        }
+    } else {
+        inputs.push(stdin_text.to_owned());
+    }
+
+    let mut all_outputs = Vec::new();
+    let mut parsed_any = false;
+    for raw_input in &inputs {
+        let trimmed = raw_input.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Parse either a single JSON value or a stream of JSON values (e.g. from previous jq stage).
+        let stream = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>();
+        for item in stream {
+            let val = item.map_err(|e| format!("jq parse error: invalid JSON input ({e})"))?;
+            parsed_any = true;
+            let produced = eval_jq(&filter, &val)?;
+            check_jq_values_limit(all_outputs.len().saturating_add(produced.len()))?;
+            all_outputs.extend(produced);
+        }
+    }
+
+    if !parsed_any {
         return Err(
-            "jq received empty input (pipe JSON from btp --format json, curl, or kubectl -o json)."
+            "jq received empty input (pipe JSON from btp --format json, curl, cf service-key, or pass a workspace JSON file)."
                 .to_owned(),
         );
     }
 
-    // Parse either a single JSON value or a stream of JSON values (e.g. from previous jq stage).
-    let stream = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>();
-    let mut all_outputs = Vec::new();
-    let mut parsed_any = false;
-    for item in stream {
-        let val = item.map_err(|e| format!("jq parse error: invalid JSON input ({e})"))?;
-        parsed_any = true;
-        all_outputs.extend(eval_jq(&filter, &val)?);
-    }
-    if !parsed_any {
-        return Err("jq parse error: no valid JSON document found".to_owned());
-    }
-
-    Ok(format_jq_output(&all_outputs, raw, compact))
+    format_jq_output_bounded(&all_outputs, raw, compact, MAX_JQ_OUTPUT_BYTES)
 }

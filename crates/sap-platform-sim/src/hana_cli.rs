@@ -3,9 +3,74 @@
 
 use crate::topology::PlatformTopology;
 use sap_playground_core::{
-    SeedTable, bookshop_seed_tables, dmo_seed_tables, hana_vector_seed_table,
+    SeedTable, WorkspaceFile, bookshop_seed_tables, dmo_seed_tables, hana_vector_seed_table,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+fn strip_comment_args(raw_args: &[String]) -> Vec<String> {
+    let mut cleaned = Vec::with_capacity(raw_args.len());
+    for arg in raw_args {
+        if arg.starts_with('#') {
+            break;
+        }
+        cleaned.push(arg.clone());
+    }
+    cleaned
+}
+
+fn strip_sql_inline_comment(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut in_single = false;
+    let mut in_double = false;
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '#' && !in_single && !in_double && (i == 0 || chars[i - 1].is_whitespace()) {
+            break;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn seeded_views() -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+    vec![
+        (
+            "DMO_FLIGHT",
+            "ZI_FLIGHT_ANALYTICS",
+            "CALCULATION VIEW",
+            "/DMO/FLIGHT",
+        ),
+        ("DMO_FLIGHT", "ZI_TRAVEL_SUMMARY", "SQL VIEW", "/DMO/TRAVEL"),
+        (
+            "SIM_BOOKSHOP_HANA",
+            "CATALOGSERVICE_BOOKS",
+            "CDS VIEW ENTITY",
+            "Books",
+        ),
+        (
+            "SIM_VECTOR_ENGINE",
+            "V_SEMANTIC_DOCS",
+            "VECTOR VIEW",
+            "SAP_DOCS_VECTORS",
+        ),
+    ]
+}
 
 fn all_seed_tables() -> Vec<(&'static str, SeedTable)> {
     let mut tables = Vec::new();
@@ -42,6 +107,16 @@ fn infer_hana_type(table: &SeedTable, col: &str) -> &'static str {
 /// Executes a `hana-cli` command against the pre-seeded **SAP HANA Cloud** sandbox schemas.
 /// Returns `(exit_code, output_lines, is_json)`.
 pub fn exec_hana_cli(args: &[String], topology: &PlatformTopology) -> (i32, Vec<String>, bool) {
+    exec_hana_cli_with_files(args, &[], topology)
+}
+
+/// Executes a `hana-cli` command with access to virtual workspace `files` (for `import`/`connectViaServiceKey`).
+pub fn exec_hana_cli_with_files(
+    raw_args: &[String],
+    files: &[WorkspaceFile],
+    topology: &PlatformTopology,
+) -> (i32, Vec<String>, bool) {
+    let args = strip_comment_args(raw_args);
     let want_json = args.iter().any(|a| a == "--json" || a == "--format=json")
         || args
             .windows(2)
@@ -56,9 +131,16 @@ pub fn exec_hana_cli(args: &[String], topology: &PlatformTopology) -> (i32, Vec<
                 "Supported commands:".to_owned(),
                 "  hana-cli version".to_owned(),
                 "  hana-cli status".to_owned(),
+                "  hana-cli connect [--user <user>] [--host <host>]".to_owned(),
+                "  hana-cli connectViaServiceKey [<instance>] [<key>]".to_owned(),
+                "  hana-cli schemas [--format json]".to_owned(),
                 "  hana-cli tables [--format json]".to_owned(),
+                "  hana-cli views [--schema <schema>] [--format json]".to_owned(),
                 "  hana-cli inspectTable <name> [--format json]".to_owned(),
                 "  hana-cli querySimple \"<SELECT ...>\" [--format json]".to_owned(),
+                "  hana-cli healthCheck [--format json]".to_owned(),
+                "  hana-cli import [--table <name>] [--file <path>]".to_owned(),
+                "  hana-cli export [<table-name>] [--format json]".to_owned(),
             ],
             false,
         );
@@ -249,16 +331,322 @@ pub fn exec_hana_cli(args: &[String], topology: &PlatformTopology) -> (i32, Vec<
                     false,
                 );
             };
-            run_simple_sql(sql, want_json)
+            let cleaned_sql = strip_sql_inline_comment(sql);
+            run_simple_sql(&cleaned_sql, want_json)
+        }
+        "connect" | "c" => {
+            let region = topology
+                .active_subaccount()
+                .map(|s| s.region.as_str())
+                .unwrap_or("eu10");
+            let default_host = format!("simulated-sandbox-hana.{region}.hanacloud.ondemand.com");
+            let host = extract_flag_only(&args[1..], &["--host", "--server"])
+                .unwrap_or(default_host.as_str());
+            let port = extract_flag_only(&args[1..], &["--port"]).unwrap_or("443");
+            let user = extract_flag_only(&args[1..], &["--user", "-u"])
+                .unwrap_or(topology.target.user.as_str());
+            if want_json {
+                let doc = json!({
+                    "status": "CONNECTED",
+                    "host": host,
+                    "port": port,
+                    "user": user,
+                    "defaultSchema": "DMO_FLIGHT",
+                    "encrypt": true,
+                    "platform": "SAP Business AI Platform"
+                });
+                let pretty = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_owned());
+                return (0, pretty.lines().map(str::to_owned).collect(), true);
+            }
+            (
+                0,
+                vec![
+                    format!("Connected to SAP HANA Cloud ({host}:{port}) as '{user}' ... OK"),
+                    "  Default Schema: DMO_FLIGHT".to_owned(),
+                    "  TLS Encryption: enabled (simulated sandbox)".to_owned(),
+                ],
+                false,
+            )
+        }
+        "connectViaServiceKey" | "connectviaservicekey" | "csk" => {
+            let region = topology
+                .active_subaccount()
+                .map(|s| s.region.as_str())
+                .unwrap_or("eu10");
+            let instance = extract_arg(&args[1..], &["--instance", "-i", "--service"])
+                .unwrap_or("bookshop-hana");
+            let key_name = extract_flag_only(&args[1..], &["--key", "-k"]).unwrap_or("default-key");
+            let schema = format!("SIM_{}", instance.to_ascii_uppercase().replace('-', "_"));
+            let host = format!("simulated-sandbox-hana.{region}.hanacloud.ondemand.com");
+            let hdi_user = format!("simulated-sandbox-hdi-user-{instance}");
+            if want_json {
+                let doc = json!({
+                    "status": "CONNECTED",
+                    "method": "serviceKey",
+                    "instance": instance,
+                    "serviceKey": key_name,
+                    "host": host,
+                    "port": 443,
+                    "schema": schema,
+                    "user": hdi_user,
+                    "platform": "SAP Business AI Platform"
+                });
+                let pretty = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_owned());
+                return (0, pretty.lines().map(str::to_owned).collect(), true);
+            }
+            (
+                0,
+                vec![
+                    format!(
+                        "Connected to SAP HANA Cloud via service key '{key_name}' for instance '{instance}' ... OK"
+                    ),
+                    format!("  Host:   {host}:443"),
+                    format!("  Schema: {schema}"),
+                    format!("  User:   {hdi_user}"),
+                ],
+                false,
+            )
+        }
+        "schemas" | "schema" | "s" => {
+            let tables = all_seed_tables();
+            let mut stats: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+            for (schema, table) in &tables {
+                let entry = stats.entry((*schema).to_owned()).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += table.rows.len();
+            }
+            if let Some(space) = topology.active_space() {
+                for inst in &space.service_instances {
+                    if inst.service == "hana" || inst.service == "hana-cloud" {
+                        let schema =
+                            format!("SIM_{}", inst.name.to_ascii_uppercase().replace('-', "_"));
+                        stats.entry(schema).or_insert((0, 0));
+                    }
+                }
+            }
+            if want_json {
+                let schema_list: Vec<Value> = stats
+                    .iter()
+                    .map(|(name, (table_count, row_count))| {
+                        json!({
+                            "schemaName": name,
+                            "schemaOwner": "DBADMIN",
+                            "hasPrivileges": true,
+                            "tableCount": table_count,
+                            "rowCount": row_count
+                        })
+                    })
+                    .collect();
+                let doc = json!({ "schemas": schema_list });
+                let pretty = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_owned());
+                return (0, pretty.lines().map(str::to_owned).collect(), true);
+            }
+            let mut lines = vec![format!(
+                "{:<24} {:<12} {:<10} {}",
+                "SCHEMA_NAME", "OWNER", "TABLES", "ROWS"
+            )];
+            for (name, (table_count, row_count)) in stats {
+                lines.push(format!(
+                    "{:<24} {:<12} {:<10} {}",
+                    name, "DBADMIN", table_count, row_count
+                ));
+            }
+            (0, lines, false)
+        }
+        "views" | "v" => {
+            let schema_filter = extract_flag_only(&args[1..], &["--schema", "-s"]);
+            let views: Vec<_> = seeded_views()
+                .into_iter()
+                .filter(|(schema, _, _, _)| {
+                    schema_filter.is_none_or(|f| schema.eq_ignore_ascii_case(f))
+                })
+                .collect();
+            if want_json {
+                let list: Vec<Value> = views
+                    .iter()
+                    .map(|(schema, name, kind, base)| {
+                        json!({
+                            "schema": schema,
+                            "viewName": name,
+                            "viewType": kind,
+                            "baseTable": base,
+                            "isValid": true
+                        })
+                    })
+                    .collect();
+                let doc = json!({ "views": list });
+                let pretty = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_owned());
+                return (0, pretty.lines().map(str::to_owned).collect(), true);
+            }
+            let mut lines = vec![format!(
+                "{:<20} {:<24} {:<18} {}",
+                "SCHEMA", "VIEW_NAME", "VIEW_TYPE", "BASE_TABLE"
+            )];
+            for (schema, name, kind, base) in views {
+                lines.push(format!("{:<20} {:<24} {:<18} {}", schema, name, kind, base));
+            }
+            (0, lines, false)
+        }
+        "healthCheck" | "healthcheck" | "hc" => {
+            let tables = all_seed_tables();
+            let total_rows: usize = tables.iter().map(|(_, t)| t.rows.len()).sum();
+            let hana_count = topology
+                .active_space()
+                .map(|sp| {
+                    sp.service_instances
+                        .iter()
+                        .filter(|s| s.service == "hana" || s.service == "hana-cloud")
+                        .count()
+                })
+                .unwrap_or(0);
+            let checks = vec![
+                json!({ "name": "Database Connectivity", "status": "OK", "detail": "TLS 1.3 sandbox connection active" }),
+                json!({ "name": "Column Store Memory", "status": "OK", "detail": "2.4 GiB / 16.0 GiB allocated (15%)" }),
+                json!({ "name": "SAP HANA Cloud Vector Engine", "status": "OK", "detail": "REAL_VECTOR & COSINE_SIMILARITY ready" }),
+                json!({ "name": "Seeded Schemas & Tables", "status": "OK", "detail": format!("{} tables ({} rows) healthy", tables.len(), total_rows) }),
+                json!({ "name": "HDI Container Instances", "status": "OK", "detail": format!("{hana_count} active instance(s)") }),
+            ];
+            if want_json {
+                let doc = json!({
+                    "status": "HEALTHY",
+                    "database": "SAP HANA Cloud",
+                    "checks": checks
+                });
+                let pretty = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_owned());
+                return (0, pretty.lines().map(str::to_owned).collect(), true);
+            }
+            let mut lines = vec![
+                "SAP HANA Cloud Health Check: HEALTHY".to_owned(),
+                format!("{:<32} {:<8} {}", "CHECK", "STATUS", "DETAIL"),
+            ];
+            for c in &checks {
+                lines.push(format!(
+                    "{:<32} {:<8} {}",
+                    c["name"].as_str().unwrap_or(""),
+                    c["status"].as_str().unwrap_or(""),
+                    c["detail"].as_str().unwrap_or("")
+                ));
+            }
+            (0, lines, false)
+        }
+        "import" | "imp" => {
+            let table_name = extract_flag_only(&args[1..], &["--table", "-t"]).unwrap_or("Books");
+            let file_path = extract_flag_only(&args[1..], &["--filename", "--file"])
+                .or_else(|| extract_arg(&args[1..], &["--filename", "--file"]));
+            let (imported_rows, source_desc) = if let Some(path) = file_path {
+                let norm = path
+                    .trim_start_matches("/workspace/")
+                    .trim_start_matches("./")
+                    .to_ascii_lowercase();
+                if let Some(ws) = files.iter().find(|f| {
+                    let l = f.name.to_ascii_lowercase();
+                    l == norm || l.ends_with(&format!("/{norm}"))
+                }) {
+                    let rows = if ws.name.ends_with(".json") {
+                        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&ws.content) {
+                            arr.len()
+                        } else {
+                            1
+                        }
+                    } else {
+                        ws.content
+                            .lines()
+                            .filter(|l| !l.trim().is_empty())
+                            .count()
+                            .saturating_sub(1)
+                            .max(1)
+                    };
+                    (rows, ws.name.clone())
+                } else {
+                    (5, path.to_owned())
+                }
+            } else {
+                (5, "sandbox-dataset.csv".to_owned())
+            };
+            if want_json {
+                let doc = json!({
+                    "status": "IMPORTED",
+                    "table": table_name,
+                    "source": source_desc,
+                    "rowsImported": imported_rows,
+                    "mode": "simulated-in-memory"
+                });
+                let pretty = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_owned());
+                return (0, pretty.lines().map(str::to_owned).collect(), true);
+            }
+            (
+                0,
+                vec![format!(
+                    "Imported {imported_rows} row(s) from '{source_desc}' into SAP HANA Cloud table '{table_name}' (in-memory sandbox) ... OK"
+                )],
+                false,
+            )
+        }
+        "export" | "exp" => {
+            let table_name = extract_arg(&args[1..], &["--table", "-t"]).unwrap_or("/DMO/FLIGHT");
+            let tables = all_seed_tables();
+            let Some((schema, table)) = tables
+                .iter()
+                .find(|(_, t)| t.name.eq_ignore_ascii_case(table_name))
+            else {
+                return (
+                    1,
+                    vec![format!(
+                        "Table '{table_name}' not found in SAP HANA Cloud sandbox. Run 'hana-cli tables' to list available tables."
+                    )],
+                    false,
+                );
+            };
+            if want_json {
+                let doc = json!({
+                    "schema": schema,
+                    "tableName": table.name,
+                    "rowCount": table.rows.len(),
+                    "rows": table.rows
+                });
+                let pretty = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_owned());
+                return (0, pretty.lines().map(str::to_owned).collect(), true);
+            }
+            let mut lines = vec![table.columns.join(",")];
+            for row in &table.rows {
+                let csv_row: Vec<String> = table
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        let cell = row.get(c).map(format_cell).unwrap_or_default();
+                        if cell.contains(',') || cell.contains('"') {
+                            format!("\"{}\"", cell.replace('"', "\"\""))
+                        } else {
+                            cell
+                        }
+                    })
+                    .collect();
+                lines.push(csv_row.join(","));
+            }
+            (0, lines, false)
         }
         other => (
             1,
             vec![format!(
-                "Unsupported 'hana-cli' command '{other}'. Supported: version, status, tables, inspectTable, querySimple."
+                "Unsupported 'hana-cli' command '{other}'. Supported: version, status, connect, connectViaServiceKey, schemas, tables, views, inspectTable, querySimple, healthCheck, import, export."
             )],
             false,
         ),
     }
+}
+
+fn extract_flag_only<'a>(args: &'a [String], flags: &[&str]) -> Option<&'a str> {
+    for (idx, a) in args.iter().enumerate() {
+        for f in flags {
+            if a == f {
+                return args.get(idx + 1).map(String::as_str);
+            }
+            if let Some(rest) = a.strip_prefix(&format!("{f}=")) {
+                return Some(rest);
+            }
+        }
+    }
+    None
 }
 
 fn extract_arg<'a>(args: &'a [String], flags: &[&str]) -> Option<&'a str> {

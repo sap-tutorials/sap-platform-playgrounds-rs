@@ -476,6 +476,7 @@ dependencies = [
  "sap-playground-core",
  "serde",
  "serde_json",
+ "serde_yaml",
  "thiserror",
 ]
 

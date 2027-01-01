@@ -13,8 +13,9 @@ use crate::value::{
     dict_remove, dict_set, format_value_with_spec, set_contains, set_insert,
 };
 use sap_playground_core::{
-    ConsoleLevel, FuelMeter, HARD_MAX_HEAP_OBJECTS, NotebookChartOutput, RuntimeContext,
-    VirtualMeshHandler, WorkspaceFile, diagnostics::ConsoleBuffer,
+    ConsoleLevel, FuelMeter, HARD_MAX_HEAP_OBJECTS, MAX_WORKSPACE_SOURCE_BYTES,
+    NotebookChartOutput, RuntimeContext, VirtualMeshHandler, WorkspaceFile,
+    diagnostics::ConsoleBuffer,
 };
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -42,6 +43,8 @@ pub struct Vm<'a> {
     pub hana: Rc<RefCell<HanaDatabase>>,
     pub mesh: Option<&'a mut dyn VirtualMeshHandler>,
     pub workspace_files: BTreeMap<String, String>,
+    pub vfs_files: Rc<RefCell<BTreeMap<String, String>>>,
+    pub model_registry: BTreeMap<(String, i64), (PyValue, String)>,
     pub modules: BTreeMap<String, PyValue>,
     pub builtins: BTreeMap<String, PyValue>,
     pub exception_classes: BTreeMap<String, Rc<PyClass>>,
@@ -59,8 +62,11 @@ impl<'a> Vm<'a> {
     ) -> Self {
         let fuel = FuelMeter::new(ctx.effective_fuel());
         let mut workspace_files = BTreeMap::new();
+        let mut vfs_map = seeded_vfs_files();
         for f in files {
             workspace_files.insert(f.name.clone(), f.content.clone());
+            let norm = normalize_vfs_path(&f.name);
+            vfs_map.insert(norm, f.content.clone());
         }
 
         // Prepare os.environ with ctx.env + VCAP_SERVICES + VCAP_APPLICATION
@@ -104,6 +110,8 @@ impl<'a> Vm<'a> {
             hana: Rc::new(RefCell::new(HanaDatabase::new_seeded())),
             mesh,
             workspace_files,
+            vfs_files: Rc::new(RefCell::new(vfs_map)),
+            model_registry: BTreeMap::new(),
             modules: BTreeMap::new(),
             builtins: BTreeMap::new(),
             exception_classes: BTreeMap::new(),
@@ -129,6 +137,68 @@ impl<'a> Vm<'a> {
             )));
         }
         Ok(())
+    }
+
+    pub fn vfs_resolve_key(&self, path: &str) -> Option<String> {
+        let norm = normalize_vfs_path(path);
+        let vfs = self.vfs_files.borrow();
+        if vfs.contains_key(&norm) {
+            return Some(norm);
+        }
+        let base = norm.rsplit('/').next().unwrap_or(&norm);
+        if !base.is_empty() && vfs.contains_key(base) {
+            return Some(base.to_owned());
+        }
+        let suffix = format!("/{norm}");
+        if let Some(k) = vfs.keys().find(|k| k.ends_with(&suffix)) {
+            return Some(k.clone());
+        }
+        if !base.is_empty() {
+            let base_suffix = format!("/{base}");
+            if let Some(k) = vfs.keys().find(|k| k.ends_with(&base_suffix)) {
+                return Some(k.clone());
+            }
+        }
+        None
+    }
+
+    pub fn vfs_read(&self, path: &str) -> Option<String> {
+        let key = self.vfs_resolve_key(path)?;
+        self.vfs_files.borrow().get(&key).cloned()
+    }
+
+    pub fn vfs_write(
+        &self,
+        path: &str,
+        content: String,
+        append: bool,
+    ) -> Result<usize, PyException> {
+        let key = normalize_vfs_path(path);
+        let written = content.chars().count();
+        let mut vfs = self.vfs_files.borrow_mut();
+        let new_content = if append {
+            let existing = vfs.get(&key).cloned().unwrap_or_default();
+            format!("{existing}{content}")
+        } else {
+            content
+        };
+        let mut total_bytes: usize = vfs
+            .iter()
+            .filter(|(k, _)| k.as_str() != key.as_str())
+            .map(|(k, v)| k.len() + v.len())
+            .sum();
+        total_bytes = total_bytes.saturating_add(key.len() + new_content.len());
+        if total_bytes > MAX_WORKSPACE_SOURCE_BYTES {
+            return Err(PyException::sandbox(format!(
+                "SANDBOX_LIMIT_SIZE: virtual filesystem has {total_bytes} bytes (max {MAX_WORKSPACE_SOURCE_BYTES})"
+            )));
+        }
+        vfs.insert(key, new_content);
+        Ok(written)
+    }
+
+    pub fn vfs_open(&self, path: &str, mode: &str) -> Result<PyValue, PyException> {
+        vfs_open_file(Rc::clone(&self.vfs_files), path, mode)
     }
 
     pub fn exec_program(
@@ -466,6 +536,17 @@ impl<'a> Vm<'a> {
             let bv = self.eval_expr(b, env, globals)?;
             match bv {
                 PyValue::Class(c) => base_classes.push(c),
+                PyValue::Instance(ref inst) => {
+                    if let Some(PyValue::Class(c)) = inst.borrow().attrs.get("__origin__").cloned()
+                    {
+                        base_classes.push(c);
+                    } else {
+                        return Err(PyException::new(
+                            "TypeError",
+                            format!("Base class must be a class, got '{}'", bv.type_name()),
+                        ));
+                    }
+                }
                 _ => {
                     return Err(PyException::new(
                         "TypeError",
@@ -581,13 +662,32 @@ impl<'a> Vm<'a> {
         for (item, alias) in names {
             if item == "*" {
                 if let PyValue::Module(m) = &mod_val {
-                    let entries: Vec<(String, PyValue)> = m
-                        .borrow()
-                        .attrs
-                        .iter()
-                        .filter(|(k, _)| !k.starts_with('_'))
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
+                    let explicit_all: Option<Vec<String>> = {
+                        let mb = m.borrow();
+                        mb.attrs.get("__all__").and_then(|v| match v {
+                            PyValue::List(l) => {
+                                Some(l.borrow().iter().map(|x| x.to_str_basic()).collect())
+                            }
+                            PyValue::Tuple(t) => Some(t.iter().map(|x| x.to_str_basic()).collect()),
+                            _ => None,
+                        })
+                    };
+                    let entries: Vec<(String, PyValue)> = match explicit_all {
+                        Some(names_list) => {
+                            let mb = m.borrow();
+                            names_list
+                                .into_iter()
+                                .filter_map(|k| mb.attrs.get(&k).cloned().map(|v| (k, v)))
+                                .collect()
+                        }
+                        None => m
+                            .borrow()
+                            .attrs
+                            .iter()
+                            .filter(|(k, _)| !k.starts_with('_'))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    };
                     for (k, v) in entries {
                         self.set_var(&k, v, env, globals);
                     }
@@ -624,12 +724,16 @@ impl<'a> Vm<'a> {
         }
         let (ctx_expr, target) = &items[0];
         let mgr = self.eval_expr(ctx_expr, env, globals)?;
-        let enter_fn = self.get_attr(&mgr, "__enter__")?;
+        let enter_fn = self
+            .get_attr(&mgr, "__enter__")
+            .or_else(|_| self.get_attr(&mgr, "__aenter__"))?;
         let entered = self.call_value(enter_fn, Vec::new(), BTreeMap::new())?;
         if let Some(t) = target {
             self.assign_target(t, entered, env, globals)?;
         }
-        let exit_fn = self.get_attr(&mgr, "__exit__")?;
+        let exit_fn = self
+            .get_attr(&mgr, "__exit__")
+            .or_else(|_| self.get_attr(&mgr, "__aexit__"))?;
 
         let res = self.exec_with(&items[1..], body, env, globals);
         match res {
@@ -894,6 +998,7 @@ impl<'a> Vm<'a> {
                 let v = self.eval_expr(operand, env, globals)?;
                 eval_unary(*op, v)
             }
+            ExprKind::Await(inner) => self.eval_expr(inner, env, globals),
             ExprKind::BinOp { left, op, right } => {
                 let l = self.eval_expr(left, env, globals)?;
                 let r = self.eval_expr(right, env, globals)?;
@@ -1532,6 +1637,25 @@ impl<'a> Vm<'a> {
                     }
                     Ok(PyValue::dict(out))
                 }
+                (
+                    a @ (PyValue::Class(_) | PyValue::NativeFn(_) | PyValue::None),
+                    b @ (PyValue::Class(_) | PyValue::NativeFn(_) | PyValue::None),
+                ) => Ok(make_generic_alias(
+                    PyValue::Str("Union".to_owned()),
+                    PyValue::Tuple(vec![a, b]),
+                )),
+                (PyValue::Instance(ref inst), b) if inst.borrow().class.name == "GenericAlias" => {
+                    Ok(make_generic_alias(
+                        PyValue::Str("Union".to_owned()),
+                        PyValue::Tuple(vec![PyValue::Instance(Rc::clone(inst)), b]),
+                    ))
+                }
+                (a, PyValue::Instance(ref inst)) if inst.borrow().class.name == "GenericAlias" => {
+                    Ok(make_generic_alias(
+                        PyValue::Str("Union".to_owned()),
+                        PyValue::Tuple(vec![a, PyValue::Instance(Rc::clone(inst))]),
+                    ))
+                }
                 (a, b) => Ok(PyValue::Int(
                     a.as_int()
                         .ok_or_else(|| PyException::new("TypeError", "expected int"))?
@@ -1939,6 +2063,21 @@ impl<'a> Vm<'a> {
                 let m = self.get_attr(obj, "__getitem__")?;
                 self.call_value(m, vec![idx.clone()], BTreeMap::new())
             }
+            PyValue::Class(c) => {
+                if let Some(m) = c.lookup_attr("__class_getitem__") {
+                    self.call_value(m, vec![obj.clone(), idx.clone()], BTreeMap::new())
+                } else {
+                    Ok(make_generic_alias(obj.clone(), idx.clone()))
+                }
+            }
+            PyValue::NativeFn(nf)
+                if matches!(
+                    nf.name.as_str(),
+                    "dict" | "list" | "tuple" | "set" | "type" | "callable" | "frozenset"
+                ) =>
+            {
+                Ok(make_generic_alias(obj.clone(), idx.clone()))
+            }
             _ => Err(PyException::new(
                 "TypeError",
                 format!("'{}' object is not subscriptable", obj.type_name()),
@@ -2052,12 +2191,15 @@ impl<'a> Vm<'a> {
             PyValue::Dict(d) => Ok(d.borrow().iter().map(|(k, _)| k.clone()).collect()),
             PyValue::Str(s) => Ok(s.chars().map(|c| PyValue::Str(c.to_string())).collect()),
             PyValue::Instance(_) => {
-                let iter_fn = self.get_attr(val, "__iter__").map_err(|_| {
-                    PyException::new(
-                        "TypeError",
-                        format!("'{}' object is not iterable", val.type_name()),
-                    )
-                })?;
+                let iter_fn = self
+                    .get_attr(val, "__iter__")
+                    .or_else(|_| self.get_attr(val, "__aiter__"))
+                    .map_err(|_| {
+                        PyException::new(
+                            "TypeError",
+                            format!("'{}' object is not iterable", val.type_name()),
+                        )
+                    })?;
                 let iter_res = self.call_value(iter_fn, Vec::new(), BTreeMap::new())?;
                 match iter_res {
                     PyValue::List(l) => Ok(l.borrow().clone()),
@@ -2153,15 +2295,18 @@ impl<'a> Vm<'a> {
             format!("{}/__init__.py", name.replace('.', "/")),
             format!("./{}.py", name.replace('.', "/")),
         ];
-        let found = candidates.iter().find_map(|cand| {
-            self.workspace_files
-                .iter()
-                .find(|(k, _)| {
-                    let norm = k.trim_start_matches("./").replace('\\', "/");
-                    norm == *cand || norm.ends_with(&format!("/{cand}"))
-                })
-                .map(|(k, v)| (k.clone(), v.clone()))
-        });
+        let found = {
+            let vfs = self.vfs_files.borrow();
+            candidates.iter().find_map(|cand| {
+                let norm_cand = normalize_vfs_path(cand);
+                vfs.iter()
+                    .find(|(k, _)| {
+                        let norm = normalize_vfs_path(k);
+                        norm == norm_cand || norm.ends_with(&format!("/{norm_cand}"))
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+            })
+        };
 
         if let Some((filename, source)) = found {
             let program = parse(&source).map_err(|e| {
@@ -2264,12 +2409,23 @@ impl<'a> Vm<'a> {
         let exc = PyClass::new("Exception", vec![Rc::clone(&base_exc)]);
         let lookup = PyClass::new("LookupError", vec![Rc::clone(&exc)]);
         let arith = PyClass::new("ArithmeticError", vec![Rc::clone(&exc)]);
+        let os_err = PyClass::new("OSError", vec![Rc::clone(&exc)]);
 
         let pairs: Vec<(&str, Rc<PyClass>)> = vec![
             ("BaseException", Rc::clone(&base_exc)),
             ("Exception", Rc::clone(&exc)),
             ("LookupError", Rc::clone(&lookup)),
             ("ArithmeticError", Rc::clone(&arith)),
+            ("OSError", Rc::clone(&os_err)),
+            ("IOError", Rc::clone(&os_err)),
+            (
+                "FileNotFoundError",
+                PyClass::new("FileNotFoundError", vec![Rc::clone(&os_err)]),
+            ),
+            (
+                "PermissionError",
+                PyClass::new("PermissionError", vec![Rc::clone(&os_err)]),
+            ),
             (
                 "ValueError",
                 PyClass::new("ValueError", vec![Rc::clone(&exc)]),
@@ -2961,6 +3117,77 @@ impl<'a> Vm<'a> {
         );
 
         self.builtins.insert(
+            "object".to_owned(),
+            PyValue::Class(PyClass::new("object", Vec::new())),
+        );
+
+        self.builtins.insert(
+            "slice".to_owned(),
+            PyValue::native_fn("slice", |_, args, _| {
+                let (start, stop, step) = match args.len() {
+                    1 => (PyValue::None, args[0].clone(), PyValue::None),
+                    2 => (args[0].clone(), args[1].clone(), PyValue::None),
+                    3 => (args[0].clone(), args[1].clone(), args[2].clone()),
+                    _ => {
+                        return Err(PyException::new(
+                            "TypeError",
+                            "slice() takes 1 to 3 arguments",
+                        ));
+                    }
+                };
+                let cls = PyClass::new("slice", Vec::new());
+                let inst = PyInstance::instantiate(cls);
+                if let PyValue::Instance(i) = &inst {
+                    let mut b = i.borrow_mut();
+                    b.attrs.insert("start".to_owned(), start);
+                    b.attrs.insert("stop".to_owned(), stop);
+                    b.attrs.insert("step".to_owned(), step);
+                }
+                Ok(inst)
+            }),
+        );
+
+        self.builtins.insert(
+            "__import__".to_owned(),
+            PyValue::native_fn("__import__", |vm, args, kwargs| {
+                let name = args
+                    .first()
+                    .or_else(|| kwargs.get("name"))
+                    .map(|v| v.to_str_basic())
+                    .ok_or_else(|| {
+                        PyException::new("TypeError", "__import__() missing module name")
+                    })?;
+                let fromlist = args.get(3).or_else(|| kwargs.get("fromlist"));
+                let has_fromlist = fromlist.is_some_and(|v| v.is_truthy());
+                let full_mod = vm.import_module(&name)?;
+                if !has_fromlist
+                    && let Some(top) = name.split('.').next()
+                    && top != name
+                {
+                    vm.import_module(top)
+                } else {
+                    Ok(full_mod)
+                }
+            }),
+        );
+
+        self.builtins.insert(
+            "open".to_owned(),
+            PyValue::native_fn("open", |vm, args, kwargs| {
+                let path_val = args.first().or_else(|| kwargs.get("file")).ok_or_else(|| {
+                    PyException::new("TypeError", "open() missing required 'file'")
+                })?;
+                let path = vm.py_str(path_val)?;
+                let mode = args
+                    .get(1)
+                    .or_else(|| kwargs.get("mode"))
+                    .map(|v| v.to_str_basic())
+                    .unwrap_or_else(|| "r".to_owned());
+                vm.vfs_open(&path, &mode)
+            }),
+        );
+
+        self.builtins.insert(
             "super".to_owned(),
             PyValue::native_fn("super", |vm, args, _| {
                 let (cur_cls, self_inst) = if args.len() == 2 {
@@ -3322,6 +3549,12 @@ impl<'a> Vm<'a> {
                     Ok(PyValue::Str(format!("{pad}{s}")))
                 }
             }),
+            "encode" => {
+                PyValue::native_fn("str.encode", move |_, _, _| Ok(PyValue::Str(s.clone())))
+            }
+            "decode" => {
+                PyValue::native_fn("str.decode", move |_, _, _| Ok(PyValue::Str(s.clone())))
+            }
             _ => {
                 return Err(PyException::new(
                     "AttributeError",
@@ -4055,4 +4288,490 @@ fn default_vcap_application_json(ctx: &RuntimeContext) -> String {
         "runtime": "Cloud Foundry runtime on SAP platform"
     })
     .to_string()
+}
+
+// ==================== Virtual Filesystem & GenericAlias ====================
+
+pub(crate) fn normalize_vfs_path(path: &str) -> String {
+    let replaced = path.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop();
+        } else {
+            parts.push(seg);
+        }
+    }
+    parts.join("/")
+}
+
+fn seeded_vfs_files() -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    m.insert(
+        ".aicore-config.json".to_owned(),
+        serde_json::json!({
+            "AICORE_AUTH_URL": "https://auth.ai.sandbox.sap.internal",
+            "AICORE_CLIENT_ID": "sandbox-client-id",
+            "AICORE_CLIENT_SECRET": "sandbox-client-secret",
+            "AICORE_RESOURCE_GROUP": "default",
+            "AICORE_BASE_URL": "https://api.ai.sandbox.sap.internal/v2"
+        })
+        .to_string(),
+    );
+    m.insert(
+        ".user.ini".to_owned(),
+        "[hana]\n\
+         url = sandbox.hana.cloud.sap.internal\n\
+         port = 443\n\
+         user = DBADMIN\n\
+         passwd = sandbox-password\n\
+         schema = TITANIC\n\n\
+         [aicore]\n\
+         resource_group = default\n\
+         base_url = https://api.ai.sandbox.sap.internal/v2\n"
+            .to_owned(),
+    );
+    m.insert(
+        "docs/sap_hana_cloud_vector_engine.txt".to_owned(),
+        "SAP HANA Cloud Vector Engine stores high-dimensional embeddings in REAL_VECTOR columns \
+         and evaluates COSINE_SIMILARITY and L2DISTANCE natively inside SQL database queries via hdbcli."
+            .to_owned(),
+    );
+    m.insert(
+        "docs/sap_genai_hub_orchestration.txt".to_owned(),
+        "SAP Generative AI Hub Orchestration v2 on SAP AI Core unifies prompt templating, \
+         SAP Data Privacy Integration PII masking, content safety filtering, and RAG grounding \
+         for enterprise LLM workloads on SAP Business AI Platform."
+            .to_owned(),
+    );
+    m.insert(
+        "docs/sap_hana_ml_pal.txt".to_owned(),
+        "SAP HANA Cloud Predictive Analysis Library (PAL) exposes hana_ml UnifiedClassification, \
+         RandomDecisionTree, HybridGradientBoostingTree, Imputer, and UnifiedReport for governed \
+         enterprise AI workflows on SAP Business AI Platform."
+            .to_owned(),
+    );
+    m
+}
+
+struct VfsFileState {
+    vfs: Rc<RefCell<BTreeMap<String, String>>>,
+    key: String,
+    readable: bool,
+    writable: bool,
+    pos: usize,
+    closed: bool,
+}
+
+pub(crate) fn vfs_open_file(
+    vfs: Rc<RefCell<BTreeMap<String, String>>>,
+    path: &str,
+    mode: &str,
+) -> Result<PyValue, PyException> {
+    let base_mode = mode.replace(['t', 'b', 'U'], "");
+    let (readable, writable, truncate, append) = match base_mode.as_str() {
+        "" | "r" => (true, false, false, false),
+        "r+" => (true, true, false, false),
+        "w" => (false, true, true, false),
+        "w+" => (true, true, true, false),
+        "a" => (false, true, false, true),
+        "a+" => (true, true, false, true),
+        "x" => (false, true, true, false),
+        other => {
+            return Err(PyException::new(
+                "ValueError",
+                format!("invalid mode: '{other}'"),
+            ));
+        }
+    };
+
+    let norm = normalize_vfs_path(path);
+    let resolved_key = {
+        let map = vfs.borrow();
+        if map.contains_key(&norm) {
+            Some(norm.clone())
+        } else {
+            let base = norm.rsplit('/').next().unwrap_or(&norm);
+            if !base.is_empty() && map.contains_key(base) {
+                Some(base.to_owned())
+            } else {
+                let suffix = format!("/{norm}");
+                map.keys()
+                    .find(|k| k.ends_with(&suffix))
+                    .cloned()
+                    .or_else(|| {
+                        let base_suf = format!("/{base}");
+                        map.keys().find(|k| k.ends_with(&base_suf)).cloned()
+                    })
+            }
+        }
+    };
+
+    let key = if writable {
+        let k = if truncate {
+            norm.clone()
+        } else {
+            resolved_key.unwrap_or_else(|| norm.clone())
+        };
+        if truncate {
+            vfs.borrow_mut().insert(k.clone(), String::new());
+        } else {
+            vfs.borrow_mut().entry(k.clone()).or_default();
+        }
+        k
+    } else {
+        resolved_key.ok_or_else(|| {
+            PyException::new(
+                "FileNotFoundError",
+                format!("[Errno 2] No such file in virtual filesystem: '{path}'"),
+            )
+        })?
+    };
+
+    let initial_pos = if append {
+        vfs.borrow()
+            .get(&key)
+            .map(|s| s.chars().count())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let cls = PyClass::new("TextIOWrapper", Vec::new());
+    {
+        let mut attrs = cls.attrs.borrow_mut();
+
+        attrs.insert(
+            "read".to_owned(),
+            PyValue::native_fn("TextIOWrapper.read", |_, args, _| {
+                let Some(PyValue::Instance(inst)) = args.first() else {
+                    return Err(PyException::new("TypeError", "expected file object"));
+                };
+                let size = args
+                    .get(1)
+                    .and_then(PyValue::as_int)
+                    .filter(|&n| n >= 0)
+                    .map(|n| n as usize);
+                let drc = inst.borrow().native_data.clone().unwrap();
+                let mut g = drc.borrow_mut();
+                let st = g.downcast_mut::<VfsFileState>().unwrap();
+                if st.closed {
+                    return Err(PyException::new(
+                        "ValueError",
+                        "I/O operation on closed file.",
+                    ));
+                }
+                if !st.readable {
+                    return Err(PyException::new("OSError", "not readable"));
+                }
+                let content = st.vfs.borrow().get(&st.key).cloned().unwrap_or_default();
+                let chars: Vec<char> = content.chars().collect();
+                if st.pos >= chars.len() {
+                    return Ok(PyValue::Str(String::new()));
+                }
+                let end = size
+                    .map(|n| (st.pos + n).min(chars.len()))
+                    .unwrap_or(chars.len());
+                let slice: String = chars[st.pos..end].iter().collect();
+                st.pos = end;
+                Ok(PyValue::Str(slice))
+            }),
+        );
+
+        attrs.insert(
+            "readline".to_owned(),
+            PyValue::native_fn("TextIOWrapper.readline", |_, args, _| {
+                let Some(PyValue::Instance(inst)) = args.first() else {
+                    return Err(PyException::new("TypeError", "expected file object"));
+                };
+                let drc = inst.borrow().native_data.clone().unwrap();
+                let mut g = drc.borrow_mut();
+                let st = g.downcast_mut::<VfsFileState>().unwrap();
+                if st.closed {
+                    return Err(PyException::new(
+                        "ValueError",
+                        "I/O operation on closed file.",
+                    ));
+                }
+                if !st.readable {
+                    return Err(PyException::new("OSError", "not readable"));
+                }
+                let content = st.vfs.borrow().get(&st.key).cloned().unwrap_or_default();
+                let chars: Vec<char> = content.chars().collect();
+                if st.pos >= chars.len() {
+                    return Ok(PyValue::Str(String::new()));
+                }
+                let mut end = st.pos;
+                while end < chars.len() {
+                    let ch = chars[end];
+                    end += 1;
+                    if ch == '\n' {
+                        break;
+                    }
+                }
+                let line: String = chars[st.pos..end].iter().collect();
+                st.pos = end;
+                Ok(PyValue::Str(line))
+            }),
+        );
+
+        attrs.insert(
+            "readlines".to_owned(),
+            PyValue::native_fn("TextIOWrapper.readlines", |_, args, _| {
+                let Some(PyValue::Instance(inst)) = args.first() else {
+                    return Err(PyException::new("TypeError", "expected file object"));
+                };
+                let drc = inst.borrow().native_data.clone().unwrap();
+                let mut g = drc.borrow_mut();
+                let st = g.downcast_mut::<VfsFileState>().unwrap();
+                if st.closed {
+                    return Err(PyException::new(
+                        "ValueError",
+                        "I/O operation on closed file.",
+                    ));
+                }
+                if !st.readable {
+                    return Err(PyException::new("OSError", "not readable"));
+                }
+                let content = st.vfs.borrow().get(&st.key).cloned().unwrap_or_default();
+                let chars: Vec<char> = content.chars().collect();
+                if st.pos >= chars.len() {
+                    return Ok(PyValue::list(Vec::new()));
+                }
+                let rem: String = chars[st.pos..].iter().collect();
+                st.pos = chars.len();
+                let lines: Vec<PyValue> = rem
+                    .split_inclusive('\n')
+                    .map(|l| PyValue::Str(l.to_owned()))
+                    .collect();
+                Ok(PyValue::list(lines))
+            }),
+        );
+
+        attrs.insert(
+            "write".to_owned(),
+            PyValue::native_fn("TextIOWrapper.write", |_, args, _| {
+                let Some(PyValue::Instance(inst)) = args.first() else {
+                    return Err(PyException::new("TypeError", "expected file object"));
+                };
+                let text = args
+                    .get(1)
+                    .map(|v| v.to_str_basic())
+                    .ok_or_else(|| PyException::new("TypeError", "write() requires string"))?;
+                let drc = inst.borrow().native_data.clone().unwrap();
+                let mut g = drc.borrow_mut();
+                let st = g.downcast_mut::<VfsFileState>().unwrap();
+                if st.closed {
+                    return Err(PyException::new("ValueError", "I/O operation on closed file."));
+                }
+                if !st.writable {
+                    return Err(PyException::new("OSError", "not writable"));
+                }
+                let written = text.chars().count();
+                let mut map = st.vfs.borrow_mut();
+                let cur = map.get(&st.key).cloned().unwrap_or_default();
+                let new_content = format!("{cur}{text}");
+                let mut total_bytes: usize = map
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != st.key.as_str())
+                    .map(|(k, v)| k.len() + v.len())
+                    .sum();
+                total_bytes = total_bytes.saturating_add(st.key.len() + new_content.len());
+                if total_bytes > MAX_WORKSPACE_SOURCE_BYTES {
+                    return Err(PyException::sandbox(format!(
+                        "SANDBOX_LIMIT_SIZE: virtual filesystem has {total_bytes} bytes (max {MAX_WORKSPACE_SOURCE_BYTES})"
+                    )));
+                }
+                st.pos = new_content.chars().count();
+                map.insert(st.key.clone(), new_content);
+                Ok(PyValue::Int(written as i64))
+            }),
+        );
+
+        attrs.insert(
+            "writelines".to_owned(),
+            PyValue::native_fn("TextIOWrapper.writelines", |vm, args, _| {
+                let Some(file_obj) = args.first().cloned() else {
+                    return Err(PyException::new("TypeError", "expected file object"));
+                };
+                let lines_val = args.get(1).ok_or_else(|| {
+                    PyException::new("TypeError", "writelines() requires iterable")
+                })?;
+                let write_fn = vm.get_attr(&file_obj, "write")?;
+                for line in vm.to_iterable_vec(lines_val)? {
+                    vm.call_value(write_fn.clone(), vec![line], BTreeMap::new())?;
+                }
+                Ok(PyValue::None)
+            }),
+        );
+
+        attrs.insert(
+            "seek".to_owned(),
+            PyValue::native_fn("TextIOWrapper.seek", |_, args, _| {
+                let Some(PyValue::Instance(inst)) = args.first() else {
+                    return Err(PyException::new("TypeError", "expected file object"));
+                };
+                let pos = args.get(1).and_then(PyValue::as_int).unwrap_or(0).max(0) as usize;
+                let drc = inst.borrow().native_data.clone().unwrap();
+                let mut g = drc.borrow_mut();
+                let st = g.downcast_mut::<VfsFileState>().unwrap();
+                st.pos = pos;
+                Ok(PyValue::Int(pos as i64))
+            }),
+        );
+
+        attrs.insert(
+            "flush".to_owned(),
+            PyValue::native_fn("TextIOWrapper.flush", |_, _, _| Ok(PyValue::None)),
+        );
+
+        attrs.insert(
+            "close".to_owned(),
+            PyValue::native_fn("TextIOWrapper.close", |_, args, _| {
+                if let Some(PyValue::Instance(inst)) = args.first() {
+                    if let Some(drc) = inst.borrow().native_data.clone()
+                        && let Some(st) = drc.borrow_mut().downcast_mut::<VfsFileState>()
+                    {
+                        st.closed = true;
+                    }
+                    inst.borrow_mut()
+                        .attrs
+                        .insert("closed".to_owned(), PyValue::Bool(true));
+                }
+                Ok(PyValue::None)
+            }),
+        );
+
+        attrs.insert(
+            "__iter__".to_owned(),
+            PyValue::native_fn("TextIOWrapper.__iter__", |_, args, _| {
+                let Some(PyValue::Instance(inst)) = args.first() else {
+                    return Ok(PyValue::list(Vec::new()));
+                };
+                let drc = inst.borrow().native_data.clone().unwrap();
+                let mut g = drc.borrow_mut();
+                let st = g.downcast_mut::<VfsFileState>().unwrap();
+                if st.closed {
+                    return Err(PyException::new(
+                        "ValueError",
+                        "I/O operation on closed file.",
+                    ));
+                }
+                let content = st.vfs.borrow().get(&st.key).cloned().unwrap_or_default();
+                let chars: Vec<char> = content.chars().collect();
+                if st.pos >= chars.len() {
+                    return Ok(PyValue::list(Vec::new()));
+                }
+                let rem: String = chars[st.pos..].iter().collect();
+                st.pos = chars.len();
+                let lines: Vec<PyValue> = rem
+                    .split_inclusive('\n')
+                    .map(|l| PyValue::Str(l.to_owned()))
+                    .collect();
+                Ok(PyValue::list(lines))
+            }),
+        );
+
+        attrs.insert(
+            "__enter__".to_owned(),
+            PyValue::native_fn("TextIOWrapper.__enter__", |_, args, _| {
+                Ok(args.into_iter().next().unwrap_or(PyValue::None))
+            }),
+        );
+
+        attrs.insert(
+            "__exit__".to_owned(),
+            PyValue::native_fn("TextIOWrapper.__exit__", |_, args, _| {
+                if let Some(PyValue::Instance(inst)) = args.first() {
+                    if let Some(drc) = inst.borrow().native_data.clone()
+                        && let Some(st) = drc.borrow_mut().downcast_mut::<VfsFileState>()
+                    {
+                        st.closed = true;
+                    }
+                    inst.borrow_mut()
+                        .attrs
+                        .insert("closed".to_owned(), PyValue::Bool(true));
+                }
+                Ok(PyValue::Bool(false))
+            }),
+        );
+    }
+
+    let name_py = PyValue::Str(key.clone());
+    let mode_py = PyValue::Str(mode.to_owned());
+    let inst = PyInstance::with_native(
+        cls,
+        Rc::new(RefCell::new(VfsFileState {
+            vfs,
+            key,
+            readable,
+            writable,
+            pos: initial_pos,
+            closed: false,
+        })),
+    );
+    if let PyValue::Instance(i) = &inst {
+        let mut b = i.borrow_mut();
+        b.attrs.insert("name".to_owned(), name_py);
+        b.attrs.insert("mode".to_owned(), mode_py);
+        b.attrs.insert("closed".to_owned(), PyValue::Bool(false));
+    }
+    Ok(inst)
+}
+
+pub(crate) fn make_generic_alias(origin: PyValue, arg: PyValue) -> PyValue {
+    let args_tuple = match arg {
+        PyValue::Tuple(t) => PyValue::Tuple(t),
+        other => PyValue::Tuple(vec![other]),
+    };
+    let origin_label = match &origin {
+        PyValue::Class(c) => c.name.clone(),
+        PyValue::NativeFn(nf) => nf.name.clone(),
+        PyValue::Str(s) => s.clone(),
+        other => other.to_str_basic(),
+    };
+    let args_rendered = match &args_tuple {
+        PyValue::Tuple(items) => items
+            .iter()
+            .map(|a| match a {
+                PyValue::Class(c) => c.name.clone(),
+                PyValue::NativeFn(nf) => nf.name.clone(),
+                other => other.to_repr_basic(),
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => String::new(),
+    };
+    let repr_str = format!("{origin_label}[{args_rendered}]");
+
+    let cls = PyClass::new("GenericAlias", Vec::new());
+    {
+        let mut attrs = cls.attrs.borrow_mut();
+        attrs.insert(
+            "__getitem__".to_owned(),
+            PyValue::native_fn("GenericAlias.__getitem__", |_, args, _| {
+                let origin = args.first().cloned().unwrap_or(PyValue::None);
+                let idx = args.get(1).cloned().unwrap_or(PyValue::None);
+                Ok(make_generic_alias(origin, idx))
+            }),
+        );
+        attrs.insert(
+            "__str__".to_owned(),
+            PyValue::native_fn("GenericAlias.__str__", move |_, _, _| {
+                Ok(PyValue::Str(repr_str.clone()))
+            }),
+        );
+        let str_fn = attrs.get("__str__").cloned().unwrap();
+        attrs.insert("__repr__".to_owned(), str_fn);
+    }
+    let inst = PyInstance::instantiate(cls);
+    if let PyValue::Instance(i) = &inst {
+        let mut b = i.borrow_mut();
+        b.attrs.insert("__origin__".to_owned(), origin);
+        b.attrs.insert("__args__".to_owned(), args_tuple);
+    }
+    inst
 }

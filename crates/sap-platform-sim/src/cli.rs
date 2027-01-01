@@ -2,25 +2,37 @@
 //! builtin CLI parser & stateful session executor mutating the live in-memory
 //! **SAP Business AI Platform** topology and Advanced Event Mesh broker.
 
-use crate::cis_api::{exec_curl_cli, subaccount_to_cis_json};
+use crate::cis_api::{directory_to_cis_json, exec_curl_cli, subaccount_to_cis_json};
 use crate::destinations::merge_workspace_destinations;
 use crate::event_broker::{EventBroker, exec_aem_cli};
-use crate::hana_cli::exec_hana_cli;
-use crate::jq::run_jq_cli;
+use crate::hana_cli::exec_hana_cli_with_files;
+use crate::jq::run_jq_cli_with_files;
 use crate::kyma::exec_kubectl_cli;
 use crate::mta::{MtaDocument, MtaGraph, parse_and_analyze_mta, simulate_mta_deploy};
 use crate::topology::{
-    AuditLogEntry, CfApp, CfOrg, CfRoute, CfServiceBinding, CfServiceInstance, CfSpace,
-    Entitlement, PlatformTopology, Subaccount, default_topology, service_display_name,
+    AuditLogEntry, CfApp, CfOrg, CfRoute, CfServiceBinding, CfServiceInstance, CfServiceKey,
+    CfSpace, Directory, Entitlement, PlatformTopology, Subaccount, default_topology,
+    deterministic_uuid, service_display_name,
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use regex::RegexBuilder;
 use sap_playground_core::diagnostics::ConsoleBuffer;
 use sap_playground_core::{
-    CloudEvent, ConsoleLevel, DiagnosticSeverity, PlaygroundDiagnostic, QuickFix, RuntimeContext,
-    TextEdit, WorkspaceFile, validate_workspace,
+    CloudEvent, ConsoleLevel, DiagnosticSeverity, MAX_WORKSPACE_FILES, MAX_WORKSPACE_SOURCE_BYTES,
+    PlaygroundDiagnostic, QuickFix, RuntimeContext, TextEdit, WorkspaceFile, validate_workspace,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+/// Maximum number of past commands replayed from `history` in [`run_cli_session`].
+pub const MAX_CLI_HISTORY_REPLAY: usize = 250;
+
+/// Maximum total command executions (including chains, pipelines, and `$(...)`) per CLI session.
+pub const MAX_CLI_STEPS: usize = 500;
+
+/// Maximum nesting depth for `$(...)` command substitutions.
+const MAX_CMD_SUBST_DEPTH: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,13 +78,16 @@ pub struct CliSessionResult {
     pub audit_log: Vec<AuditLogEntry>,
 }
 
-/// Stateful interactive terminal session holding one live [`PlatformTopology`] and [`EventBroker`].
+/// Stateful interactive terminal session holding one live [`PlatformTopology`],
+/// [`EventBroker`], virtual workspace files, and persisted shell variables.
 #[derive(Debug, Clone)]
 pub struct PlatformCliSession {
     pub cwd: String,
     pub topology: PlatformTopology,
     pub broker: EventBroker,
     pub files: Vec<WorkspaceFile>,
+    pub vars: BTreeMap<String, String>,
+    pub steps_executed: usize,
     pub mta_doc: Option<MtaDocument>,
     pub mta_graph: Option<MtaGraph>,
     pub diagnostics: Vec<PlaygroundDiagnostic>,
@@ -106,6 +121,8 @@ impl PlatformCliSession {
             topology,
             broker: EventBroker::default(),
             files: files.to_vec(),
+            vars: BTreeMap::new(),
+            steps_executed: 0,
             mta_doc,
             mta_graph,
             diagnostics,
@@ -125,7 +142,8 @@ impl PlatformCliSession {
         format!("{user}@{sub}:{}$", self.cwd)
     }
 
-    /// Executes a single command line (supporting `&&` chaining and `|` pipelines) against this session.
+    /// Executes a single command line (supporting `&&` chaining, `|` pipelines, redirection,
+    /// shell variables, and `$(...)` command substitution) against this session.
     pub fn exec(&mut self, command: &str) -> (bool, Vec<CliOutputLine>) {
         let trimmed = command.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -136,7 +154,7 @@ impl PlatformCliSession {
         }
 
         let mut console = ConsoleBuffer::default();
-        let mut out_lines = vec![CliOutputLine::new("cmd", format!("$ {trimmed}"))];
+        let mut out_lines = Vec::new();
         let mut overall_ok = true;
 
         for raw_line in trimmed.lines() {
@@ -148,17 +166,20 @@ impl PlatformCliSession {
                 out_lines.clear();
                 continue;
             }
-            let outcome = execute_line_with_chains(
-                line,
-                1,
-                &self.files,
-                &mut self.topology,
-                &mut self.broker,
-                self.mta_doc.as_ref(),
-                &self.cwd,
-                &mut console,
-                &mut self.diagnostics,
-            );
+            let outcome = {
+                let mut shell_ctx = ShellCtx {
+                    files: &mut self.files,
+                    vars: &mut self.vars,
+                    steps_executed: &mut self.steps_executed,
+                    topology: &mut self.topology,
+                    broker: &mut self.broker,
+                    mta_doc: self.mta_doc.as_ref(),
+                    cwd: &self.cwd,
+                    console: &mut console,
+                    diagnostics: &mut self.diagnostics,
+                };
+                execute_line_with_chains(line, 1, &mut shell_ctx, 0)
+            };
             if outcome.cleared {
                 out_lines.clear();
                 continue;
@@ -210,8 +231,9 @@ impl PlatformCliSession {
     }
 }
 
-/// Stateless replay wrapper: replays `history`, executes optional `command`, and computes
-/// optional Tab `complete_prefix` completions against one live [`PlatformCliSession`].
+/// Stateless replay wrapper: validates `files`, replays up to [`MAX_CLI_HISTORY_REPLAY`]
+/// commands from `history`, executes optional `command`, and computes optional Tab
+/// `complete_prefix` completions against one live [`PlatformCliSession`].
 pub fn run_cli_session(
     files: &[WorkspaceFile],
     history: &[String],
@@ -219,9 +241,22 @@ pub fn run_cli_session(
     complete_prefix: Option<&str>,
     ctx: &RuntimeContext,
 ) -> CliSessionResult {
+    if let Err(err) = validate_workspace(files) {
+        let session = PlatformCliSession::new(&[], ctx);
+        return session.snapshot(
+            false,
+            vec![CliOutputLine::new("error", err.to_string())],
+            Vec::new(),
+        );
+    }
+
     let mut session = PlatformCliSession::new(files, ctx);
-    for past_cmd in history {
+    let replay_start = history.len().saturating_sub(MAX_CLI_HISTORY_REPLAY);
+    for past_cmd in &history[replay_start..] {
         let _ = session.exec(past_cmd);
+        if session.steps_executed >= MAX_CLI_STEPS {
+            break;
+        }
     }
 
     let (ok, lines) = match command {
@@ -274,8 +309,9 @@ pub fn complete_command(
     topology: &PlatformTopology,
 ) -> Vec<String> {
     let top_level = [
-        "aem", "btp", "cat", "cf", "clear", "curl", "echo", "env", "hana-cli", "help", "jq",
-        "kubectl", "ls", "mbt", "pwd",
+        "aem", "btp", "cat", "cf", "clear", "curl", "cut", "echo", "env", "export", "grep",
+        "hana-cli", "head", "help", "jq", "jwt", "kubectl", "ls", "mbt", "pwd", "sed", "tail",
+        "tr", "wc",
     ];
 
     // If completing after a pipe `|` or chain `&&`, complete the rightmost segment and re-attach prefix.
@@ -428,24 +464,44 @@ fn complete_btp_tokens(
             "--format".to_owned(),
             "assign".to_owned(),
             "create".to_owned(),
+            "delete".to_owned(),
+            "enable".to_owned(),
             "get".to_owned(),
             "list".to_owned(),
             "login".to_owned(),
             "target".to_owned(),
         ],
         ["get"] => vec![
+            "accounts/directory".to_owned(),
             "accounts/global-account".to_owned(),
             "accounts/subaccount".to_owned(),
         ],
         ["list"] => vec![
+            "accounts/available-region".to_owned(),
+            "accounts/directory".to_owned(),
             "accounts/entitlement".to_owned(),
+            "accounts/environment-instance".to_owned(),
             "accounts/subaccount".to_owned(),
+            "accounts/subscription".to_owned(),
+            "security/role".to_owned(),
+            "security/role-collection".to_owned(),
+            "security/trust".to_owned(),
+            "security/user".to_owned(),
+            "services/binding".to_owned(),
             "services/instance".to_owned(),
+            "services/offering".to_owned(),
+            "services/plan".to_owned(),
         ],
         ["create"] => vec![
+            "accounts/directory".to_owned(),
             "accounts/subaccount".to_owned(),
             "services/instance".to_owned(),
         ],
+        ["delete"] => vec![
+            "accounts/directory".to_owned(),
+            "accounts/subaccount".to_owned(),
+        ],
+        ["enable"] => vec!["autocomplete".to_owned()],
         ["assign"] => vec!["accounts/entitlement".to_owned()],
         ["target"] => vec!["--global-account".to_owned(), "--subaccount".to_owned()],
         ["login"] => vec!["--user".to_owned(), "--subdomain".to_owned()],
@@ -468,7 +524,9 @@ fn complete_cf_tokens(
             "apps".to_owned(),
             "bind-service".to_owned(),
             "create-service".to_owned(),
+            "create-service-key".to_owned(),
             "delete-service".to_owned(),
+            "delete-service-key".to_owned(),
             "deploy".to_owned(),
             "env".to_owned(),
             "login".to_owned(),
@@ -476,6 +534,8 @@ fn complete_cf_tokens(
             "push".to_owned(),
             "restart".to_owned(),
             "routes".to_owned(),
+            "service-key".to_owned(),
+            "service-keys".to_owned(),
             "services".to_owned(),
             "target".to_owned(),
             "unbind-service".to_owned(),
@@ -502,7 +562,8 @@ fn complete_cf_tokens(
 
     match sub {
         "env" | "logs" | "restart" | "push" => app_names(),
-        "delete-service" | "ds" => svc_names(),
+        "delete-service" | "ds" | "create-service-key" | "csk" | "service-key" | "sk"
+        | "service-keys" | "sks" | "delete-service-key" | "dsk" => svc_names(),
         "bind-service" | "bs" | "unbind-service" | "us" => {
             if prev_tokens.len() == 2 {
                 app_names()
@@ -590,14 +651,23 @@ fn complete_kubectl_tokens(
 fn complete_hana_tokens(prev_tokens: &[String]) -> Vec<String> {
     if prev_tokens.len() == 1 {
         return vec![
+            "connect".to_owned(),
+            "connectViaServiceKey".to_owned(),
+            "export".to_owned(),
+            "healthCheck".to_owned(),
+            "import".to_owned(),
             "inspectTable".to_owned(),
             "querySimple".to_owned(),
+            "schemas".to_owned(),
             "status".to_owned(),
             "tables".to_owned(),
             "version".to_owned(),
+            "views".to_owned(),
         ];
     }
-    if prev_tokens[1].eq_ignore_ascii_case("inspectTable") {
+    if prev_tokens[1].eq_ignore_ascii_case("inspectTable")
+        || prev_tokens[1].eq_ignore_ascii_case("export")
+    {
         return vec![
             "/DMO/CARRIER".to_owned(),
             "/DMO/FLIGHT".to_owned(),
@@ -718,7 +788,60 @@ pub fn split_shell_args(line: &str) -> Vec<String> {
     args
 }
 
-/// Splits a command line on unquoted `&&` operators (ignoring trailing `#` comments).
+/// Given `chars[open_paren_idx] == '('` (from a `$(` command substitution), returns the
+/// index of the matching closing `')'`, respecting nested `$(...)`, quotes, and escapes.
+fn find_matching_cmd_subst_end(chars: &[char], open_paren_idx: usize) -> Option<usize> {
+    let mut i = open_paren_idx + 1;
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+        } else if in_double
+            && ch == '$'
+            && chars.get(i + 1) == Some(&'(')
+            && let Some(nested_end) = find_matching_cmd_subst_end(chars, i + 1)
+        {
+            i = nested_end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Splits a command line on unquoted `&&` operators (ignoring trailing `#` comments and `$(...)`).
 fn split_shell_chain(line: &str) -> Vec<String> {
     let mut segments = Vec::new();
     let mut current = String::new();
@@ -754,6 +877,17 @@ fn split_shell_chain(line: &str) -> Vec<String> {
             i += 1;
             continue;
         }
+        if !in_single
+            && ch == '$'
+            && chars.get(i + 1) == Some(&'(')
+            && let Some(end_idx) = find_matching_cmd_subst_end(&chars, i + 1)
+        {
+            for c in &chars[i..=end_idx] {
+                current.push(*c);
+            }
+            i = end_idx + 1;
+            continue;
+        }
         if ch == '#' && !in_single && !in_double && (i == 0 || chars[i - 1].is_whitespace()) {
             break;
         }
@@ -777,7 +911,7 @@ fn split_shell_chain(line: &str) -> Vec<String> {
     segments
 }
 
-/// Splits a single chain segment on unquoted `|` pipeline operators.
+/// Splits a single chain segment on unquoted `|` pipeline operators (respecting `$(...)`).
 fn split_shell_pipeline(segment: &str) -> Vec<String> {
     let mut stages = Vec::new();
     let mut current = String::new();
@@ -813,6 +947,20 @@ fn split_shell_pipeline(segment: &str) -> Vec<String> {
             i += 1;
             continue;
         }
+        if !in_single
+            && ch == '$'
+            && chars.get(i + 1) == Some(&'(')
+            && let Some(end_idx) = find_matching_cmd_subst_end(&chars, i + 1)
+        {
+            for c in &chars[i..=end_idx] {
+                current.push(*c);
+            }
+            i = end_idx + 1;
+            continue;
+        }
+        if ch == '#' && !in_single && !in_double && (i == 0 || chars[i - 1].is_whitespace()) {
+            break;
+        }
         if ch == '|' && !in_single && !in_double && chars.get(i + 1) != Some(&'|') {
             let trimmed = current.trim().to_owned();
             if !trimmed.is_empty() {
@@ -833,6 +981,461 @@ fn split_shell_pipeline(segment: &str) -> Vec<String> {
     stages
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectMode {
+    Truncate,
+    Append,
+}
+
+#[derive(Debug, Clone)]
+struct Redirection {
+    raw_path: String,
+    mode: RedirectMode,
+}
+
+/// Strips `2>/dev/null`, `2> /dev/null`, `2>&1` and extracts optional stdout redirection
+/// (`> file` / `>> file`), respecting quotes and `$(...)`.
+fn extract_stage_redirection(stage: &str) -> Result<(String, Option<Redirection>), String> {
+    let chars: Vec<char> = stage.chars().collect();
+    let mut cleaned = String::with_capacity(stage.len());
+    let mut redir: Option<Redirection> = None;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            cleaned.push(ch);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            cleaned.push(ch);
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            cleaned.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            cleaned.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single
+            && ch == '$'
+            && chars.get(i + 1) == Some(&'(')
+            && let Some(end_idx) = find_matching_cmd_subst_end(&chars, i + 1)
+        {
+            for c in &chars[i..=end_idx] {
+                cleaned.push(*c);
+            }
+            i = end_idx + 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
+                break;
+            }
+            // Strip stderr redirections: `2>/dev/null`, `2> /dev/null`, `2>&1`
+            let at_boundary = i == 0 || chars[i - 1].is_whitespace();
+            if at_boundary && ch == '2' && chars.get(i + 1) == Some(&'>') {
+                let mut j = i + 2;
+                if chars.get(j) == Some(&'>') {
+                    j += 1;
+                }
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                let (_, next_idx) = read_raw_word(&chars, j);
+                i = next_idx;
+                continue;
+            }
+            // Stdout redirection: `1>>`, `1>`, `>>`, `>` (only at token boundary so AEM
+            // wildcard topics like `sap/s4/>` are preserved verbatim!)
+            let is_fd1 = at_boundary && ch == '1' && chars.get(i + 1) == Some(&'>');
+            if is_fd1 || (at_boundary && ch == '>') {
+                let mut j = if is_fd1 { i + 2 } else { i + 1 };
+                let mode = if chars.get(j) == Some(&'>') {
+                    j += 1;
+                    RedirectMode::Append
+                } else {
+                    RedirectMode::Truncate
+                };
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                let (target, next_idx) = read_raw_word(&chars, j);
+                if target.is_empty() {
+                    return Err("Syntax error: missing filename after '>' redirection.".to_owned());
+                }
+                redir = Some(Redirection {
+                    raw_path: target,
+                    mode,
+                });
+                i = next_idx;
+                continue;
+            }
+        }
+        cleaned.push(ch);
+        i += 1;
+    }
+
+    Ok((cleaned.trim().to_owned(), redir))
+}
+
+fn read_raw_word(chars: &[char], start: usize) -> (String, usize) {
+    let mut i = start;
+    let mut word = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            word.push(ch);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            word.push(ch);
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            word.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            word.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && (ch.is_whitespace() || ch == '>' || ch == '|' || ch == '#') {
+            break;
+        }
+        word.push(ch);
+        i += 1;
+    }
+    (word, i)
+}
+
+/// Splits a stage into raw shell tokens while preserving quotes and `$(...)` intact so
+/// variable expansion & command substitution can be performed quote-aware per token.
+fn split_raw_shell_tokens(line: &str) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut has_token = false;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            has_token = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            current.push(ch);
+            escaped = true;
+            has_token = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            current.push(ch);
+            has_token = true;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            current.push(ch);
+            has_token = true;
+            i += 1;
+            continue;
+        }
+        if !in_single
+            && ch == '$'
+            && chars.get(i + 1) == Some(&'(')
+            && let Some(end_idx) = find_matching_cmd_subst_end(&chars, i + 1)
+        {
+            for c in &chars[i..=end_idx] {
+                current.push(*c);
+            }
+            has_token = true;
+            i = end_idx + 1;
+            continue;
+        }
+        if ch == '#' && !in_single && !in_double && !has_token {
+            break;
+        }
+        if ch.is_whitespace() && !in_single && !in_double {
+            if has_token {
+                tokens.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+            i += 1;
+            continue;
+        }
+        current.push(ch);
+        has_token = true;
+        i += 1;
+    }
+
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn is_valid_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn lookup_shell_var(name: &str, ctx: &ShellCtx<'_>) -> String {
+    if let Some(val) = ctx.vars.get(name) {
+        return val.clone();
+    }
+    match name {
+        "USER" => ctx.topology.target.user.clone(),
+        "PWD" => ctx.cwd.to_owned(),
+        "PLATFORM" => "SAP Business AI Platform".to_owned(),
+        "GLOBAL_ACCOUNT" => ctx.topology.global_account.id.clone(),
+        "SUBACCOUNT" => ctx.topology.target.subaccount_id.clone(),
+        "CF_ORG" => ctx.topology.target.cf_org.clone(),
+        "CF_SPACE" => ctx.topology.target.cf_space.clone(),
+        "VCAP_SERVICES" => serde_json::to_string(&ctx.topology.generate_vcap_services(None))
+            .unwrap_or_else(|_| "{}".to_owned()),
+        "VCAP_APPLICATION" => serde_json::to_string(&ctx.topology.generate_vcap_application(None))
+            .unwrap_or_else(|_| "{}".to_owned()),
+        _ => String::new(),
+    }
+}
+
+/// Expands quotes, backslash escapes, `$VAR`, `${VAR}`, and `$(...)` in one raw shell token.
+fn expand_raw_token(
+    raw: &str,
+    line_no: usize,
+    ctx: &mut ShellCtx<'_>,
+    subst_depth: usize,
+) -> Result<String, String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && !in_single {
+            if let Some(&next_ch) = chars.get(i + 1)
+                && (!in_double || matches!(next_ch, '"' | '$' | '\\' | '`'))
+            {
+                out.push(next_ch);
+                i += 2;
+                continue;
+            }
+            out.push('\\');
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '$' {
+            if chars.get(i + 1) == Some(&'(') {
+                let Some(end_idx) = find_matching_cmd_subst_end(&chars, i + 1) else {
+                    return Err("Unterminated command substitution '$('".to_owned());
+                };
+                if subst_depth >= MAX_CMD_SUBST_DEPTH {
+                    return Err(format!(
+                        "Command substitution nesting depth exceeded (max {MAX_CMD_SUBST_DEPTH})"
+                    ));
+                }
+                if *ctx.steps_executed >= MAX_CLI_STEPS {
+                    return Err(format!(
+                        "CLI step limit exceeded (max {MAX_CLI_STEPS} command executions per session)."
+                    ));
+                }
+                let inner: String = chars[i + 2..end_idx].iter().collect();
+                let inner_outcome = execute_line_with_chains(&inner, line_no, ctx, subst_depth + 1);
+                if inner_outcome.exit_code != 0 && *ctx.steps_executed >= MAX_CLI_STEPS {
+                    return Err(inner_outcome
+                        .output
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| "CLI step limit exceeded".to_owned()));
+                }
+                let captured = inner_outcome.output.join("\n");
+                out.push_str(captured.trim_end_matches(['\n', '\r']));
+                i = end_idx + 1;
+                continue;
+            }
+            if chars.get(i + 1) == Some(&'{') {
+                let mut j = i + 2;
+                let mut var_name = String::new();
+                while j < chars.len() && chars[j] != '}' {
+                    var_name.push(chars[j]);
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '}' {
+                    out.push_str(&lookup_shell_var(&var_name, ctx));
+                    i = j + 1;
+                    continue;
+                }
+            }
+            if let Some(&next_ch) = chars.get(i + 1)
+                && (next_ch.is_ascii_alphabetic() || next_ch == '_')
+            {
+                let mut j = i + 1;
+                let mut var_name = String::new();
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                    var_name.push(chars[j]);
+                    j += 1;
+                }
+                out.push_str(&lookup_shell_var(&var_name, ctx));
+                i = j;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    Ok(out)
+}
+
+fn infer_workspace_lang(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".json") {
+        Some("json".to_owned())
+    } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        Some("yaml".to_owned())
+    } else if lower.ends_with(".csv") {
+        Some("csv".to_owned())
+    } else {
+        Some("text".to_owned())
+    }
+}
+
+fn write_vfs_file(
+    files: &mut Vec<WorkspaceFile>,
+    raw_path: &str,
+    lines: &[String],
+    mode: RedirectMode,
+) -> Result<(), String> {
+    let clean_name = raw_path
+        .trim()
+        .trim_start_matches("/workspace/")
+        .trim_start_matches("./");
+    if clean_name.is_empty() {
+        return Err("Invalid redirection filename.".to_owned());
+    }
+    if clean_name == "/dev/null" {
+        return Ok(());
+    }
+
+    let addition = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    };
+
+    let norm = clean_name.to_ascii_lowercase();
+    let slash_target = format!("/{norm}");
+    let existing_idx = files.iter().position(|f| {
+        let lower = f.name.to_ascii_lowercase();
+        lower == norm || lower.ends_with(&slash_target)
+    });
+
+    let new_content = match (existing_idx, mode) {
+        (Some(idx), RedirectMode::Append) => {
+            let mut combined = files[idx].content.clone();
+            if !combined.is_empty() && !combined.ends_with('\n') && !addition.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&addition);
+            combined
+        }
+        _ => addition,
+    };
+
+    if existing_idx.is_none() && files.len() >= MAX_WORKSPACE_FILES {
+        return Err(format!(
+            "SANDBOX_LIMIT_FILES: cannot create '{clean_name}' (max {MAX_WORKSPACE_FILES} workspace files)"
+        ));
+    }
+
+    let current_total: usize = files.iter().map(|f| f.content.len()).sum();
+    let prev_len = existing_idx
+        .map(|idx| files[idx].content.len())
+        .unwrap_or(0);
+    let projected_total = current_total
+        .saturating_sub(prev_len)
+        .saturating_add(new_content.len());
+    if projected_total > MAX_WORKSPACE_SOURCE_BYTES {
+        return Err(format!(
+            "SANDBOX_LIMIT_SIZE: redirected output to '{clean_name}' exceeds workspace limit ({MAX_WORKSPACE_SOURCE_BYTES} bytes)"
+        ));
+    }
+
+    if let Some(idx) = existing_idx {
+        files[idx].content = new_content;
+    } else {
+        files.push(WorkspaceFile {
+            name: clean_name.to_owned(),
+            lang: infer_workspace_lang(clean_name),
+            content: new_content,
+        });
+    }
+    Ok(())
+}
+
+struct ShellCtx<'a> {
+    files: &'a mut Vec<WorkspaceFile>,
+    vars: &'a mut BTreeMap<String, String>,
+    steps_executed: &'a mut usize,
+    topology: &'a mut PlatformTopology,
+    broker: &'a mut EventBroker,
+    mta_doc: Option<&'a MtaDocument>,
+    cwd: &'a str,
+    console: &'a mut ConsoleBuffer,
+    diagnostics: &'a mut Vec<PlaygroundDiagnostic>,
+}
+
 struct LineExecOutcome {
     exit_code: i32,
     output: Vec<String>,
@@ -842,7 +1445,8 @@ struct LineExecOutcome {
 }
 
 /// Executes a sequence of CLI command lines (`btp`, `cf`, `mbt`, `curl`, `jq`, `kubectl`,
-/// `hana-cli`, `aem`, plus shell pipelines/chaining and builtins) against `topology`.
+/// `hana-cli`, `aem`, plus shell pipelines/chaining, variables, redirection, and builtins)
+/// against `topology`.
 pub fn execute_cli_commands(
     commands: &[String],
     files: &[WorkspaceFile],
@@ -854,6 +1458,9 @@ pub fn execute_cli_commands(
     let mut results = Vec::new();
     let mut line_no = 0usize;
     let mut broker = EventBroker::default();
+    let mut vfs_files = files.to_vec();
+    let mut vars = BTreeMap::new();
+    let mut steps_executed = 0usize;
 
     for raw_block in commands {
         for raw_line in raw_block.lines() {
@@ -862,23 +1469,26 @@ pub fn execute_cli_commands(
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            if split_shell_args(trimmed).is_empty() {
+            if split_raw_shell_tokens(trimmed).is_empty() {
                 continue;
             }
 
             console.push(ConsoleLevel::Info, format!("$ {trimmed}"));
 
-            let outcome = execute_line_with_chains(
-                trimmed,
-                line_no,
-                files,
-                topology,
-                &mut broker,
-                mta_doc,
-                "/workspace",
-                console,
-                diagnostics,
-            );
+            let outcome = {
+                let mut shell_ctx = ShellCtx {
+                    files: &mut vfs_files,
+                    vars: &mut vars,
+                    steps_executed: &mut steps_executed,
+                    topology,
+                    broker: &mut broker,
+                    mta_doc,
+                    cwd: "/workspace",
+                    console,
+                    diagnostics,
+                };
+                execute_line_with_chains(trimmed, line_no, &mut shell_ctx, 0)
+            };
             for line in &outcome.output {
                 let level = if outcome.exit_code == 0 {
                     ConsoleLevel::Info
@@ -898,17 +1508,11 @@ pub fn execute_cli_commands(
     results
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_line_with_chains(
     full_line: &str,
     line_no: usize,
-    files: &[WorkspaceFile],
-    topology: &mut PlatformTopology,
-    broker: &mut EventBroker,
-    mta_doc: Option<&MtaDocument>,
-    cwd: &str,
-    console: &mut ConsoleBuffer,
-    diagnostics: &mut Vec<PlaygroundDiagnostic>,
+    ctx: &mut ShellCtx<'_>,
+    subst_depth: usize,
 ) -> LineExecOutcome {
     let chain = split_shell_chain(full_line);
     if chain.is_empty() {
@@ -928,17 +1532,7 @@ fn execute_line_with_chains(
     let mut cleared = false;
 
     for segment in &chain {
-        let seg_outcome = execute_pipeline(
-            segment,
-            line_no,
-            files,
-            topology,
-            broker,
-            mta_doc,
-            cwd,
-            console,
-            diagnostics,
-        );
+        let seg_outcome = execute_pipeline(segment, line_no, ctx, subst_depth);
         if seg_outcome.cleared {
             combined_output.clear();
             cleared = true;
@@ -963,17 +1557,11 @@ fn execute_line_with_chains(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_pipeline(
     segment: &str,
     line_no: usize,
-    files: &[WorkspaceFile],
-    topology: &mut PlatformTopology,
-    broker: &mut EventBroker,
-    mta_doc: Option<&MtaDocument>,
-    cwd: &str,
-    console: &mut ConsoleBuffer,
-    diagnostics: &mut Vec<PlaygroundDiagnostic>,
+    ctx: &mut ShellCtx<'_>,
+    subst_depth: usize,
 ) -> LineExecOutcome {
     let stages = split_shell_pipeline(segment);
     let mut stdin_buf: Option<String> = None;
@@ -986,26 +1574,73 @@ fn execute_pipeline(
     };
 
     for stage in stages {
-        let args = split_shell_args(&stage);
-        if args.is_empty() {
+        let (clean_stage, redirection) = match extract_stage_redirection(&stage) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return LineExecOutcome {
+                    exit_code: 1,
+                    output: vec![err],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+        };
+
+        let raw_tokens = split_raw_shell_tokens(&clean_stage);
+        if raw_tokens.is_empty() {
             continue;
         }
-        let outcome = execute_single_command(
-            &stage,
-            line_no,
-            &args,
-            stdin_buf.as_deref(),
-            files,
-            topology,
-            broker,
-            mta_doc,
-            cwd,
-            console,
-            diagnostics,
-        );
+
+        let mut args = Vec::with_capacity(raw_tokens.len());
+        for raw_tok in &raw_tokens {
+            match expand_raw_token(raw_tok, line_no, ctx, subst_depth) {
+                Ok(expanded) => args.push(expanded),
+                Err(err) => {
+                    return LineExecOutcome {
+                        exit_code: 1,
+                        output: vec![err],
+                        is_json: false,
+                        is_success: false,
+                        cleared: false,
+                    };
+                }
+            }
+        }
+
+        let mut outcome =
+            execute_single_command(&clean_stage, line_no, &args, stdin_buf.as_deref(), ctx);
         if outcome.exit_code != 0 {
             return outcome;
         }
+
+        if let Some(redir) = redirection {
+            let expanded_path = match expand_raw_token(&redir.raw_path, line_no, ctx, subst_depth) {
+                Ok(p) => p,
+                Err(err) => {
+                    return LineExecOutcome {
+                        exit_code: 1,
+                        output: vec![err],
+                        is_json: false,
+                        is_success: false,
+                        cleared: false,
+                    };
+                }
+            };
+            if let Err(err) = write_vfs_file(ctx.files, &expanded_path, &outcome.output, redir.mode)
+            {
+                return LineExecOutcome {
+                    exit_code: 1,
+                    output: vec![err],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+            outcome.output.clear();
+            outcome.is_json = false;
+        }
+
         stdin_buf = Some(outcome.output.join("\n"));
         last = outcome;
     }
@@ -1013,24 +1648,91 @@ fn execute_pipeline(
     last
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_single_command(
     full_cmd: &str,
     line_no: usize,
     args: &[String],
     stdin: Option<&str>,
-    files: &[WorkspaceFile],
-    topology: &mut PlatformTopology,
-    broker: &mut EventBroker,
-    mta_doc: Option<&MtaDocument>,
-    cwd: &str,
-    console: &mut ConsoleBuffer,
-    diagnostics: &mut Vec<PlaygroundDiagnostic>,
+    ctx: &mut ShellCtx<'_>,
 ) -> LineExecOutcome {
+    if *ctx.steps_executed >= MAX_CLI_STEPS {
+        return LineExecOutcome {
+            exit_code: 1,
+            output: vec![format!(
+                "CLI step limit exceeded (max {MAX_CLI_STEPS} command executions per session)."
+            )],
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        };
+    }
+    *ctx.steps_executed += 1;
+
+    // Standalone shell variable assignment: `VAR=val`
+    if args.len() == 1
+        && let Some((name, val)) = args[0].split_once('=')
+        && is_valid_var_name(name)
+    {
+        ctx.vars.insert(name.to_owned(), val.to_owned());
+        return LineExecOutcome {
+            exit_code: 0,
+            output: Vec::new(),
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        };
+    }
+
     let mut sink = ConsoleBuffer::default();
     match args[0].as_str() {
+        "export" => {
+            if args.len() == 1 {
+                let mut lines: Vec<String> = ctx
+                    .vars
+                    .iter()
+                    .map(|(k, v)| format!("export {k}={v}"))
+                    .collect();
+                lines.sort();
+                return LineExecOutcome {
+                    exit_code: 0,
+                    output: lines,
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+            for item in &args[1..] {
+                if let Some((name, val)) = item.split_once('=') {
+                    if !is_valid_var_name(name) {
+                        return LineExecOutcome {
+                            exit_code: 1,
+                            output: vec![format!("export: '{name}': not a valid identifier")],
+                            is_json: false,
+                            is_success: false,
+                            cleared: false,
+                        };
+                    }
+                    ctx.vars.insert(name.to_owned(), val.to_owned());
+                } else if !is_valid_var_name(item) {
+                    return LineExecOutcome {
+                        exit_code: 1,
+                        output: vec![format!("export: '{item}': not a valid identifier")],
+                        is_json: false,
+                        is_success: false,
+                        cleared: false,
+                    };
+                }
+            }
+            LineExecOutcome {
+                exit_code: 0,
+                output: Vec::new(),
+                is_json: false,
+                is_success: false,
+                cleared: false,
+            }
+        }
         "btp" => {
-            let (exit_code, output, is_json) = exec_btp(&args[1..], topology);
+            let (exit_code, output, is_json) = exec_btp(&args[1..], ctx.topology);
             LineExecOutcome {
                 exit_code,
                 output,
@@ -1040,25 +1742,25 @@ fn execute_single_command(
             }
         }
         "cf" => {
-            let res = exec_cf(
+            let (res, is_json) = exec_cf(
                 full_cmd,
                 line_no,
                 &args[1..],
-                topology,
-                mta_doc,
-                console,
-                diagnostics,
+                ctx.topology,
+                ctx.mta_doc,
+                ctx.console,
+                ctx.diagnostics,
             );
             LineExecOutcome {
                 exit_code: res.exit_code,
                 output: res.output,
-                is_json: false,
-                is_success: res.exit_code == 0,
+                is_json,
+                is_success: res.exit_code == 0 && !is_json,
                 cleared: false,
             }
         }
         "mbt" => {
-            let res = exec_mbt(full_cmd, &args[1..], mta_doc, &mut sink);
+            let res = exec_mbt(full_cmd, &args[1..], ctx.mta_doc, &mut sink);
             LineExecOutcome {
                 exit_code: res.exit_code,
                 output: res.output,
@@ -1068,7 +1770,7 @@ fn execute_single_command(
             }
         }
         "curl" => {
-            let (exit_code, output, is_json) = exec_curl_cli(&args[1..], files, topology);
+            let (exit_code, output, is_json) = exec_curl_cli(&args[1..], ctx.files, ctx.topology);
             LineExecOutcome {
                 exit_code,
                 output,
@@ -1079,9 +1781,11 @@ fn execute_single_command(
         }
         "jq" => {
             let input_str = stdin.unwrap_or("");
-            match run_jq_cli(&args[1..], input_str) {
+            match run_jq_cli_with_files(&args[1..], input_str, ctx.files) {
                 Ok(lines) => {
-                    let is_raw = args[1..].iter().any(|a| a == "-r" || a == "--raw-output");
+                    let is_raw = args[1..]
+                        .iter()
+                        .any(|a| a == "-r" || a == "--raw-output" || a == "-rc" || a == "-cr");
                     LineExecOutcome {
                         exit_code: 0,
                         output: lines,
@@ -1100,7 +1804,8 @@ fn execute_single_command(
             }
         }
         "kubectl" => {
-            let (exit_code, output, is_json) = exec_kubectl_cli(&args[1..], files, topology);
+            let (exit_code, output, is_json) =
+                exec_kubectl_cli(&args[1..], ctx.files, ctx.topology);
             LineExecOutcome {
                 exit_code,
                 output,
@@ -1110,7 +1815,8 @@ fn execute_single_command(
             }
         }
         "hana-cli" => {
-            let (exit_code, output, is_json) = exec_hana_cli(&args[1..], topology);
+            let (exit_code, output, is_json) =
+                exec_hana_cli_with_files(&args[1..], ctx.files, ctx.topology);
             LineExecOutcome {
                 exit_code,
                 output,
@@ -1120,7 +1826,7 @@ fn execute_single_command(
             }
         }
         "aem" => {
-            let (exit_code, output, is_json) = exec_aem_cli(&args[1..], broker, topology);
+            let (exit_code, output, is_json) = exec_aem_cli(&args[1..], ctx.broker, ctx.topology);
             LineExecOutcome {
                 exit_code,
                 output,
@@ -1130,7 +1836,7 @@ fn execute_single_command(
             }
         }
         "ls" => {
-            let mut names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
+            let mut names: Vec<String> = ctx.files.iter().map(|f| f.name.clone()).collect();
             names.sort();
             let output = if names.is_empty() {
                 vec!["(no workspace files)".to_owned()]
@@ -1147,7 +1853,7 @@ fn execute_single_command(
         }
         "cat" => {
             if let Some(file_arg) = args.get(1) {
-                if let Some(ws) = find_ws_file(files, file_arg) {
+                if let Some(ws) = find_ws_file(ctx.files, file_arg) {
                     LineExecOutcome {
                         exit_code: 0,
                         output: ws.content.lines().map(str::to_owned).collect(),
@@ -1183,34 +1889,34 @@ fn execute_single_command(
             }
         }
         "env" => {
-            let vcap_svc = serde_json::to_string(&topology.generate_vcap_services(None))
+            let vcap_svc = serde_json::to_string(&ctx.topology.generate_vcap_services(None))
                 .unwrap_or_else(|_| "{}".to_owned());
-            let vcap_app = serde_json::to_string(&topology.generate_vcap_application(None))
+            let vcap_app = serde_json::to_string(&ctx.topology.generate_vcap_application(None))
                 .unwrap_or_else(|_| "{}".to_owned());
+            let mut lines = vec![
+                format!("USER={}", ctx.topology.target.user),
+                format!("PWD={}", ctx.cwd),
+                "PLATFORM=SAP Business AI Platform".to_owned(),
+                format!("GLOBAL_ACCOUNT={}", ctx.topology.global_account.id),
+                format!("SUBACCOUNT={}", ctx.topology.target.subaccount_id),
+                format!("CF_ORG={}", ctx.topology.target.cf_org),
+                format!("CF_SPACE={}", ctx.topology.target.cf_space),
+                format!("VCAP_SERVICES={vcap_svc}"),
+                format!("VCAP_APPLICATION={vcap_app}"),
+            ];
+            for (k, v) in ctx.vars.iter() {
+                lines.push(format!("{k}={v}"));
+            }
             LineExecOutcome {
                 exit_code: 0,
-                output: vec![
-                    format!("USER={}", topology.target.user),
-                    format!("PWD={cwd}"),
-                    "PLATFORM=SAP Business AI Platform".to_owned(),
-                    format!("GLOBAL_ACCOUNT={}", topology.global_account.id),
-                    format!("SUBACCOUNT={}", topology.target.subaccount_id),
-                    format!("CF_ORG={}", topology.target.cf_org),
-                    format!("CF_SPACE={}", topology.target.cf_space),
-                    format!("VCAP_SERVICES={vcap_svc}"),
-                    format!("VCAP_APPLICATION={vcap_app}"),
-                ],
+                output: lines,
                 is_json: false,
                 is_success: false,
                 cleared: false,
             }
         }
         "echo" => {
-            let text = args[1..]
-                .iter()
-                .map(|tok| expand_env_vars(tok, topology, cwd))
-                .collect::<Vec<_>>()
-                .join(" ");
+            let text = args[1..].join(" ");
             LineExecOutcome {
                 exit_code: 0,
                 output: vec![text],
@@ -1221,11 +1927,19 @@ fn execute_single_command(
         }
         "pwd" => LineExecOutcome {
             exit_code: 0,
-            output: vec![cwd.to_owned()],
+            output: vec![ctx.cwd.to_owned()],
             is_json: false,
             is_success: false,
             cleared: false,
         },
+        "grep" => exec_grep(&args[1..], stdin, ctx.files),
+        "sed" => exec_sed(&args[1..], stdin, ctx.files),
+        "cut" => exec_cut(&args[1..], stdin, ctx.files),
+        "head" => exec_head(&args[1..], stdin, ctx.files),
+        "tail" => exec_tail(&args[1..], stdin, ctx.files),
+        "wc" => exec_wc(&args[1..], stdin, ctx.files),
+        "jwt" => exec_jwt(&args[1..], stdin),
+        "tr" => exec_tr(&args[1..], stdin),
         "clear" => LineExecOutcome {
             exit_code: 0,
             output: Vec::new(),
@@ -1239,14 +1953,15 @@ fn execute_single_command(
                 "SAP Business AI Platform Interactive CLI Sandbox".to_owned(),
                 "Supported CLIs:".to_owned(),
                 "  btp       SAP Business AI Platform account & entitlement CLI (supports --format json)".to_owned(),
-                "  cf        Cloud Foundry runtime on SAP platform CLI (apps, services, push, deploy, env)".to_owned(),
+                "  cf        Cloud Foundry runtime on SAP platform CLI (apps, services, service-key, push, deploy, env)".to_owned(),
                 "  mbt       Multi-Target Application Build Tool (mbt build)".to_owned(),
                 "  curl      SAP Cloud Management service on SAP platform REST API emulator".to_owned(),
-                "  jq        Pure-Rust JSON filter evaluator (pipeable: cmd | jq -r '...')".to_owned(),
+                "  jq        Pure-Rust JSON filter evaluator (pipeable or file input: jq -r '...' file.json)".to_owned(),
                 "  kubectl   Kyma runtime on SAP platform CLI (get, apply -f, describe, logs, delete)".to_owned(),
-                "  hana-cli  SAP HANA Cloud CLI (version, status, tables, inspectTable, querySimple)".to_owned(),
+                "  hana-cli  SAP HANA Cloud CLI (connect, schemas, tables, views, inspectTable, querySimple, healthCheck)".to_owned(),
                 "  aem       SAP Integration Suite, advanced event mesh CLI (queues, subscribe, publish)".to_owned(),
-                "Shell builtins: ls, cat, env, echo, pwd, clear, help (supports | pipelines and && chaining)".to_owned(),
+                "Shell builtins: ls, cat, env, export, echo, pwd, grep, sed, cut, head, tail, wc, jwt, tr, clear, help".to_owned(),
+                "Supports: | pipelines, && chaining, > / >> virtual file redirection, $VAR / ${VAR}, $(...) substitution".to_owned(),
             ],
             is_json: false,
             is_success: false,
@@ -1264,14 +1979,975 @@ fn execute_single_command(
     }
 }
 
-fn expand_env_vars(token: &str, topology: &PlatformTopology, cwd: &str) -> String {
-    token
-        .replace("$USER", &topology.target.user)
-        .replace("$PWD", cwd)
-        .replace("$SUBACCOUNT", &topology.target.subaccount_id)
-        .replace("$GLOBAL_ACCOUNT", &topology.global_account.id)
-        .replace("$CF_ORG", &topology.target.cf_org)
-        .replace("$CF_SPACE", &topology.target.cf_space)
+fn read_text_input(
+    file_arg: Option<&str>,
+    stdin: Option<&str>,
+    files: &[WorkspaceFile],
+    tool_name: &str,
+) -> Result<String, String> {
+    if let Some(path) = file_arg {
+        let Some(ws) = find_ws_file(files, path) else {
+            return Err(format!("{tool_name}: {path}: No such workspace file"));
+        };
+        Ok(ws.content.clone())
+    } else {
+        Ok(stdin.unwrap_or("").to_owned())
+    }
+}
+
+fn exec_grep(args: &[String], stdin: Option<&str>, files: &[WorkspaceFile]) -> LineExecOutcome {
+    let mut ignore_case = false;
+    let mut invert = false;
+    let mut extended = false;
+    let mut fixed = false;
+    let mut line_numbers = false;
+    let mut count_only = false;
+    let mut pattern: Option<String> = None;
+    let mut file_arg: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-e" {
+            if let Some(p) = args.get(i + 1) {
+                pattern = Some(p.clone());
+                i += 2;
+                continue;
+            }
+        } else if arg.starts_with('-') && arg.len() > 1 && pattern.is_none() {
+            for flag_ch in arg[1..].chars() {
+                match flag_ch {
+                    'i' => ignore_case = true,
+                    'v' => invert = true,
+                    'E' => extended = true,
+                    'F' => fixed = true,
+                    'n' => line_numbers = true,
+                    'c' => count_only = true,
+                    _ => {}
+                }
+            }
+            i += 1;
+            continue;
+        } else if pattern.is_none() {
+            pattern = Some(arg.to_owned());
+        } else if file_arg.is_none() {
+            file_arg = Some(arg.to_owned());
+        }
+        i += 1;
+    }
+
+    let Some(pat) = pattern else {
+        return LineExecOutcome {
+            exit_code: 1,
+            output: vec!["Usage: grep [-i|-v|-E] <pattern> [file]".to_owned()],
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        };
+    };
+
+    let input = match read_text_input(file_arg.as_deref(), stdin, files, "grep") {
+        Ok(s) => s,
+        Err(err) => {
+            return LineExecOutcome {
+                exit_code: 1,
+                output: vec![err],
+                is_json: false,
+                is_success: false,
+                cleared: false,
+            };
+        }
+    };
+
+    let regex_pat = if fixed {
+        regex::escape(&pat)
+    } else {
+        pat.clone()
+    };
+    let compiled = match RegexBuilder::new(&regex_pat)
+        .case_insensitive(ignore_case)
+        .build()
+    {
+        Ok(r) => r,
+        Err(err) if extended => {
+            return LineExecOutcome {
+                exit_code: 1,
+                output: vec![format!("grep: invalid regex '{pat}': {err}")],
+                is_json: false,
+                is_success: false,
+                cleared: false,
+            };
+        }
+        Err(_) => RegexBuilder::new(&regex::escape(&pat))
+            .case_insensitive(ignore_case)
+            .build()
+            .expect("escaped regex always compiles"),
+    };
+
+    let mut matched = Vec::new();
+    for (idx, line) in input.lines().enumerate() {
+        let is_match = compiled.is_match(line);
+        if is_match != invert {
+            if line_numbers {
+                matched.push(format!("{}:{line}", idx + 1));
+            } else {
+                matched.push(line.to_owned());
+            }
+        }
+    }
+
+    if count_only {
+        return LineExecOutcome {
+            exit_code: 0,
+            output: vec![matched.len().to_string()],
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        };
+    }
+
+    let exit_code = if matched.is_empty() { 1 } else { 0 };
+    LineExecOutcome {
+        exit_code,
+        output: matched,
+        is_json: false,
+        is_success: false,
+        cleared: false,
+    }
+}
+
+enum SedOp {
+    Substitute {
+        regex: regex::Regex,
+        replacement: String,
+        global: bool,
+    },
+    DeleteRange {
+        start: usize,
+        end: usize,
+    },
+}
+
+fn parse_sed_script(script: &str) -> Result<Vec<SedOp>, String> {
+    let mut ops = Vec::new();
+    let trimmed = script.trim();
+    if trimmed.is_empty() {
+        return Ok(ops);
+    }
+
+    let mut rest = trimmed;
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches([';', ' ', '\t']);
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(after_s) = rest.strip_prefix('s') {
+            let mut chars = after_s.chars();
+            let Some(delim) = chars.next() else {
+                return Err("sed: incomplete 's' command".to_owned());
+            };
+            let body: Vec<char> = chars.collect();
+            let mut parts: Vec<String> = Vec::new();
+            let mut cur = String::new();
+            let mut idx = 0;
+            let mut esc = false;
+            while idx < body.len() {
+                let c = body[idx];
+                if esc {
+                    if c == delim {
+                        cur.push(c);
+                    } else {
+                        cur.push('\\');
+                        cur.push(c);
+                    }
+                    esc = false;
+                    idx += 1;
+                    continue;
+                }
+                if c == '\\' {
+                    esc = true;
+                    idx += 1;
+                    continue;
+                }
+                if c == delim {
+                    parts.push(std::mem::take(&mut cur));
+                    idx += 1;
+                    if parts.len() == 2 {
+                        break;
+                    }
+                    continue;
+                }
+                cur.push(c);
+                idx += 1;
+            }
+            if parts.len() < 2 {
+                return Err(format!("sed: unterminated 's' command in '{script}'"));
+            }
+            let mut flags = String::new();
+            while idx < body.len() && body[idx] != ';' {
+                flags.push(body[idx]);
+                idx += 1;
+            }
+            let remaining: String = body[idx..].iter().collect();
+            let global = flags.contains('g');
+            let case_insensitive = flags.contains('i') || flags.contains('I');
+            let regex = RegexBuilder::new(&parts[0])
+                .case_insensitive(case_insensitive)
+                .build()
+                .map_err(|e| format!("sed: invalid pattern '{}': {e}", parts[0]))?;
+            ops.push(SedOp::Substitute {
+                regex,
+                replacement: parts[1].clone(),
+                global,
+            });
+            // Advance `rest` by matching remaining slice length from end
+            let consumed = rest.len().saturating_sub(remaining.len());
+            rest = &rest[consumed..];
+        } else {
+            let cmd_end = rest.find(';').unwrap_or(rest.len());
+            let piece = rest[..cmd_end].trim();
+            if let Some(addr) = piece.strip_suffix('d') {
+                if let Some((a, b)) = addr.split_once(',') {
+                    let start = a
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| format!("sed: invalid line range '{piece}'"))?;
+                    let end = b
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| format!("sed: invalid line range '{piece}'"))?;
+                    ops.push(SedOp::DeleteRange { start, end });
+                } else {
+                    let n = addr
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| format!("sed: invalid delete command '{piece}'"))?;
+                    ops.push(SedOp::DeleteRange { start: n, end: n });
+                }
+            } else {
+                return Err(format!(
+                    "sed: unsupported command '{piece}'. Supported: s/a/b/[g], Nd, M,Nd."
+                ));
+            }
+            rest = &rest[cmd_end..];
+        }
+    }
+
+    Ok(ops)
+}
+
+fn exec_sed(args: &[String], stdin: Option<&str>, files: &[WorkspaceFile]) -> LineExecOutcome {
+    let mut scripts: Vec<String> = Vec::new();
+    let mut file_arg: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-e" => {
+                if let Some(s) = args.get(i + 1) {
+                    scripts.push(s.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "-E" | "-r" => {
+                i += 1;
+                continue;
+            }
+            other if other.starts_with('-') && scripts.is_empty() => {
+                i += 1;
+                continue;
+            }
+            other => {
+                if scripts.is_empty() {
+                    scripts.push(other.to_owned());
+                } else if file_arg.is_none() {
+                    file_arg = Some(other.to_owned());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if scripts.is_empty() {
+        return LineExecOutcome {
+            exit_code: 1,
+            output: vec!["Usage: sed 's/a/b/[g]' [file]".to_owned()],
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        };
+    }
+
+    let mut ops = Vec::new();
+    for s in &scripts {
+        match parse_sed_script(s) {
+            Ok(parsed) => ops.extend(parsed),
+            Err(err) => {
+                return LineExecOutcome {
+                    exit_code: 1,
+                    output: vec![err],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+        }
+    }
+
+    let input = match read_text_input(file_arg.as_deref(), stdin, files, "sed") {
+        Ok(s) => s,
+        Err(err) => {
+            return LineExecOutcome {
+                exit_code: 1,
+                output: vec![err],
+                is_json: false,
+                is_success: false,
+                cleared: false,
+            };
+        }
+    };
+
+    let mut out = Vec::new();
+    for (idx, line) in input.lines().enumerate() {
+        let line_no = idx + 1;
+        let mut current = line.to_owned();
+        let mut deleted = false;
+        for op in &ops {
+            match op {
+                SedOp::DeleteRange { start, end } => {
+                    if line_no >= *start && line_no <= *end {
+                        deleted = true;
+                        break;
+                    }
+                }
+                SedOp::Substitute {
+                    regex,
+                    replacement,
+                    global,
+                } => {
+                    current = if *global {
+                        regex
+                            .replace_all(&current, replacement.as_str())
+                            .into_owned()
+                    } else {
+                        regex.replace(&current, replacement.as_str()).into_owned()
+                    };
+                }
+            }
+        }
+        if !deleted {
+            out.push(current);
+        }
+    }
+
+    LineExecOutcome {
+        exit_code: 0,
+        output: out,
+        is_json: false,
+        is_success: false,
+        cleared: false,
+    }
+}
+
+fn parse_cut_ranges(spec: &str) -> Result<Vec<(usize, Option<usize>)>, String> {
+    let mut ranges = Vec::new();
+    for part in spec.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = p.split_once('-') {
+            let start = if a.is_empty() {
+                1
+            } else {
+                a.parse::<usize>()
+                    .map_err(|_| format!("cut: invalid range '{p}'"))?
+                    .max(1)
+            };
+            let end = if b.is_empty() {
+                None
+            } else {
+                Some(
+                    b.parse::<usize>()
+                        .map_err(|_| format!("cut: invalid range '{p}'"))?,
+                )
+            };
+            ranges.push((start, end));
+        } else {
+            let n = p
+                .parse::<usize>()
+                .map_err(|_| format!("cut: invalid field '{p}'"))?
+                .max(1);
+            ranges.push((n, Some(n)));
+        }
+    }
+    if ranges.is_empty() {
+        return Err("cut: field list cannot be empty".to_owned());
+    }
+    Ok(ranges)
+}
+
+fn cut_index_selected(one_based: usize, ranges: &[(usize, Option<usize>)]) -> bool {
+    ranges
+        .iter()
+        .any(|(s, e)| one_based >= *s && e.is_none_or(|end| one_based <= end))
+}
+
+fn exec_cut(args: &[String], stdin: Option<&str>, files: &[WorkspaceFile]) -> LineExecOutcome {
+    let mut delim = "\t".to_owned();
+    let mut fields_spec: Option<String> = None;
+    let mut chars_spec: Option<String> = None;
+    let mut suppress_no_delim = false;
+    let mut file_arg: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-d" {
+            if let Some(d) = args.get(i + 1) {
+                delim = d.clone();
+                i += 2;
+                continue;
+            }
+        } else if let Some(d) = a.strip_prefix("-d") {
+            delim = d.to_owned();
+        } else if a == "-f" {
+            if let Some(f) = args.get(i + 1) {
+                fields_spec = Some(f.clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(f) = a.strip_prefix("-f") {
+            fields_spec = Some(f.to_owned());
+        } else if a == "-c" {
+            if let Some(c) = args.get(i + 1) {
+                chars_spec = Some(c.clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(c) = a.strip_prefix("-c") {
+            chars_spec = Some(c.to_owned());
+        } else if a == "-s" {
+            suppress_no_delim = true;
+        } else if !a.starts_with('-') && file_arg.is_none() {
+            file_arg = Some(a.to_owned());
+        }
+        i += 1;
+    }
+
+    let input = match read_text_input(file_arg.as_deref(), stdin, files, "cut") {
+        Ok(s) => s,
+        Err(err) => {
+            return LineExecOutcome {
+                exit_code: 1,
+                output: vec![err],
+                is_json: false,
+                is_success: false,
+                cleared: false,
+            };
+        }
+    };
+
+    if let Some(ref fspec) = fields_spec {
+        let ranges = match parse_cut_ranges(fspec) {
+            Ok(r) => r,
+            Err(err) => {
+                return LineExecOutcome {
+                    exit_code: 1,
+                    output: vec![err],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+        };
+        let mut out = Vec::new();
+        for line in input.lines() {
+            if !line.contains(&delim) {
+                if !suppress_no_delim {
+                    out.push(line.to_owned());
+                }
+                continue;
+            }
+            let selected: Vec<&str> = line
+                .split(&delim)
+                .enumerate()
+                .filter(|(idx, _)| cut_index_selected(idx + 1, &ranges))
+                .map(|(_, part)| part)
+                .collect();
+            out.push(selected.join(&delim));
+        }
+        return LineExecOutcome {
+            exit_code: 0,
+            output: out,
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        };
+    }
+
+    if let Some(ref cspec) = chars_spec {
+        let ranges = match parse_cut_ranges(cspec) {
+            Ok(r) => r,
+            Err(err) => {
+                return LineExecOutcome {
+                    exit_code: 1,
+                    output: vec![err],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+        };
+        let out: Vec<String> = input
+            .lines()
+            .map(|line| {
+                line.chars()
+                    .enumerate()
+                    .filter(|(idx, _)| cut_index_selected(idx + 1, &ranges))
+                    .map(|(_, ch)| ch)
+                    .collect()
+            })
+            .collect();
+        return LineExecOutcome {
+            exit_code: 0,
+            output: out,
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        };
+    }
+
+    LineExecOutcome {
+        exit_code: 1,
+        output: vec!["Usage: cut -d<delim> -f<n> [file]".to_owned()],
+        is_json: false,
+        is_success: false,
+        cleared: false,
+    }
+}
+
+fn exec_head(args: &[String], stdin: Option<&str>, files: &[WorkspaceFile]) -> LineExecOutcome {
+    let mut count = 10usize;
+    let mut file_arg: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-n" {
+            if let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                count = n;
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = a.strip_prefix("-n")
+            && let Ok(n) = rest.parse::<usize>()
+        {
+            count = n;
+        } else if let Some(rest) = a.strip_prefix('-')
+            && let Ok(n) = rest.parse::<usize>()
+        {
+            count = n;
+        } else if !a.starts_with('-') && file_arg.is_none() {
+            file_arg = Some(a.to_owned());
+        }
+        i += 1;
+    }
+
+    let input = match read_text_input(file_arg.as_deref(), stdin, files, "head") {
+        Ok(s) => s,
+        Err(err) => {
+            return LineExecOutcome {
+                exit_code: 1,
+                output: vec![err],
+                is_json: false,
+                is_success: false,
+                cleared: false,
+            };
+        }
+    };
+
+    LineExecOutcome {
+        exit_code: 0,
+        output: input.lines().take(count).map(str::to_owned).collect(),
+        is_json: false,
+        is_success: false,
+        cleared: false,
+    }
+}
+
+fn exec_tail(args: &[String], stdin: Option<&str>, files: &[WorkspaceFile]) -> LineExecOutcome {
+    let mut count = 10usize;
+    let mut from_start: Option<usize> = None;
+    let mut file_arg: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-n" {
+            if let Some(val) = args.get(i + 1) {
+                if let Some(plus) = val.strip_prefix('+')
+                    && let Ok(n) = plus.parse::<usize>()
+                {
+                    from_start = Some(n);
+                } else if let Ok(n) = val.parse::<usize>() {
+                    count = n;
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = a.strip_prefix("-n") {
+            if let Some(plus) = rest.strip_prefix('+')
+                && let Ok(n) = plus.parse::<usize>()
+            {
+                from_start = Some(n);
+            } else if let Ok(n) = rest.parse::<usize>() {
+                count = n;
+            }
+        } else if let Some(rest) = a.strip_prefix('-')
+            && let Ok(n) = rest.parse::<usize>()
+        {
+            count = n;
+        } else if !a.starts_with('-') && file_arg.is_none() {
+            file_arg = Some(a.to_owned());
+        }
+        i += 1;
+    }
+
+    let input = match read_text_input(file_arg.as_deref(), stdin, files, "tail") {
+        Ok(s) => s,
+        Err(err) => {
+            return LineExecOutcome {
+                exit_code: 1,
+                output: vec![err],
+                is_json: false,
+                is_success: false,
+                cleared: false,
+            };
+        }
+    };
+
+    let all: Vec<&str> = input.lines().collect();
+    let out: Vec<String> = if let Some(start_line) = from_start {
+        all.into_iter()
+            .skip(start_line.saturating_sub(1))
+            .map(str::to_owned)
+            .collect()
+    } else {
+        let skip = all.len().saturating_sub(count);
+        all.into_iter().skip(skip).map(str::to_owned).collect()
+    };
+
+    LineExecOutcome {
+        exit_code: 0,
+        output: out,
+        is_json: false,
+        is_success: false,
+        cleared: false,
+    }
+}
+
+fn exec_wc(args: &[String], stdin: Option<&str>, files: &[WorkspaceFile]) -> LineExecOutcome {
+    let mut show_lines = false;
+    let mut show_words = false;
+    let mut show_bytes = false;
+    let mut file_arg: Option<String> = None;
+
+    for arg in args {
+        if arg.starts_with('-') && arg.len() > 1 {
+            for ch in arg[1..].chars() {
+                match ch {
+                    'l' => show_lines = true,
+                    'w' => show_words = true,
+                    'c' | 'm' => show_bytes = true,
+                    _ => {}
+                }
+            }
+        } else if file_arg.is_none() {
+            file_arg = Some(arg.clone());
+        }
+    }
+
+    let input = match read_text_input(file_arg.as_deref(), stdin, files, "wc") {
+        Ok(s) => s,
+        Err(err) => {
+            return LineExecOutcome {
+                exit_code: 1,
+                output: vec![err],
+                is_json: false,
+                is_success: false,
+                cleared: false,
+            };
+        }
+    };
+
+    let lines = input.lines().count();
+    let words = input.split_whitespace().count();
+    let bytes = input.len();
+
+    let text = match (show_lines, show_words, show_bytes) {
+        (true, false, false) => format!("{lines}"),
+        (false, true, false) => format!("{words}"),
+        (false, false, true) => format!("{bytes}"),
+        (false, false, false) => format!("{lines} {words} {bytes}"),
+        _ => {
+            let mut parts = Vec::new();
+            if show_lines {
+                parts.push(lines.to_string());
+            }
+            if show_words {
+                parts.push(words.to_string());
+            }
+            if show_bytes {
+                parts.push(bytes.to_string());
+            }
+            parts.join(" ")
+        }
+    };
+
+    LineExecOutcome {
+        exit_code: 0,
+        output: vec![text],
+        is_json: false,
+        is_success: false,
+        cleared: false,
+    }
+}
+
+fn exec_jwt(args: &[String], stdin: Option<&str>) -> LineExecOutcome {
+    let mut decode_header = false;
+    let mut token_arg: Option<String> = None;
+
+    for arg in args {
+        match arg.as_str() {
+            "--header" | "-H" => decode_header = true,
+            "-h" | "--help" => {
+                return LineExecOutcome {
+                    exit_code: 0,
+                    output: vec![
+                        "jwt (pure-Rust base64url JWT decoder for SAP Business AI Platform sandbox)"
+                            .to_owned(),
+                        "Usage: jwt [--header] <token>  |  echo $TOKEN | jwt".to_owned(),
+                    ],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+            other if !other.starts_with('-') && token_arg.is_none() => {
+                token_arg = Some(other.to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    let raw = token_arg
+        .or_else(|| stdin.map(str::to_owned))
+        .unwrap_or_default();
+    let cleaned = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim_start_matches("Bearer ")
+        .trim_start_matches("bearer ")
+        .trim();
+
+    if cleaned.is_empty() {
+        return LineExecOutcome {
+            exit_code: 1,
+            output: vec!["Usage: jwt <token> or echo $TOKEN | jwt".to_owned()],
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        };
+    }
+
+    let parts: Vec<&str> = cleaned.split('.').collect();
+    if parts.len() < 2 {
+        return LineExecOutcome {
+            exit_code: 1,
+            output: vec!["jwt: invalid JWT format (expected header.payload.signature)".to_owned()],
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        };
+    }
+
+    let seg = if decode_header { parts[0] } else { parts[1] };
+    let decoded_bytes = match URL_SAFE_NO_PAD.decode(seg.trim_end_matches('=')) {
+        Ok(b) => b,
+        Err(err) => {
+            return LineExecOutcome {
+                exit_code: 1,
+                output: vec![format!("jwt: base64url decode error: {err}")],
+                is_json: false,
+                is_success: false,
+                cleared: false,
+            };
+        }
+    };
+    let decoded_str = match String::from_utf8(decoded_bytes) {
+        Ok(s) => s,
+        Err(err) => {
+            return LineExecOutcome {
+                exit_code: 1,
+                output: vec![format!("jwt: invalid UTF-8 payload: {err}")],
+                is_json: false,
+                is_success: false,
+                cleared: false,
+            };
+        }
+    };
+    let parsed: Value = match serde_json::from_str(&decoded_str) {
+        Ok(v) => v,
+        Err(err) => {
+            return LineExecOutcome {
+                exit_code: 1,
+                output: vec![format!("jwt: invalid JSON payload: {err}")],
+                is_json: false,
+                is_success: false,
+                cleared: false,
+            };
+        }
+    };
+
+    LineExecOutcome {
+        exit_code: 0,
+        output: json_lines(&parsed),
+        is_json: true,
+        is_success: false,
+        cleared: false,
+    }
+}
+
+fn expand_tr_set(spec: &str) -> Vec<char> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = spec.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let rest: String = chars[i..].iter().collect();
+        if rest.starts_with("[:lower:]") {
+            out.extend('a'..='z');
+            i += "[:lower:]".len();
+            continue;
+        }
+        if rest.starts_with("[:upper:]") {
+            out.extend('A'..='Z');
+            i += "[:upper:]".len();
+            continue;
+        }
+        if rest.starts_with("[:digit:]") {
+            out.extend('0'..='9');
+            i += "[:digit:]".len();
+            continue;
+        }
+        if rest.starts_with("[:space:]") {
+            out.extend([' ', '\t', '\n', '\r']);
+            i += "[:space:]".len();
+            continue;
+        }
+        let ch = if chars[i] == '\\' && i + 1 < chars.len() {
+            i += 1;
+            match chars[i] {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                other => other,
+            }
+        } else {
+            chars[i]
+        };
+        if i + 2 < chars.len() && chars[i + 1] == '-' {
+            let end_ch = chars[i + 2];
+            if ch <= end_ch {
+                for c in ch..=end_ch {
+                    out.push(c);
+                }
+                i += 3;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn exec_tr(args: &[String], stdin: Option<&str>) -> LineExecOutcome {
+    let mut delete = false;
+    let mut squeeze = false;
+    let mut sets: Vec<String> = Vec::new();
+
+    for arg in args {
+        if arg.starts_with('-') && sets.is_empty() {
+            for ch in arg[1..].chars() {
+                match ch {
+                    'd' => delete = true,
+                    's' => squeeze = true,
+                    _ => {}
+                }
+            }
+        } else {
+            sets.push(arg.clone());
+        }
+    }
+
+    if sets.is_empty() || (!delete && !squeeze && sets.len() < 2) {
+        return LineExecOutcome {
+            exit_code: 1,
+            output: vec!["Usage: tr [-d|-s] <set1> [set2]".to_owned()],
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        };
+    }
+
+    let input = stdin.unwrap_or("");
+    let set1 = expand_tr_set(&sets[0]);
+    let set2 = sets.get(1).map(|s| expand_tr_set(s)).unwrap_or_default();
+
+    let mut transformed = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if delete {
+            if !set1.contains(&ch) {
+                transformed.push(ch);
+            }
+        } else if !set2.is_empty() {
+            if let Some(pos) = set1.iter().position(|&c| c == ch) {
+                let rep = set2.get(pos).or_else(|| set2.last()).copied().unwrap_or(ch);
+                transformed.push(rep);
+            } else {
+                transformed.push(ch);
+            }
+        } else {
+            transformed.push(ch);
+        }
+    }
+
+    let final_str = if squeeze {
+        let squeeze_set = if !set2.is_empty() { &set2 } else { &set1 };
+        let mut squeezed = String::with_capacity(transformed.len());
+        let mut prev: Option<char> = None;
+        for ch in transformed.chars() {
+            if prev == Some(ch) && squeeze_set.contains(&ch) {
+                continue;
+            }
+            squeezed.push(ch);
+            prev = Some(ch);
+        }
+        squeezed
+    } else {
+        transformed
+    };
+
+    LineExecOutcome {
+        exit_code: 0,
+        output: final_str.lines().map(str::to_owned).collect(),
+        is_json: false,
+        is_success: false,
+        cleared: false,
+    }
 }
 
 fn find_ws_file<'a>(files: &'a [WorkspaceFile], target: &str) -> Option<&'a WorkspaceFile> {
@@ -1373,6 +3049,52 @@ fn strip_btp_format_flag(args: &[String]) -> (bool, Vec<String>) {
     (want_json, cleaned)
 }
 
+fn resolve_subaccount<'a>(topology: &'a PlatformTopology, target: &str) -> Option<&'a Subaccount> {
+    topology
+        .subaccounts
+        .iter()
+        .find(|s| s.id == target || s.name == target || s.subdomain == target || s.guid() == target)
+        .or_else(|| {
+            if target.eq_ignore_ascii_case("trial") || target.eq_ignore_ascii_case("dev-sandbox") {
+                topology
+                    .subaccounts
+                    .iter()
+                    .find(|s| s.id == "dev-sandbox")
+                    .or_else(|| topology.subaccounts.first())
+            } else {
+                None
+            }
+        })
+}
+
+fn resolve_subaccount_mut<'a>(
+    topology: &'a mut PlatformTopology,
+    target: &str,
+) -> Option<&'a mut Subaccount> {
+    let idx = topology
+        .subaccounts
+        .iter()
+        .position(|s| {
+            s.id == target || s.name == target || s.subdomain == target || s.guid() == target
+        })
+        .or_else(|| {
+            if target.eq_ignore_ascii_case("trial") || target.eq_ignore_ascii_case("dev-sandbox") {
+                topology
+                    .subaccounts
+                    .iter()
+                    .position(|s| s.id == "dev-sandbox")
+                    .or(if topology.subaccounts.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    })
+            } else {
+                None
+            }
+        })?;
+    topology.subaccounts.get_mut(idx)
+}
+
 fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<String>, bool) {
     let (want_json, args) = strip_btp_format_flag(raw_args);
 
@@ -1384,14 +3106,18 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                 "Global flags: --format json | -f json".to_owned(),
                 "Supported commands:".to_owned(),
                 "  btp login [--url <url>] [--subdomain <subd>] [--user <email>]".to_owned(),
-                "  btp target [--global-account <id>] [--subaccount <id>]".to_owned(),
-                "  btp get accounts/global-account".to_owned(),
-                "  btp list accounts/subaccount".to_owned(),
+                "  btp target [--global-account <id>] [--subaccount <id|trial>]".to_owned(),
+                "  btp get accounts/global-account | accounts/subaccount | accounts/directory".to_owned(),
+                "  btp list --help | accounts/available-region | accounts/subaccount | accounts/directory".to_owned(),
+                "  btp list accounts/entitlement | accounts/environment-instance | accounts/subscription".to_owned(),
+                "  btp list security/role | security/role-collection | security/user | security/trust".to_owned(),
+                "  btp list services/offering | services/plan | services/instance | services/binding".to_owned(),
                 "  btp create accounts/subaccount --display-name <name> --region <region> --subdomain <subd>".to_owned(),
-                "  btp list accounts/entitlement [--for-subaccount <id>]".to_owned(),
+                "  btp create accounts/directory --display-name <name> [--parent <id>]".to_owned(),
+                "  btp delete accounts/directory <id-or-guid> | accounts/subaccount <id-or-guid>".to_owned(),
                 "  btp assign accounts/entitlement --to-subaccount <id> --for-service <svc> --plan <plan> --amount <n>".to_owned(),
-                "  btp list services/instance".to_owned(),
                 "  btp create services/instance --name <name> --offering-name <svc> --plan-name <plan>".to_owned(),
+                "  btp enable autocomplete".to_owned(),
             ],
             false,
         );
@@ -1406,10 +3132,7 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                 topology.target.user = user.to_owned();
             }
             if let Some(sub) = flag_value(&args[1..], &["--subdomain"])
-                && let Some(found) = topology
-                    .subaccounts
-                    .iter()
-                    .find(|s| s.subdomain == sub || s.id == sub || s.name == sub)
+                && let Some(found) = resolve_subaccount(topology, sub)
             {
                 topology.target.subaccount_id = found.id.clone();
             }
@@ -1451,11 +3174,7 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                 topology.target.global_account_id = ga.to_owned();
             }
             if let Some(sa) = flag_value(&args[1..], &["--subaccount", "-sa"]) {
-                if let Some(found) = topology
-                    .subaccounts
-                    .iter()
-                    .find(|s| s.id == sa || s.name == sa || s.subdomain == sa || s.guid() == sa)
-                {
+                if let Some(found) = resolve_subaccount(topology, sa) {
                     topology.target.subaccount_id = found.id.clone();
                 } else {
                     return (
@@ -1497,6 +3216,26 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                 false,
             )
         }
+        "enable" => {
+            let feature = args.get(1).map(String::as_str).unwrap_or("");
+            if feature == "autocomplete" {
+                return (
+                    0,
+                    vec![
+                        "Shell Tab autocompletion is already active in the SAP Business AI Platform CLI sandbox.".to_owned(),
+                        "Press Tab while typing `btp`, `cf`, `curl`, `jq`, `kubectl`, `hana-cli`, or `aem` commands to complete targets, subaccounts, apps, and workspace files.".to_owned(),
+                    ],
+                    false,
+                );
+            }
+            (
+                1,
+                vec![format!(
+                    "Unsupported 'btp enable' target '{feature}'. Supported: autocomplete."
+                )],
+                false,
+            )
+        }
         "get" => {
             let resource = args.get(1).map(String::as_str).unwrap_or("");
             match resource {
@@ -1510,6 +3249,7 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                             "commercialModel": ga.commercial_model,
                             "regionHost": ga.region_host,
                             "subaccountsCount": topology.subaccounts.len(),
+                            "directoriesCount": topology.directories.len(),
                             "entityState": "OK"
                         });
                         return (0, json_lines(&doc), true);
@@ -1522,21 +3262,20 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                             format!("Commercial Model:    {}", ga.commercial_model),
                             format!("Region Host:         {}", ga.region_host),
                             format!("Subaccounts:         {}", topology.subaccounts.len()),
+                            format!("Directories:         {}", topology.directories.len()),
                         ],
                         false,
                     )
                 }
                 "accounts/subaccount" => {
-                    let target = args
-                        .get(2)
-                        .map(String::as_str)
+                    let target = flag_value(&args[2..], &["--subaccount", "-sa"])
+                        .or_else(|| {
+                            args.get(2)
+                                .filter(|a| !a.starts_with('-'))
+                                .map(String::as_str)
+                        })
                         .unwrap_or(&topology.target.subaccount_id);
-                    let Some(sub) = topology.subaccounts.iter().find(|s| {
-                        s.id == target
-                            || s.name == target
-                            || s.subdomain == target
-                            || s.guid() == target
-                    }) else {
+                    let Some(sub) = resolve_subaccount(topology, target) else {
                         return (1, vec![format!("Subaccount '{target}' not found.")], false);
                     };
                     if want_json {
@@ -1555,18 +3294,301 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                         false,
                     )
                 }
+                "accounts/directory" => {
+                    let target =
+                        flag_value(&args[2..], &["--directory", "--id", "-d"]).or_else(|| {
+                            args.get(2)
+                                .filter(|a| !a.starts_with('-'))
+                                .map(String::as_str)
+                        });
+                    let found = match target {
+                        Some(t) => topology
+                            .directories
+                            .iter()
+                            .find(|d| d.id == t || d.name == t || d.guid() == t),
+                        None => topology.directories.first(),
+                    };
+                    let Some(dir) = found else {
+                        return (
+                            1,
+                            vec![format!(
+                                "Directory '{}' not found.",
+                                target.unwrap_or("(default)")
+                            )],
+                            false,
+                        );
+                    };
+                    if want_json {
+                        let doc = directory_to_cis_json(dir, &ga_guid, &actor);
+                        return (0, json_lines(&doc), true);
+                    }
+                    (
+                        0,
+                        vec![
+                            format!("Directory ID:    {}", dir.id),
+                            format!("GUID:            {}", dir.guid()),
+                            format!("Display Name:    {}", dir.name),
+                            format!(
+                                "Parent:          {}",
+                                dir.parent_id.as_deref().unwrap_or(&ga_guid)
+                            ),
+                            format!("Subaccounts:     {}", dir.subaccount_ids.len()),
+                        ],
+                        false,
+                    )
+                }
                 _ => (
                     1,
                     vec![format!(
-                        "Unsupported 'btp get' resource '{resource}'. Try 'btp get accounts/global-account'."
+                        "Unsupported 'btp get' resource '{resource}'. Try 'btp get accounts/global-account', 'accounts/subaccount', or 'accounts/directory'."
                     )],
                     false,
                 ),
             }
         }
         "list" => {
-            let resource = args.get(1).map(String::as_str).unwrap_or("");
+            let resource = args.get(1).map(String::as_str).unwrap_or("--help");
             match resource {
+                "" | "--help" | "-h" | "help" => (
+                    0,
+                    vec![
+                        "Supported `btp list` targets on SAP Business AI Platform:".to_owned(),
+                        "  accounts/available-region       List available regions / datacenters".to_owned(),
+                        "  accounts/directory              List directories in the global account".to_owned(),
+                        "  accounts/subaccount             List subaccounts in the global account".to_owned(),
+                        "  accounts/entitlement            List service entitlements for a subaccount".to_owned(),
+                        "  accounts/environment-instance   List Cloud Foundry & Kyma environment instances".to_owned(),
+                        "  accounts/subscription           List subscribed SaaS applications".to_owned(),
+                        "  security/role                   List security roles in the subaccount".to_owned(),
+                        "  security/role-collection        List security role collections".to_owned(),
+                        "  security/user                   List users in the subaccount".to_owned(),
+                        "  security/trust                  List trust / identity provider configurations".to_owned(),
+                        "  services/offering               List available service offerings".to_owned(),
+                        "  services/plan                   List available service plans".to_owned(),
+                        "  services/instance               List provisioned service instances".to_owned(),
+                        "  services/binding                List service bindings & keys".to_owned(),
+                    ],
+                    false,
+                ),
+                "accounts/available-region" | "accounts/available-regions" => {
+                    let datacenters = vec![
+                        json!({
+                            "region": "eu10",
+                            "name": "cf-eu10",
+                            "displayName": "Europe (Frankfurt)",
+                            "iaasProvider": "AWS",
+                            "environment": "cloudfoundry",
+                            "supportsTrial": true,
+                            "domain": "cfapps.eu10.hana.ondemand.com",
+                            "geoAccess": "GLOBAL"
+                        }),
+                        json!({
+                            "region": "us10",
+                            "name": "cf-us10",
+                            "displayName": "US East (VA)",
+                            "iaasProvider": "AWS",
+                            "environment": "cloudfoundry",
+                            "supportsTrial": true,
+                            "domain": "cfapps.us10.hana.ondemand.com",
+                            "geoAccess": "GLOBAL"
+                        }),
+                        json!({
+                            "region": "ap21",
+                            "name": "cf-ap21",
+                            "displayName": "Singapore",
+                            "iaasProvider": "AZURE",
+                            "environment": "cloudfoundry",
+                            "supportsTrial": false,
+                            "domain": "cfapps.ap21.hana.ondemand.com",
+                            "geoAccess": "GLOBAL"
+                        }),
+                        json!({
+                            "region": "eu20",
+                            "name": "cf-eu20",
+                            "displayName": "Europe (Netherlands)",
+                            "iaasProvider": "AZURE",
+                            "environment": "cloudfoundry",
+                            "supportsTrial": false,
+                            "domain": "cfapps.eu20.hana.ondemand.com",
+                            "geoAccess": "GLOBAL"
+                        }),
+                    ];
+                    if want_json {
+                        let doc = json!({
+                            "globalAccountGUID": ga_guid,
+                            "datacenters": datacenters
+                        });
+                        return (0, json_lines(&doc), true);
+                    }
+                    let mut lines = vec![format!(
+                        "{:<10} {:<12} {:<24} {:<10} {}",
+                        "REGION", "NAME", "DISPLAY NAME", "PROVIDER", "ENVIRONMENT"
+                    )];
+                    for dc in &datacenters {
+                        lines.push(format!(
+                            "{:<10} {:<12} {:<24} {:<10} {}",
+                            dc["region"].as_str().unwrap_or(""),
+                            dc["name"].as_str().unwrap_or(""),
+                            dc["displayName"].as_str().unwrap_or(""),
+                            dc["iaasProvider"].as_str().unwrap_or(""),
+                            dc["environment"].as_str().unwrap_or("")
+                        ));
+                    }
+                    (0, lines, false)
+                }
+                "accounts/directory" | "accounts/directories" => {
+                    if want_json {
+                        let items: Vec<Value> = topology
+                            .directories
+                            .iter()
+                            .map(|d| directory_to_cis_json(d, &ga_guid, &actor))
+                            .collect();
+                        let doc = json!({
+                            "globalAccountGUID": ga_guid,
+                            "directories": items
+                        });
+                        return (0, json_lines(&doc), true);
+                    }
+                    let mut lines = vec![format!(
+                        "{:<38} {:<24} {:<18} {}",
+                        "GUID", "DISPLAY NAME", "PARENT", "SUBACCOUNTS"
+                    )];
+                    for d in &topology.directories {
+                        lines.push(format!(
+                            "{:<38} {:<24} {:<18} {}",
+                            d.guid(),
+                            d.name,
+                            d.parent_id.as_deref().unwrap_or(&ga_guid),
+                            d.subaccount_ids.len()
+                        ));
+                    }
+                    (0, lines, false)
+                }
+                "accounts/environment-instance" | "accounts/environment-instances" => {
+                    let target_sa = flag_value(&args[2..], &["--subaccount", "-sa"])
+                        .unwrap_or(&topology.target.subaccount_id);
+                    let Some(sub) = resolve_subaccount(topology, target_sa) else {
+                        return (
+                            1,
+                            vec![format!("Subaccount '{target_sa}' not found.")],
+                            false,
+                        );
+                    };
+                    let mut env_instances = Vec::new();
+                    if let Some(ref org) = sub.cf_org {
+                        let env_guid = deterministic_uuid(&format!("env-cf:{}:{}", sub.id, org.id));
+                        env_instances.push(json!({
+                            "id": env_guid,
+                            "name": org.name,
+                            "environmentType": "cloudfoundry",
+                            "serviceName": "cloudfoundry",
+                            "planName": "standard",
+                            "landscapeLabel": format!("cf-{}", sub.region),
+                            "labels": format!("{{\"API Endpoint\":\"{}\",\"Org Name\":\"{}\"}}", org.api_endpoint, org.name),
+                            "dashboardUrl": org.api_endpoint,
+                            "subaccountGUID": sub.guid(),
+                            "state": "OK",
+                            "displayName": "Cloud Foundry runtime on SAP platform"
+                        }));
+                    }
+                    let kyma_guid = deterministic_uuid(&format!("env-kyma:{}", sub.id));
+                    env_instances.push(json!({
+                        "id": kyma_guid,
+                        "name": format!("kyma-{}", sub.name),
+                        "environmentType": "kyma",
+                        "serviceName": "kymaruntime",
+                        "planName": "trial",
+                        "landscapeLabel": format!("kyma-{}", sub.region),
+                        "labels": format!("{{\"KubeconfigURL\":\"https://kyma.{}.sandbox.ondemand.com/kubeconfig\",\"Namespaces\":\"{}\"}}", sub.region, sub.kyma_namespaces.len().max(1)),
+                        "dashboardUrl": format!("https://dashboard.{}.sandbox.kyma.ondemand.com", sub.region),
+                        "subaccountGUID": sub.guid(),
+                        "state": "OK",
+                        "displayName": "Kyma runtime on SAP platform"
+                    }));
+                    if want_json {
+                        let doc = json!({
+                            "subaccountGUID": sub.guid(),
+                            "environmentInstances": env_instances
+                        });
+                        return (0, json_lines(&doc), true);
+                    }
+                    let mut lines = vec![format!(
+                        "{:<38} {:<18} {:<14} {:<12} {}",
+                        "ID", "NAME", "ENVIRONMENT", "LANDSCAPE", "STATE"
+                    )];
+                    for env in &env_instances {
+                        lines.push(format!(
+                            "{:<38} {:<18} {:<14} {:<12} {}",
+                            env["id"].as_str().unwrap_or(""),
+                            env["name"].as_str().unwrap_or(""),
+                            env["environmentType"].as_str().unwrap_or(""),
+                            env["landscapeLabel"].as_str().unwrap_or(""),
+                            env["state"].as_str().unwrap_or("")
+                        ));
+                    }
+                    (0, lines, false)
+                }
+                "accounts/subscription" | "accounts/subscriptions" => {
+                    let target_sa = flag_value(&args[2..], &["--subaccount", "-sa"])
+                        .unwrap_or(&topology.target.subaccount_id);
+                    let Some(sub) = resolve_subaccount(topology, target_sa) else {
+                        return (
+                            1,
+                            vec![format!("Subaccount '{target_sa}' not found.")],
+                            false,
+                        );
+                    };
+                    let apps = vec![
+                        json!({
+                            "appName": "sapappstudio",
+                            "commercialAppName": "sapappstudio",
+                            "displayName": "SAP Business Application Studio",
+                            "planName": "standard-edition",
+                            "state": "SUBSCRIBED",
+                            "subscriptionUrl": format!("https://{}.eu10cf.applicationstudio.cloud.sap", sub.subdomain),
+                            "subaccountGUID": sub.guid()
+                        }),
+                        json!({
+                            "appName": "portal",
+                            "commercialAppName": "SAPLaunchpad",
+                            "displayName": "SAP Build Work Zone, standard edition",
+                            "planName": "standard",
+                            "state": "SUBSCRIBED",
+                            "subscriptionUrl": format!("https://{}.launchpad.cfapps.{}.hana.ondemand.com", sub.subdomain, sub.region),
+                            "subaccountGUID": sub.guid()
+                        }),
+                        json!({
+                            "appName": "ai-launchpad",
+                            "commercialAppName": "ai-launchpad",
+                            "displayName": "SAP AI Launchpad",
+                            "planName": "standard",
+                            "state": "SUBSCRIBED",
+                            "subscriptionUrl": format!("https://{}.ai-launchpad.prod.{}-aws.apps.ml.hana.ondemand.com", sub.subdomain, sub.region),
+                            "subaccountGUID": sub.guid()
+                        }),
+                    ];
+                    if want_json {
+                        let doc = json!({
+                            "subaccountGUID": sub.guid(),
+                            "applications": apps
+                        });
+                        return (0, json_lines(&doc), true);
+                    }
+                    let mut lines = vec![format!(
+                        "{:<18} {:<42} {:<18} {}",
+                        "APP NAME", "DISPLAY NAME", "PLAN", "STATE"
+                    )];
+                    for app in &apps {
+                        lines.push(format!(
+                            "{:<18} {:<42} {:<18} {}",
+                            app["appName"].as_str().unwrap_or(""),
+                            app["displayName"].as_str().unwrap_or(""),
+                            app["planName"].as_str().unwrap_or(""),
+                            app["state"].as_str().unwrap_or("")
+                        ));
+                    }
+                    (0, lines, false)
+                }
                 "accounts/subaccount" | "accounts/subaccounts" => {
                     if want_json {
                         let items: Vec<Value> = topology
@@ -1593,11 +3615,10 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                     (0, lines, false)
                 }
                 "accounts/entitlement" | "accounts/entitlements" => {
-                    let target_sa = flag_value(&args[2..], &["--for-subaccount", "--subaccount"])
-                        .unwrap_or(&topology.target.subaccount_id);
-                    let Some(sub) = topology.subaccounts.iter().find(|s| {
-                        s.id == target_sa || s.name == target_sa || s.guid() == target_sa
-                    }) else {
+                    let target_sa =
+                        flag_value(&args[2..], &["--for-subaccount", "--subaccount", "-sa"])
+                            .unwrap_or(&topology.target.subaccount_id);
+                    let Some(sub) = resolve_subaccount(topology, target_sa) else {
                         return (
                             1,
                             vec![format!("Subaccount '{target_sa}' not found.")],
@@ -1645,6 +3666,386 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                     }
                     (0, lines, false)
                 }
+                "security/role" | "security/roles" => {
+                    let target_sa = flag_value(&args[2..], &["--subaccount", "-sa"])
+                        .unwrap_or(&topology.target.subaccount_id);
+                    let Some(sub) = resolve_subaccount(topology, target_sa) else {
+                        return (
+                            1,
+                            vec![format!("Subaccount '{target_sa}' not found.")],
+                            false,
+                        );
+                    };
+                    let roles = vec![
+                        json!({
+                            "name": "Subaccount Administrator",
+                            "roleTemplateName": "Subaccount_Admin",
+                            "roleTemplateAppId": "cis-local!b2",
+                            "description": "Full administrative access to the subaccount on SAP Business AI Platform"
+                        }),
+                        json!({
+                            "name": "Subaccount Viewer",
+                            "roleTemplateName": "Subaccount_Viewer",
+                            "roleTemplateAppId": "cis-local!b2",
+                            "description": "Read-only access to subaccount configuration"
+                        }),
+                        json!({
+                            "name": "Destination Administrator",
+                            "roleTemplateName": "Destination_Administrator",
+                            "roleTemplateAppId": "destination-xsappname!b62",
+                            "description": "Manage Destination service on SAP platform entries"
+                        }),
+                        json!({
+                            "name": "Bookshop Admin",
+                            "roleTemplateName": "Admin",
+                            "roleTemplateAppId": "bookshop-app!t1",
+                            "description": "Administrative access to Bookshop CAP application"
+                        }),
+                    ];
+                    if want_json {
+                        let doc = json!({
+                            "subaccountGUID": sub.guid(),
+                            "roles": roles
+                        });
+                        return (0, json_lines(&doc), true);
+                    }
+                    let mut lines = vec![format!(
+                        "{:<28} {:<26} {}",
+                        "NAME", "ROLE TEMPLATE", "APPLICATION"
+                    )];
+                    for r in &roles {
+                        lines.push(format!(
+                            "{:<28} {:<26} {}",
+                            r["name"].as_str().unwrap_or(""),
+                            r["roleTemplateName"].as_str().unwrap_or(""),
+                            r["roleTemplateAppId"].as_str().unwrap_or("")
+                        ));
+                    }
+                    (0, lines, false)
+                }
+                "security/role-collection" | "security/role-collections" => {
+                    let target_sa = flag_value(&args[2..], &["--subaccount", "-sa"])
+                        .unwrap_or(&topology.target.subaccount_id);
+                    let Some(sub) = resolve_subaccount(topology, target_sa) else {
+                        return (
+                            1,
+                            vec![format!("Subaccount '{target_sa}' not found.")],
+                            false,
+                        );
+                    };
+                    let collections = vec![
+                        json!({
+                            "name": "Subaccount Administrator",
+                            "description": "Administrative access to SAP Business AI Platform subaccount",
+                            "isReadOnly": true,
+                            "roleReferences": ["Subaccount Administrator", "Destination Administrator"]
+                        }),
+                        json!({
+                            "name": "Subaccount Viewer",
+                            "description": "Read-only access to SAP Business AI Platform subaccount",
+                            "isReadOnly": true,
+                            "roleReferences": ["Subaccount Viewer"]
+                        }),
+                        json!({
+                            "name": "Business_Application_Studio_Developer",
+                            "description": "Developer access to SAP Business Application Studio",
+                            "isReadOnly": false,
+                            "roleReferences": ["Business_Application_Studio_Developer"]
+                        }),
+                        json!({
+                            "name": "BookshopAdministrator",
+                            "description": "Administrator role collection for Bookshop CAP service",
+                            "isReadOnly": false,
+                            "roleReferences": ["Bookshop Admin"]
+                        }),
+                    ];
+                    if want_json {
+                        let doc = json!({
+                            "subaccountGUID": sub.guid(),
+                            "roleCollections": collections
+                        });
+                        return (0, json_lines(&doc), true);
+                    }
+                    let mut lines = vec![format!(
+                        "{:<38} {:<10} {}",
+                        "ROLE COLLECTION", "READ ONLY", "DESCRIPTION"
+                    )];
+                    for c in &collections {
+                        lines.push(format!(
+                            "{:<38} {:<10} {}",
+                            c["name"].as_str().unwrap_or(""),
+                            c["isReadOnly"].as_bool().unwrap_or(false),
+                            c["description"].as_str().unwrap_or("")
+                        ));
+                    }
+                    (0, lines, false)
+                }
+                "security/user" | "security/users" => {
+                    let target_sa = flag_value(&args[2..], &["--subaccount", "-sa"])
+                        .unwrap_or(&topology.target.subaccount_id);
+                    let Some(sub) = resolve_subaccount(topology, target_sa) else {
+                        return (
+                            1,
+                            vec![format!("Subaccount '{target_sa}' not found.")],
+                            false,
+                        );
+                    };
+                    let users = vec![
+                        json!({
+                            "userName": topology.target.user,
+                            "email": topology.target.user,
+                            "origin": "sap.default",
+                            "roleCollections": ["Subaccount Administrator", "Business_Application_Studio_Developer"]
+                        }),
+                        json!({
+                            "userName": "admin@sap.example",
+                            "email": "admin@sap.example",
+                            "origin": "sap.default",
+                            "roleCollections": ["Subaccount Administrator", "BookshopAdministrator"]
+                        }),
+                        json!({
+                            "userName": "viewer@sap.example",
+                            "email": "viewer@sap.example",
+                            "origin": "sap.default",
+                            "roleCollections": ["Subaccount Viewer"]
+                        }),
+                    ];
+                    if want_json {
+                        let doc = json!({
+                            "subaccountGUID": sub.guid(),
+                            "users": users
+                        });
+                        return (0, json_lines(&doc), true);
+                    }
+                    let mut lines = vec![format!(
+                        "{:<28} {:<14} {}",
+                        "USER NAME", "ORIGIN", "ROLE COLLECTIONS"
+                    )];
+                    for u in &users {
+                        let rcs: Vec<&str> = u["roleCollections"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(Value::as_str).collect())
+                            .unwrap_or_default();
+                        lines.push(format!(
+                            "{:<28} {:<14} {}",
+                            u["userName"].as_str().unwrap_or(""),
+                            u["origin"].as_str().unwrap_or(""),
+                            rcs.join(", ")
+                        ));
+                    }
+                    (0, lines, false)
+                }
+                "security/trust" | "security/trust-configuration" | "security/trust-configurations" => {
+                    let target_sa = flag_value(&args[2..], &["--subaccount", "-sa"])
+                        .unwrap_or(&topology.target.subaccount_id);
+                    let Some(sub) = resolve_subaccount(topology, target_sa) else {
+                        return (
+                            1,
+                            vec![format!("Subaccount '{target_sa}' not found.")],
+                            false,
+                        );
+                    };
+                    let trusts = vec![
+                        json!({
+                            "originKey": "sap.default",
+                            "name": "sap.default",
+                            "description": "Default Identity Provider on SAP Business AI Platform",
+                            "domain": format!("{}.authentication.{}.hana.ondemand.com", sub.subdomain, sub.region),
+                            "protocol": "OpenID Connect",
+                            "status": "ACTIVE"
+                        }),
+                        json!({
+                            "originKey": "sap.custom",
+                            "name": "SAP Cloud Identity Services",
+                            "description": "SAP Cloud Identity Services — Identity Authentication sandbox tenant",
+                            "domain": "sandbox.accounts.ondemand.com",
+                            "protocol": "OpenID Connect",
+                            "status": "ACTIVE"
+                        }),
+                    ];
+                    if want_json {
+                        let doc = json!({
+                            "subaccountGUID": sub.guid(),
+                            "trustConfigurations": trusts
+                        });
+                        return (0, json_lines(&doc), true);
+                    }
+                    let mut lines = vec![format!(
+                        "{:<16} {:<30} {:<16} {}",
+                        "ORIGIN KEY", "NAME", "PROTOCOL", "STATUS"
+                    )];
+                    for t in &trusts {
+                        lines.push(format!(
+                            "{:<16} {:<30} {:<16} {}",
+                            t["originKey"].as_str().unwrap_or(""),
+                            t["name"].as_str().unwrap_or(""),
+                            t["protocol"].as_str().unwrap_or(""),
+                            t["status"].as_str().unwrap_or("")
+                        ));
+                    }
+                    (0, lines, false)
+                }
+                "services/offering" | "services/offerings" => {
+                    let target_sa = flag_value(&args[2..], &["--subaccount", "-sa"])
+                        .unwrap_or(&topology.target.subaccount_id);
+                    let Some(sub) = resolve_subaccount(topology, target_sa) else {
+                        return (
+                            1,
+                            vec![format!("Subaccount '{target_sa}' not found.")],
+                            false,
+                        );
+                    };
+                    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+                    seen.insert("cis".to_owned(), service_display_name("cis"));
+                    for e in &sub.entitlements {
+                        seen.entry(e.service_name.clone())
+                            .or_insert_with(|| e.service_display_name.clone());
+                    }
+                    let offerings: Vec<Value> = seen
+                        .iter()
+                        .map(|(name, display)| {
+                            json!({
+                                "id": deterministic_uuid(&format!("offering:{name}")),
+                                "name": name,
+                                "displayName": display,
+                                "catalogName": name,
+                                "ready": true
+                            })
+                        })
+                        .collect();
+                    if want_json {
+                        let doc = json!({
+                            "subaccountGUID": sub.guid(),
+                            "offerings": offerings
+                        });
+                        return (0, json_lines(&doc), true);
+                    }
+                    let mut lines = vec![format!(
+                        "{:<24} {:<8} {}",
+                        "OFFERING", "READY", "DISPLAY NAME"
+                    )];
+                    for (name, display) in seen {
+                        lines.push(format!("{:<24} {:<8} {}", name, "true", display));
+                    }
+                    (0, lines, false)
+                }
+                "services/plan" | "services/plans" => {
+                    let target_sa = flag_value(&args[2..], &["--subaccount", "-sa"])
+                        .unwrap_or(&topology.target.subaccount_id);
+                    let offering_filter = flag_value(&args[2..], &["--offering-name", "--offering"]);
+                    let Some(sub) = resolve_subaccount(topology, target_sa) else {
+                        return (
+                            1,
+                            vec![format!("Subaccount '{target_sa}' not found.")],
+                            false,
+                        );
+                    };
+                    let mut plan_rows: Vec<(String, String, String)> = vec![
+                        (
+                            "cis".to_owned(),
+                            "local".to_owned(),
+                            service_display_name("cis"),
+                        ),
+                        (
+                            "cis".to_owned(),
+                            "central".to_owned(),
+                            service_display_name("cis"),
+                        ),
+                    ];
+                    for e in &sub.entitlements {
+                        plan_rows.push((
+                            e.service_name.clone(),
+                            e.plan.clone(),
+                            e.service_display_name.clone(),
+                        ));
+                    }
+                    if let Some(filter) = offering_filter {
+                        plan_rows.retain(|(o, _, _)| o.eq_ignore_ascii_case(filter));
+                    }
+                    let plans: Vec<Value> = plan_rows
+                        .iter()
+                        .map(|(offering, plan, display)| {
+                            json!({
+                                "id": deterministic_uuid(&format!("plan:{offering}:{plan}")),
+                                "name": plan,
+                                "offeringName": offering,
+                                "displayName": format!("{display} ({plan})"),
+                                "free": plan == "lite" || plan == "trial" || plan == "local",
+                                "ready": true
+                            })
+                        })
+                        .collect();
+                    if want_json {
+                        let doc = json!({
+                            "subaccountGUID": sub.guid(),
+                            "plans": plans
+                        });
+                        return (0, json_lines(&doc), true);
+                    }
+                    let mut lines = vec![format!(
+                        "{:<24} {:<16} {}",
+                        "OFFERING", "PLAN", "DISPLAY NAME"
+                    )];
+                    for (offering, plan, display) in plan_rows {
+                        lines.push(format!("{:<24} {:<16} {}", offering, plan, display));
+                    }
+                    (0, lines, false)
+                }
+                "services/binding" | "services/bindings" => {
+                    let target_sa = flag_value(&args[2..], &["--subaccount", "-sa"])
+                        .unwrap_or(&topology.target.subaccount_id);
+                    let Some(sub) = resolve_subaccount(topology, target_sa) else {
+                        return (
+                            1,
+                            vec![format!("Subaccount '{target_sa}' not found.")],
+                            false,
+                        );
+                    };
+                    let mut bindings = Vec::new();
+                    if let Some(space) = topology.active_space() {
+                        for b in &space.service_bindings {
+                            bindings.push(json!({
+                                "id": deterministic_uuid(&format!("binding:{}:{}", b.app_name, b.service_instance)),
+                                "name": b.binding_name,
+                                "serviceInstanceName": b.service_instance,
+                                "appName": b.app_name,
+                                "type": "app-binding",
+                                "ready": true
+                            }));
+                        }
+                        for k in &space.service_keys {
+                            bindings.push(json!({
+                                "id": deterministic_uuid(&format!("service-key:{}:{}", k.service_instance, k.key_name)),
+                                "name": k.key_name,
+                                "serviceInstanceName": k.service_instance,
+                                "appName": Value::Null,
+                                "type": "service-key",
+                                "ready": true
+                            }));
+                        }
+                    }
+                    if want_json {
+                        let doc = json!({
+                            "subaccountGUID": sub.guid(),
+                            "bindings": bindings
+                        });
+                        return (0, json_lines(&doc), true);
+                    }
+                    let mut lines = vec![format!(
+                        "{:<28} {:<22} {:<18} {}",
+                        "NAME", "SERVICE INSTANCE", "APP", "TYPE"
+                    )];
+                    for b in &bindings {
+                        lines.push(format!(
+                            "{:<28} {:<22} {:<18} {}",
+                            b["name"].as_str().unwrap_or(""),
+                            b["serviceInstanceName"].as_str().unwrap_or(""),
+                            b["appName"].as_str().unwrap_or("-"),
+                            b["type"].as_str().unwrap_or("")
+                        ));
+                    }
+                    (0, lines, false)
+                }
                 "services/instance" | "services/instances" => {
                     if want_json {
                         let instances: Vec<Value> = topology
@@ -1687,7 +4088,9 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                 }
                 other => (
                     1,
-                    vec![format!("Unsupported 'btp list' target '{other}'.")],
+                    vec![format!(
+                        "Unsupported 'btp list' target '{other}'. Run 'btp list --help' to see supported targets."
+                    )],
                     false,
                 ),
             }
@@ -1695,6 +4098,48 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
         "create" => {
             let resource = args.get(1).map(String::as_str).unwrap_or("");
             match resource {
+                "accounts/directory" => {
+                    let display_name = flag_value(&args[2..], &["--display-name", "--name"])
+                        .unwrap_or("New Directory");
+                    let parent_id = flag_value(&args[2..], &["--parent"])
+                        .map(str::to_owned)
+                        .or_else(|| Some(ga_guid.clone()));
+                    let slug = display_name
+                        .to_ascii_lowercase()
+                        .replace(|c: char| !c.is_ascii_alphanumeric(), "-")
+                        .trim_matches('-')
+                        .to_owned();
+                    let guid = deterministic_uuid(&format!(
+                        "btp-directory:{}:{}",
+                        slug,
+                        topology.directories.len()
+                    ));
+                    let created = Directory {
+                        id: guid.clone(),
+                        name: display_name.to_owned(),
+                        parent_id,
+                        subaccount_ids: Vec::new(),
+                    };
+                    let doc = directory_to_cis_json(&created, &ga_guid, &actor);
+                    topology.directories.push(created);
+                    topology.record_audit(
+                        actor,
+                        "btp.create.directory",
+                        guid.clone(),
+                        "SUCCESS",
+                        format!("Created directory '{display_name}'"),
+                    );
+                    if want_json {
+                        return (0, json_lines(&doc), true);
+                    }
+                    (
+                        0,
+                        vec![format!(
+                            "Created directory '{display_name}' (guid: {guid}) on SAP Business AI Platform."
+                        )],
+                        false,
+                    )
+                }
                 "accounts/subaccount" => {
                     let display_name = flag_value(&args[2..], &["--display-name", "--name"])
                         .unwrap_or("new-sandbox");
@@ -1721,6 +4166,7 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                             apps: Vec::new(),
                             service_instances: Vec::new(),
                             service_bindings: Vec::new(),
+                            service_keys: Vec::new(),
                             routes: Vec::new(),
                         }],
                     };
@@ -1823,6 +4269,141 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                 ),
             }
         }
+        "delete" => {
+            let resource = args.get(1).map(String::as_str).unwrap_or("");
+            match resource {
+                "accounts/directory" => {
+                    let target =
+                        flag_value(&args[2..], &["--directory", "--id", "-d"]).or_else(|| {
+                            positional_args(&args[2..], &["--directory", "--id", "-d"])
+                                .first()
+                                .copied()
+                        });
+                    let Some(target) = target else {
+                        return (
+                            1,
+                            vec![
+                                "Usage: btp delete accounts/directory <id-or-guid> [--confirm]"
+                                    .to_owned(),
+                            ],
+                            false,
+                        );
+                    };
+                    let idx = topology
+                        .directories
+                        .iter()
+                        .position(|d| d.id == target || d.name == target || d.guid() == target);
+                    let Some(pos) = idx else {
+                        return (1, vec![format!("Directory '{target}' not found.")], false);
+                    };
+                    let removed = topology.directories.remove(pos);
+                    let removed_guid = removed.guid();
+                    let removed_id = removed.id.clone();
+                    for sub in &mut topology.subaccounts {
+                        if sub.directory_id.as_deref() == Some(removed_id.as_str())
+                            || sub.directory_id.as_deref() == Some(removed_guid.as_str())
+                        {
+                            sub.directory_id = None;
+                        }
+                    }
+                    let mut doc = directory_to_cis_json(&removed, &ga_guid, &actor);
+                    if let Some(obj) = doc.as_object_mut() {
+                        obj.insert(
+                            "entityState".to_owned(),
+                            Value::String("DELETED".to_owned()),
+                        );
+                        obj.insert("state".to_owned(), Value::String("DELETED".to_owned()));
+                    }
+                    topology.record_audit(
+                        actor,
+                        "btp.delete.directory",
+                        removed_guid.clone(),
+                        "SUCCESS",
+                        format!("Deleted directory '{}'", removed.name),
+                    );
+                    if want_json {
+                        return (0, json_lines(&doc), true);
+                    }
+                    (
+                        0,
+                        vec![format!(
+                            "Directory '{}' ({removed_guid}) deleted",
+                            removed.name
+                        )],
+                        false,
+                    )
+                }
+                "accounts/subaccount" => {
+                    let target =
+                        flag_value(&args[2..], &["--subaccount", "--id", "-sa"]).or_else(|| {
+                            positional_args(&args[2..], &["--subaccount", "--id", "-sa"])
+                                .first()
+                                .copied()
+                        });
+                    let Some(target) = target else {
+                        return (
+                            1,
+                            vec![
+                                "Usage: btp delete accounts/subaccount <id-or-guid> [--confirm]"
+                                    .to_owned(),
+                            ],
+                            false,
+                        );
+                    };
+                    let idx = topology.subaccounts.iter().position(|s| {
+                        s.id == target
+                            || s.name == target
+                            || s.subdomain == target
+                            || s.guid() == target
+                    });
+                    let Some(pos) = idx else {
+                        return (1, vec![format!("Subaccount '{target}' not found.")], false);
+                    };
+                    let removed = topology.subaccounts.remove(pos);
+                    let removed_guid = removed.guid();
+                    let removed_id = removed.id.clone();
+                    for dir in &mut topology.directories {
+                        dir.subaccount_ids
+                            .retain(|id| id != &removed_id && id != &removed_guid);
+                    }
+                    if (topology.target.subaccount_id == removed_id
+                        || topology.target.subaccount_id == removed_guid)
+                        && let Some(first) = topology.subaccounts.first()
+                    {
+                        topology.target.subaccount_id = first.id.clone();
+                    }
+                    let mut doc = subaccount_to_cis_json(&removed, &ga_guid, &actor);
+                    if let Some(obj) = doc.as_object_mut() {
+                        obj.insert("state".to_owned(), Value::String("DELETED".to_owned()));
+                    }
+                    topology.record_audit(
+                        actor,
+                        "btp.delete.subaccount",
+                        removed_guid.clone(),
+                        "SUCCESS",
+                        format!("Deleted subaccount '{}'", removed.display_name),
+                    );
+                    if want_json {
+                        return (0, json_lines(&doc), true);
+                    }
+                    (
+                        0,
+                        vec![format!(
+                            "Subaccount '{}' ({removed_guid}) deleted",
+                            removed.display_name
+                        )],
+                        false,
+                    )
+                }
+                other => (
+                    1,
+                    vec![format!(
+                        "Unsupported 'btp delete' target '{other}'. Supported: accounts/directory, accounts/subaccount."
+                    )],
+                    false,
+                ),
+            }
+        }
         "assign" => {
             let resource = args.get(1).map(String::as_str).unwrap_or("");
             if resource != "accounts/entitlement" {
@@ -1834,7 +4415,7 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                     false,
                 );
             }
-            let target_sa = flag_value(&args[2..], &["--to-subaccount", "--subaccount"])
+            let target_sa = flag_value(&args[2..], &["--to-subaccount", "--subaccount", "-sa"])
                 .unwrap_or(&topology.target.subaccount_id)
                 .to_owned();
             let Some(service) = flag_value(&args[2..], &["--for-service", "--service"]) else {
@@ -1853,11 +4434,7 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                 .unwrap_or(1);
             let display = service_display_name(service);
 
-            let Some(sub) = topology
-                .subaccounts
-                .iter_mut()
-                .find(|s| s.id == target_sa || s.name == target_sa || s.guid() == target_sa)
-            else {
+            let Some(sub) = resolve_subaccount_mut(topology, &target_sa) else {
                 return (
                     1,
                     vec![format!("Subaccount '{target_sa}' not found.")],
@@ -1883,19 +4460,20 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                 });
             }
             let sub_guid = sub.guid();
+            let resolved_id = sub.id.clone();
 
             topology.record_audit(
                 actor,
                 "btp.assign.entitlement",
-                target_sa.clone(),
+                resolved_id.clone(),
                 "SUCCESS",
-                format!("Assigned {amount} unit(s) of {display} ({plan}) to {target_sa}"),
+                format!("Assigned {amount} unit(s) of {display} ({plan}) to {resolved_id}"),
             );
             if want_json {
                 let doc = json!({
                     "globalAccountGUID": ga_guid,
                     "subaccountGUID": sub_guid,
-                    "subaccountId": target_sa,
+                    "subaccountId": resolved_id,
                     "service": service,
                     "displayName": display,
                     "plan": plan,
@@ -1906,7 +4484,7 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
             (
                 0,
                 vec![format!(
-                    "Assigned {amount} unit(s) of {display} (offering: {service}, plan: {plan}) to subaccount '{target_sa}'."
+                    "Assigned {amount} unit(s) of {display} (offering: {service}, plan: {plan}) to subaccount '{resolved_id}'."
                 )],
                 false,
             )
@@ -1929,6 +4507,59 @@ fn exec_cf(
     mta_doc: Option<&MtaDocument>,
     console: &mut ConsoleBuffer,
     diagnostics: &mut Vec<PlaygroundDiagnostic>,
+) -> (CliCommandResult, bool) {
+    if matches!(args.first().map(String::as_str), Some("service-key" | "sk")) {
+        let pos = positional_args(&args[1..], &[]);
+        if pos.len() < 2 {
+            return (
+                err_res(
+                    full_cmd,
+                    "Usage: cf service-key <service-instance> <key-name>".to_owned(),
+                ),
+                false,
+            );
+        }
+        let (instance, key_name) = (pos[0], pos[1]);
+        let found = topology.active_space().and_then(|sp| {
+            sp.service_keys
+                .iter()
+                .find(|k| k.service_instance == instance && k.key_name == key_name)
+                .map(|k| k.credentials.clone())
+        });
+        let Some(creds) = found else {
+            return (
+                err_res(
+                    full_cmd,
+                    format!(
+                        "Service key '{key_name}' for service instance '{instance}' not found. Run 'cf create-service-key {instance} {key_name}' first."
+                    ),
+                ),
+                false,
+            );
+        };
+        return (ok_res(full_cmd, json_lines(&creds)), true);
+    }
+
+    let res = exec_cf_inner(
+        full_cmd,
+        line_no,
+        args,
+        topology,
+        mta_doc,
+        console,
+        diagnostics,
+    );
+    (res, false)
+}
+
+fn exec_cf_inner(
+    full_cmd: &str,
+    line_no: usize,
+    args: &[String],
+    topology: &mut PlatformTopology,
+    mta_doc: Option<&MtaDocument>,
+    console: &mut ConsoleBuffer,
+    diagnostics: &mut Vec<PlaygroundDiagnostic>,
 ) -> CliCommandResult {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
         return ok_res(
@@ -1942,6 +4573,8 @@ fn exec_cf(
                 "  cf apps | cf services | cf routes".to_owned(),
                 "  cf create-service <service> <plan> <instance> [-c <json>]".to_owned(),
                 "  cf delete-service <instance> [-f]".to_owned(),
+                "  cf create-service-key <instance> <key-name> | cf service-key <instance> <key-name>".to_owned(),
+                "  cf service-keys <instance> | cf delete-service-key <instance> <key-name>".to_owned(),
                 "  cf bind-service <app> <instance> | cf unbind-service <app> <instance>"
                     .to_owned(),
                 "  cf push <app> [-m <mem>] [-i <instances>] [-b <buildpack>]".to_owned(),
@@ -2001,6 +4634,7 @@ fn exec_cf(
                         apps: Vec::new(),
                         service_instances: Vec::new(),
                         service_bindings: Vec::new(),
+                        service_keys: Vec::new(),
                         routes: Vec::new(),
                     });
                 }
@@ -2119,6 +4753,9 @@ fn exec_cf(
                 space
                     .service_bindings
                     .retain(|b| b.service_instance != instance);
+                space
+                    .service_keys
+                    .retain(|k| k.service_instance != instance);
                 for app in &mut space.apps {
                     app.bound_services.retain(|s| s != instance);
                 }
@@ -2142,6 +4779,131 @@ fn exec_cf(
             ok_res(
                 full_cmd,
                 vec![format!("Deleted service instance '{instance}' ... OK")],
+            )
+        }
+        "create-service-key" | "csk" => {
+            let pos = positional_args(&args[1..], &["-c"]);
+            if pos.len() < 2 {
+                return err_res(
+                    full_cmd,
+                    "Usage: cf create-service-key <service-instance> <key-name> [-c <json>]"
+                        .to_owned(),
+                );
+            }
+            let (instance, key_name) = (pos[0], pos[1]);
+            // Auto-provision sandbox CIS instance when referencing a not-yet-created instance
+            if let Some(space) = topology.active_space_mut()
+                && !space.service_instances.iter().any(|s| s.name == instance)
+            {
+                let offering = "cis";
+                space.service_instances.push(CfServiceInstance {
+                    name: instance.to_owned(),
+                    service: offering.to_owned(),
+                    display_name: service_display_name(offering),
+                    plan: "local".to_owned(),
+                    status: "create succeeded".to_owned(),
+                    bound_apps: Vec::new(),
+                    parameters: json!({}),
+                    tags: vec![offering.to_owned()],
+                });
+            }
+            let creds = topology.generate_service_key_credentials(instance);
+            if let Some(space) = topology.active_space_mut() {
+                if let Some(existing) = space
+                    .service_keys
+                    .iter_mut()
+                    .find(|k| k.service_instance == instance && k.key_name == key_name)
+                {
+                    existing.credentials = creds;
+                } else {
+                    space.service_keys.push(CfServiceKey {
+                        service_instance: instance.to_owned(),
+                        key_name: key_name.to_owned(),
+                        credentials: creds,
+                    });
+                }
+            }
+            topology.record_audit(
+                actor,
+                "cf.create-service-key",
+                format!("{instance}/{key_name}"),
+                "SUCCESS",
+                format!("Created service key '{key_name}' for '{instance}'"),
+            );
+            ok_res(
+                full_cmd,
+                vec![format!(
+                    "Creating service key '{key_name}' for service instance '{instance}' ... OK"
+                )],
+            )
+        }
+        "service-keys" | "sks" => {
+            let pos = positional_args(&args[1..], &[]);
+            let Some(&instance) = pos.first() else {
+                return err_res(
+                    full_cmd,
+                    "Usage: cf service-keys <service-instance>".to_owned(),
+                );
+            };
+            let keys: Vec<String> = topology
+                .active_space()
+                .map(|sp| {
+                    sp.service_keys
+                        .iter()
+                        .filter(|k| k.service_instance == instance)
+                        .map(|k| k.key_name.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut lines = vec![
+                format!("Getting keys for service instance '{instance}'..."),
+                "NAME".to_owned(),
+            ];
+            if keys.is_empty() {
+                lines.push("(no service keys)".to_owned());
+            } else {
+                lines.extend(keys);
+            }
+            ok_res(full_cmd, lines)
+        }
+        "delete-service-key" | "dsk" => {
+            let pos = positional_args(&args[1..], &[]);
+            if pos.len() < 2 {
+                return err_res(
+                    full_cmd,
+                    "Usage: cf delete-service-key <service-instance> <key-name> [-f]".to_owned(),
+                );
+            }
+            let (instance, key_name) = (pos[0], pos[1]);
+            let removed = if let Some(space) = topology.active_space_mut() {
+                let before = space.service_keys.len();
+                space
+                    .service_keys
+                    .retain(|k| !(k.service_instance == instance && k.key_name == key_name));
+                space.service_keys.len() < before
+            } else {
+                false
+            };
+            if !removed {
+                return err_res(
+                    full_cmd,
+                    format!(
+                        "Service key '{key_name}' for service instance '{instance}' not found."
+                    ),
+                );
+            }
+            topology.record_audit(
+                actor,
+                "cf.delete-service-key",
+                format!("{instance}/{key_name}"),
+                "SUCCESS",
+                format!("Deleted service key '{key_name}' for '{instance}'"),
+            );
+            ok_res(
+                full_cmd,
+                vec![format!(
+                    "Deleting key '{key_name}' for service instance '{instance}' ... OK"
+                )],
             )
         }
         "bind-service" | "bs" => {

@@ -1322,4 +1322,591 @@ print("A2A_NAME:", parsed["name"], "PATH:", parsed["wellKnownPath"], "SKILLS:", 
         assert!(partial.ok);
         assert_eq!(partial.cells.len(), 3);
     }
+
+    #[test]
+    fn notebook_p0_cell_count_and_byte_size_limits_rejected_before_execution() {
+        use sap_playground_core::{
+            MAX_WORKSPACE_SOURCE_BYTES, NotebookCellInput, NotebookCellKind,
+        };
+
+        // 1. >512 KiB cell source must be rejected before executing any cell
+        let huge_cell = NotebookCellInput {
+            id: "huge".to_owned(),
+            kind: NotebookCellKind::Code,
+            source: "x = 'a'\n".repeat((MAX_WORKSPACE_SOURCE_BYTES / 8) + 64),
+        };
+        let res_size = run_python_notebook(
+            &[],
+            &[huge_cell],
+            None,
+            &RuntimeContext::default(),
+            None,
+            None,
+        );
+        assert!(!res_size.ok);
+        assert!(
+            res_size.cells.is_empty(),
+            "must reject before running any cell"
+        );
+        assert_eq!(res_size.total_fuel_used, 0);
+        assert_eq!(res_size.diagnostics.len(), 1);
+        assert_eq!(res_size.diagnostics[0].code, "SANDBOX_LIMIT_SIZE");
+
+        // 2. >200 cells must be rejected with SANDBOX_LIMIT_FILES
+        let many_cells: Vec<NotebookCellInput> = (0..=notebook::MAX_NOTEBOOK_CELLS)
+            .map(|i| NotebookCellInput {
+                id: format!("c-{i}"),
+                kind: NotebookCellKind::Code,
+                source: "x = 1".to_owned(),
+            })
+            .collect();
+        let res_count = run_python_notebook(
+            &[],
+            &many_cells,
+            None,
+            &RuntimeContext::default(),
+            None,
+            None,
+        );
+        assert!(!res_count.ok);
+        assert!(res_count.cells.is_empty());
+        assert_eq!(res_count.total_fuel_used, 0);
+        assert_eq!(res_count.diagnostics[0].code, "SANDBOX_LIMIT_FILES");
+
+        // 3. Combined files_bytes + cells_bytes > MAX_WORKSPACE_SOURCE_BYTES
+        let half_file = py_file(
+            "big.txt",
+            &"A".repeat(MAX_WORKSPACE_SOURCE_BYTES / 2 + 1024),
+        );
+        let half_cell = NotebookCellInput {
+            id: "c1".to_owned(),
+            kind: NotebookCellKind::Code,
+            source: format!("# {}", "B".repeat(MAX_WORKSPACE_SOURCE_BYTES / 2 + 1024)),
+        };
+        let res_combo = run_python_notebook(
+            &[half_file],
+            &[half_cell],
+            None,
+            &RuntimeContext::default(),
+            None,
+            None,
+        );
+        assert!(!res_combo.ok);
+        assert_eq!(res_combo.diagnostics[0].code, "SANDBOX_LIMIT_SIZE");
+    }
+
+    #[test]
+    fn ipython_magics_run_env_capture_matplotlib_and_pip() {
+        use sap_playground_core::{NotebookCellInput, NotebookCellKind};
+
+        let setup_ipynb = serde_json::json!({
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [
+                {
+                    "id": "s1",
+                    "cell_type": "code",
+                    "source": "SETUP_BANNER = 'SAP_BUSINESS_AI_PLATFORM_READY'\nsetup_num = 21\n"
+                }
+            ]
+        })
+        .to_string();
+
+        let ws_files = vec![
+            WorkspaceFile {
+                name: "010-check_setup.ipynb".to_owned(),
+                lang: Some("json".to_owned()),
+                content: setup_ipynb,
+            },
+            py_file("helper.py", "def double_it(n):\n    return n * 2\n"),
+        ];
+
+        let cells = vec![NotebookCellInput {
+            id: "c-magics".to_owned(),
+            kind: NotebookCellKind::Code,
+            source: concat!(
+                "%%capture\n",
+                "!pip install hana-ml generative-ai-hub-sdk\n",
+                "%matplotlib inline\n",
+                "%load_ext autoreload\n",
+                "%env CODEJAM_MODE=sap_ai_2027\n",
+                "%run \"010-check_setup.ipynb\"\n",
+                "%run helper.py\n",
+                "%run \"nonexistent_optional.ipynb\"\n",
+                "import os\n",
+                "print('RES:', SETUP_BANNER, double_it(setup_num), os.environ['CODEJAM_MODE'])\n",
+            )
+            .to_owned(),
+        }];
+
+        let nb_res = run_python_notebook(
+            &ws_files,
+            &cells,
+            None,
+            &RuntimeContext::default(),
+            None,
+            None,
+        );
+        assert!(
+            nb_res.ok,
+            "IPython magic notebook failed: {:?}",
+            nb_res.diagnostics
+        );
+        let joined = nb_res.cells[0].stdout.join("\n");
+        assert!(
+            joined.contains("RES: SAP_BUSINESS_AI_PLATFORM_READY 42 sap_ai_2027"),
+            "got:\n{joined}"
+        );
+        assert!(
+            joined.contains("nonexistent_optional.ipynb"),
+            "expected helpful info note for missing %run target, got:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn python3_async_await_tuple_subscripts_typing_and_star_import() {
+        let helper = r#"
+PUBLIC_CONST = 100
+_PRIVATE_CONST = 999
+
+def greet(who: str) -> str:
+    return f"Hello {who}"
+"#;
+        let main = r#"
+import asyncio
+from typing import Any, Dict, List, Optional, Tuple, Union, Literal, TypedDict, Annotated, Callable, Sequence, Set
+from mod_star import *
+import pandas as pd
+import numpy as np
+
+# 1. Multi-arg / tuple subscripts & typing constructs
+StatusType = Literal["input_required", "completed", "error"]
+MappingType = dict[str, Any]
+PairType = Tuple[int, str]
+OptType = Optional[List[str]]
+UnionExpr = str | None
+
+class AgentState(TypedDict):
+    query: str
+    status: Literal["input_required", "completed", "error"]
+
+grid = {}
+grid[1, 2] = "cell_1_2"
+arr = np.array([[10.0, 20.0], [30.0, 40.0]])
+df = pd.DataFrame({"A": [1, 2], "B": [3, 4]})
+
+# 2. async def / await / async for / async with
+events = []
+
+class AsyncCtx:
+    async def __aenter__(self):
+        events.append("aenter")
+        return "ctx_ok"
+    async def __aexit__(self, et, ev, tb):
+        events.append("aexit")
+        return False
+
+class AsyncRange:
+    def __init__(self, n):
+        self.n = n
+    def __aiter__(self):
+        return list(range(self.n))
+
+def wrap_dec(fn):
+    def wrapped(*a, **kw):
+        return fn(*a, **kw) + 1
+    return wrapped
+
+@wrap_dec
+async def fetch_val(x: int) -> int:
+    await asyncio.sleep(0)
+    return x * 10
+
+async def pipeline() -> dict[str, Any]:
+    total = 0
+    async with AsyncCtx() as h:
+        events.append(h)
+        async for i in AsyncRange(4):
+            total += i
+    v = await fetch_val(5)
+    return {"total": total, "v": v}
+
+res = asyncio.run(pipeline())
+
+# 3. __import__ and star import checks
+m_math = __import__("math")
+has_priv = False
+try:
+    _ = _PRIVATE_CONST
+    has_priv = True
+except NameError:
+    has_priv = False
+
+print("TYPES:", str(StatusType), str(MappingType), isinstance(AgentState(query="hi", status="completed"), dict))
+print("SUBS:", grid[1, 2], arr[1, 0], df[0, "B"], list(df["A", "B"].columns))
+print("ASYNC:", res["total"], res["v"], ",".join(events))
+print("STAR:", PUBLIC_CONST, greet("SAP"), has_priv, int(m_math.sqrt(81)))
+"#;
+        let res = run_python_workspace(
+            &[py_file("mod_star.py", helper), py_file("main.py", main)],
+            None,
+            &RuntimeContext::default(),
+            None,
+            None,
+        );
+        assert!(
+            res.ok,
+            "async/subscripts/typing/star test failed: {:?}",
+            res.error
+        );
+        let out = console_text(&res);
+        assert!(
+            out.contains(
+                "TYPES: Literal['input_required', 'completed', 'error'] dict[str, Any] True"
+            ),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("SUBS: cell_1_2 30.0 3 ['A', 'B']"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("ASYNC: 6 51 aenter,ctx_ok,aexit"),
+            "got:\n{out}"
+        );
+        assert!(out.contains("STAR: 100 Hello SAP False 9"), "got:\n{out}");
+    }
+
+    #[test]
+    fn vfs_open_configparser_pathlib_yaml_base64_warnings_importlib_ipython_scipy() {
+        let agents_yaml = r#"
+researcher:
+  role: Flight Data Analyst
+  goal: >
+    Analyze SAP HANA Cloud flight records
+    and summarize findings.
+  backstory: |
+    Expert on SAP Business AI Platform
+    with deep SQL skills.
+  tools:
+    - hana_sql
+    - vector_search
+  max_iter: 5
+  verbose: true
+"#;
+        let code = r##"
+import json
+import configparser
+from pathlib import Path
+import warnings
+import importlib
+import base64
+import yaml
+from IPython.display import display, Markdown, HTML, JSON
+from scipy.spatial.distance import cosine, euclidean
+
+# 1. VFS open() reading seeded .aicore-config.json & writing/appending new file
+with open(".aicore-config.json", "r", encoding="utf-8") as f:
+    ai_cfg = json.load(f)
+
+with open("notes/out.txt", "w", encoding="utf-8") as f:
+    f.write("line1\n")
+with open("notes/out.txt", "a", encoding="utf-8") as f:
+    f.write("line2\n")
+with open("notes/out.txt") as f:
+    lines = [l.strip() for l in f]
+
+# 2. configparser reading seeded .user.ini + read_string
+cp = configparser.ConfigParser()
+cp.read(".user.ini")
+cp.read_string("[custom]\nflag = yes\ncount = 7\n")
+
+# 3. pathlib.Path
+p = Path("notes") / "out.txt"
+p2 = Path("notes") / "via_path.txt"
+p2.write_text("hello pathlib")
+globbed = [str(g) for g in Path("notes").glob("*.txt")]
+
+# 4. yaml safe_load & dump
+with open("config/agents.yaml") as f:
+    ydata = yaml.safe_load(f)
+dumped = yaml.dump({"agent": "hana", "steps": [1, 2]})
+
+# 5. warnings, importlib, base64
+warnings.filterwarnings("ignore")
+warnings.warn("should be silenced")
+warnings.simplefilter("default")
+m = importlib.import_module("math")
+b64 = base64.b64encode("SAP AI Core").decode("utf-8")
+b64_dec = base64.b64decode(b64).decode("utf-8")
+ub64 = base64.urlsafe_b64encode("a+b/c=d")
+ub64_dec = base64.urlsafe_b64decode(ub64)
+
+# 6. IPython.display & scipy.spatial.distance
+display(Markdown("# SAP Business AI Platform"))
+display(HTML("<p>Ready</p>"))
+display(JSON({"ok": True}))
+cos_same = round(cosine([1.0, 0.0], [1.0, 0.0]), 4)
+cos_orth = round(cosine([1.0, 0.0], [0.0, 1.0]), 4)
+euc = round(euclidean([0.0, 0.0], [3.0, 4.0]), 4)
+
+print("AICORE_RG:", ai_cfg["AICORE_RESOURCE_GROUP"])
+print("LINES:", lines)
+print("INI:", cp["hana"]["url"], cp.get("hana", "missing", fallback="fb"), cp.sections())
+print("PATH:", p.exists(), p.name, p.stem, p.suffix, str(p.parent), str(p.resolve()), p2.read_text(), len(globbed))
+print("YAML:", ydata["researcher"]["role"], ydata["researcher"]["max_iter"], len(ydata["researcher"]["tools"]), "Analyze SAP HANA Cloud" in ydata["researcher"]["goal"], "agent: hana" in dumped)
+print("B64:", b64_dec, ub64_dec, int(m.floor(3.9)))
+print("SCIPY:", cos_same, cos_orth, euc)
+"##;
+        let res = run_python_workspace(
+            &[
+                WorkspaceFile {
+                    name: "config/agents.yaml".to_owned(),
+                    lang: Some("yaml".to_owned()),
+                    content: agents_yaml.to_owned(),
+                },
+                py_file("main.py", code),
+            ],
+            None,
+            &RuntimeContext::default(),
+            None,
+            None,
+        );
+        assert!(res.ok, "VFS & stdlib shims test failed: {:?}", res.error);
+        let out = console_text(&res);
+        assert!(out.contains("AICORE_RG: default"), "got:\n{out}");
+        assert!(out.contains("LINES: ['line1', 'line2']"), "got:\n{out}");
+        assert!(
+            out.contains("INI: sandbox.hana.cloud.sap.internal fb ['hana', 'aicore', 'custom']"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains(
+                "PATH: True out.txt out .txt notes /workspace/notes/out.txt hello pathlib 2"
+            ),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("YAML: Flight Data Analyst 5 2 True True"),
+            "got:\n{out}"
+        );
+        assert!(out.contains("B64: SAP AI Core a+b/c=d 3"), "got:\n{out}");
+        assert!(out.contains("SCIPY: 0.0 1.0 5.0"), "got:\n{out}");
+        assert!(out.contains("# SAP Business AI Platform"), "got:\n{out}");
+        assert!(
+            !out.contains("should be silenced"),
+            "warnings.filterwarnings('ignore') failed:\n{out}"
+        );
+    }
+
+    #[test]
+    fn orchestration_v2_langchain_hana_retrieval_qa_and_crewai_process() {
+        let code = r#"
+from hdbcli import dbapi
+from gen_ai_hub.proxy.langchain.openai import ChatOpenAI, OpenAIEmbeddings
+from gen_ai_hub.orchestration_v2.service import OrchestrationService
+from gen_ai_hub.orchestration_v2.models.config import OrchestrationConfig, ModuleConfig, PromptTemplatingModule
+from gen_ai_hub.orchestration_v2.models.llm_model_details import LLMModelDetails
+from gen_ai_hub.orchestration_v2.models.template import PromptTemplate, SystemMessage, UserMessage
+from gen_ai_hub.orchestration_v2.models.masking import MaskingConfig, DPIConfig, DPIEntities
+from gen_ai_hub.orchestration_v2.models.content_filtering import FilteringConfig, InputFilteringConfig, AzureContentSafetyFilter
+from gen_ai_hub.orchestration_v2.models.grounding import GroundingConfig
+from gen_ai_hub.orchestration_v2.models.streaming import StreamOptions
+from langchain_hana.vectorstores import HanaDB
+from langchain_community.document_loaders import PyPDFDirectoryLoader, TextLoader
+from langchain.chains import RetrievalQA
+from crewai import Agent, Task, Crew, Process
+
+# 1. Orchestration v2 with ModuleConfig + masking + filtering + grounding + stream
+v2_cfg = OrchestrationConfig(
+    modules=ModuleConfig(
+        prompt_templating=PromptTemplatingModule(
+            prompt=PromptTemplate(template=[
+                SystemMessage("You are an SAP Business AI Platform architect."),
+                UserMessage("User {{?email}} asks: {{?question}}"),
+            ]),
+            model=LLMModelDetails(name="gpt-4o", version="latest"),
+        ),
+        masking=MaskingConfig(masking_providers=[DPIConfig(entities=[DPIEntities.EMAIL])]),
+        filtering=FilteringConfig(input=InputFilteringConfig(filters=[AzureContentSafetyFilter(hate=2, violence=2)])),
+        grounding=GroundingConfig(top_k=2),
+    ),
+    stream=StreamOptions(),
+)
+svc = OrchestrationService()
+v2_resp = svc.run(
+    config=v2_cfg,
+    placeholder_values={
+        "email": "alice@sap.example",
+        "question": "How does SAP HANA Cloud Vector Engine compute COSINE_SIMILARITY?",
+    },
+)
+print("V2_MASKED:", "MASKED_EMAIL_1" in v2_resp.get_content() and "alice@sap.example" not in v2_resp.get_content())
+print("V2_GROUNDED:", v2_resp.module_results.grounding.documents[0]["title"])
+chunks = svc.stream(config=v2_cfg, placeholder_values={"email": "a@b.co", "question": "SAP AI Core"})
+print("V2_STREAM_LEN:", len(chunks))
+
+# 2. Document loaders + HanaDB vector store + RetrievalQA
+pdf_docs = PyPDFDirectoryLoader("docs").load()
+txt_docs = TextLoader("docs/sap_hana_cloud_vector_engine.txt").load()
+conn = dbapi.connect()
+emb = OpenAIEmbeddings(proxy_model_name="text-embedding-3-small")
+vstore = HanaDB(connection=conn, embedding=emb, table_name="CODEJAM_VECTORS")
+vstore.add_documents(pdf_docs)
+hits = vstore.similarity_search("SAP HANA Cloud Vector Engine COSINE_SIMILARITY", k=2)
+retriever = vstore.as_retriever(search_kwargs={"k": 2})
+
+qa = RetrievalQA.from_chain_type(
+    llm=ChatOpenAI(proxy_model_name="gpt-4o"),
+    chain_type="stuff",
+    retriever=retriever,
+    return_source_documents=True,
+)
+qa_res = qa.invoke({"query": "Explain SAP HANA Cloud Vector Engine"})
+qa_text = qa.run("Explain SAP HANA Cloud Vector Engine")
+print("LOADERS:", len(pdf_docs), len(txt_docs))
+print("HANADB_HITS:", len(hits), "REAL_VECTOR" in hits[0].page_content)
+print("QA_OK:", "SAP Generative AI Hub" in qa_res["result"], len(qa_res["source_documents"]), "SAP Generative AI Hub" in qa_text)
+
+# 3. CrewAI Process
+ag = Agent(role="Architect", goal="Design SAP Business AI Platform flow", backstory="SAP expert")
+tk = Task(description="Draft architecture", expected_output="Summary", agent=ag)
+cr = Crew(agents=[ag], tasks=[tk], process=Process.sequential)
+print("CREW_PROC:", Process.sequential, Process.hierarchical, cr.process)
+"#;
+        let res = run_python_workspace(
+            &[py_file("main.py", code)],
+            None,
+            &RuntimeContext::default(),
+            None,
+            None,
+        );
+        assert!(
+            res.ok,
+            "Orchestration v2 / LangChain / CrewAI test failed: {:?}",
+            res.error
+        );
+        let out = console_text(&res);
+        assert!(out.contains("V2_MASKED: True"), "got:\n{out}");
+        assert!(
+            out.contains("V2_GROUNDED: SAP HANA Cloud Vector Engine"),
+            "got:\n{out}"
+        );
+        assert!(out.contains("V2_STREAM_LEN: 1"), "got:\n{out}");
+        assert!(out.contains("LOADERS: 3 1"), "got:\n{out}");
+        assert!(out.contains("HANADB_HITS: 2 True"), "got:\n{out}");
+        assert!(out.contains("QA_OK: True 2 True"), "got:\n{out}");
+        assert!(
+            out.contains("CREW_PROC: sequential hierarchical sequential"),
+            "got:\n{out}"
+        );
+        assert!(!out.contains("BTP"), "must never mention BTP");
+    }
+
+    #[test]
+    fn hana_ml_titanic_unified_classification_eda_model_storage_and_select_now() {
+        use sap_playground_core::{NotebookCellInput, NotebookCellKind};
+
+        let cells = vec![NotebookCellInput {
+            id: "titanic-codejam".to_owned(),
+            kind: NotebookCellKind::Code,
+            source: r#"
+import hana_ml
+from hana_ml import dataframe
+from hana_ml.algorithms.pal.unified_classification import UnifiedClassification
+from hana_ml.algorithms.pal.preprocessing import Imputer
+from hana_ml.algorithms.pal.utility import Settings
+from hana_ml.visualizers.unified_report import UnifiedReport
+from hana_ml.visualizers.eda import EDAVisualizer
+from hana_ml.visualizers.model_debriefing import TreeModelDebriefing
+from hana_ml.model_storage import ModelStorage
+
+Settings.set_log_level("INFO")
+cc = dataframe.ConnectionContext()
+now_val = cc.sql("SELECT NOW() FROM DUMMY").collect()[0]["NOW"]
+print("VERSION:", hana_ml.__version__, "|", cc.hana_version(), "| NOW:", now_val)
+
+# Schema-qualified TITANIC.DATA_LABELED + DATA_LABELED_FE
+df = cc.table("DATA_LABELED", schema="TITANIC")
+df_fe = cc.table("DATA_LABELED_FE")
+struct = df.get_table_structure()
+null_desc = df.describe().filter(condition="nulls > 0").collect()
+print("TITANIC_CNT:", df.count(), "FE_CNT:", df_fe.count(), "STMT_OK:", "TITANIC" in df.select_statement)
+print("STRUCT_AGE:", struct["AGE"], "NULL_COLS:", len(null_desc), null_desc[0]["column"])
+
+# Transform methods: rename_columns, drop, dropna, fillna
+df_clean = df.fillna(30.0, subset=["AGE"]).drop("EMBARKED").rename_columns({"FARE": "TICKET_FARE"})
+print("CLEAN_CNT:", df_clean.count(), "DROPNA_CNT:", df.dropna().count(), "HAS_TICKET_FARE:", "TICKET_FARE" in df_clean.columns)
+
+# Imputer
+imp = Imputer(strategy="median")
+imputed_df = imp.fit_transform(df)
+print("IMPUTED_NULLS:", sum(1 for r in imputed_df if r["AGE"] is None))
+
+# UnifiedClassification (RandomDecisionTree & HybridGradientBoostingTree)
+uc_rdt = UnifiedClassification(func="RandomDecisionTree", n_estimators=5, max_depth=4, random_seed=42)
+uc_rdt.fit(data=df_fe, key="PASSENGER_ID", label="SURVIVED")
+rdt_preds = uc_rdt.predict(data=df_fe, key="PASSENGER_ID")
+rdt_acc = uc_rdt.score(data=df_fe, label="SURVIVED")
+rdt_fi = uc_rdt.get_feature_importances()
+
+uc_hgb = UnifiedClassification(func="HybridGradientBoostingTree", n_estimators=5, max_depth=3, random_seed=42)
+uc_hgb.fit(data=df_fe, key="PASSENGER_ID", label="SURVIVED")
+hgb_acc = uc_hgb.score(data=df_fe, label="SURVIVED")
+print("UC_RDT:", len(rdt_preds), rdt_acc, rdt_fi[0]["FEATURE"], "UC_HGB:", hgb_acc)
+
+# ModelStorage save / list / load
+ms = ModelStorage(connection_context=cc)
+uc_rdt.name = "TITANIC_RDT"
+ms.save_model(model=uc_rdt)
+models_df = ms.list_models()
+loaded = ms.load_model(name="TITANIC_RDT")
+print("MS_SAVED:", len(models_df), models_df[0]["NAME"], loaded.score(data=df_fe, label="SURVIVED"))
+
+# EDAVisualizer + UnifiedReport(obj=...).build(key=...).display() + TreeModelDebriefing
+eda = EDAVisualizer()
+eda.distribution_plot(data=df_fe, column="AGE", bins=4)
+eda.correlation_plot(data=df_fe)
+eda.box_plot(data=df_fe, column="FARE")
+UnifiedReport(obj=df_fe).build(key="PASSENGER_ID").display()
+debrief = TreeModelDebriefing.tree_debrief(uc_rdt)
+print("DEBRIEF_OK:", "TreeModelDebriefing" in debrief)
+"#
+            .to_owned(),
+        }];
+
+        let nb_res = run_python_notebook(&[], &cells, None, &RuntimeContext::default(), None, None);
+        assert!(
+            nb_res.ok,
+            "hana_ml TITANIC CodeJam notebook failed: {:?}",
+            nb_res.diagnostics
+        );
+        let out = nb_res.cells[0].stdout.join("\n");
+        assert!(
+            out.contains("VERSION: 2.24.0-sandbox | 4.00.000.00 (SAP HANA Cloud Educational Sandbox) | NOW: 2027-01-01 12:00:00.000000"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("TITANIC_CNT: 20 FE_CNT: 20 STMT_OK: True"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("STRUCT_AGE: DOUBLE NULL_COLS: 1 AGE"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("CLEAN_CNT: 20 DROPNA_CNT: 18 HAS_TICKET_FARE: True"),
+            "got:\n{out}"
+        );
+        assert!(out.contains("IMPUTED_NULLS: 0"), "got:\n{out}");
+        assert!(out.contains("UC_RDT: 20 "), "got:\n{out}");
+        assert!(out.contains("MS_SAVED: 1 TITANIC_RDT "), "got:\n{out}");
+        assert!(out.contains("DEBRIEF_OK: True"), "got:\n{out}");
+        assert!(
+            nb_res.cells[0].charts.len() >= 4,
+            "expected EDA + UnifiedReport + Debriefing charts, got {}",
+            nb_res.cells[0].charts.len()
+        );
+    }
 }

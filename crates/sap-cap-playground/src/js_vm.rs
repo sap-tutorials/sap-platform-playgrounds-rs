@@ -75,9 +75,15 @@ pub enum Stmt {
         methods: Vec<(String, Vec<Param>, Vec<Stmt>)>,
     },
     ExportDefault(Box<Stmt>),
+    ExportNamed {
+        decl: Option<Box<Stmt>>,
+        specifiers: Vec<(String, String)>,
+        from_module: Option<String>,
+    },
     ImportCds {
         module: String,
         binding: Option<String>,
+        is_namespace: bool,
         named: Vec<(String, String)>,
     },
     Block(Vec<Stmt>),
@@ -146,6 +152,7 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    Pow,
     Eq,
     Ne,
     StrictEq,
@@ -174,6 +181,7 @@ pub enum AssignOp {
     SubAssign,
     MulAssign,
     DivAssign,
+    PowAssign,
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +192,11 @@ pub enum Expr {
     Number(f64),
     String(String),
     Template(Vec<TemplatePart>),
+    TaggedTemplate {
+        tag: Box<Expr>,
+        quasis: Vec<String>,
+        exprs: Vec<Expr>,
+    },
     Ident(String),
     This,
     Super,
@@ -258,6 +271,7 @@ enum TokKind {
     Plus,
     Minus,
     Star,
+    StarStar,
     Slash,
     Percent,
     PlusPlus,
@@ -272,12 +286,15 @@ enum TokKind {
     Le,
     Gt,
     Ge,
+    Amp,
     AndAnd,
+    Pipe,
     OrOr,
     Nullish,
     PlusEq,
     MinusEq,
     StarEq,
+    StarStarEq,
     SlashEq,
     Eof,
 }
@@ -476,7 +493,15 @@ impl<'a> JsLexer<'a> {
                 }
                 '*' => {
                     self.advance();
-                    if self.peek() == Some('=') {
+                    if self.peek() == Some('*') {
+                        self.advance();
+                        if self.peek() == Some('=') {
+                            self.advance();
+                            TokKind::StarStarEq
+                        } else {
+                            TokKind::StarStar
+                        }
+                    } else if self.peek() == Some('=') {
                         self.advance();
                         TokKind::StarEq
                     } else {
@@ -545,15 +570,19 @@ impl<'a> JsLexer<'a> {
                     self.advance();
                     if self.peek() == Some('&') {
                         self.advance();
+                        TokKind::AndAnd
+                    } else {
+                        TokKind::Amp
                     }
-                    TokKind::AndAnd
                 }
                 '|' => {
                     self.advance();
                     if self.peek() == Some('|') {
                         self.advance();
+                        TokKind::OrOr
+                    } else {
+                        TokKind::Pipe
                     }
-                    TokKind::OrOr
                 }
                 '\'' | '"' => TokKind::String(self.read_string(c)),
                 '`' => TokKind::Template(self.read_template()),
@@ -833,11 +862,24 @@ impl JsParser {
         if self.eat(&TokKind::Semi) {
             return Ok(Stmt::Empty);
         }
-        if self.check_kw("import") {
+        if self.check_kw("import") && !matches!(self.peek_n_kind(1), Some(TokKind::Dot)) {
             return self.parse_import();
         }
         if self.check_kw("export") {
             return self.parse_export();
+        }
+        // TypeScript `interface Foo { ... }` declaration
+        if self.check_kw("interface") && matches!(self.peek_n_kind(1), Some(TokKind::Ident(_))) {
+            self.skip_ts_interface();
+            return Ok(Stmt::Empty);
+        }
+        // TypeScript `type Bar = ...;` / `type Bar<T> = ...;` alias declaration
+        if self.check_kw("type")
+            && matches!(self.peek_n_kind(1), Some(TokKind::Ident(_)))
+            && matches!(self.peek_n_kind(2), Some(TokKind::Eq | TokKind::Lt))
+        {
+            self.skip_ts_type_alias();
+            return Ok(Stmt::Empty);
         }
         if self.check_kw("const") || self.check_kw("let") || self.check_kw("var") {
             return self.parse_var_decl();
@@ -916,10 +958,42 @@ impl JsParser {
 
     fn parse_import(&mut self) -> Result<Stmt, Box<PlaygroundDiagnostic>> {
         self.advance(); // 'import'
+        // TypeScript `import type ...` — strip completely
+        if self.check_kw("type")
+            && !matches!(self.peek_n_kind(1), Some(TokKind::Ident(s)) if s == "from" || s == "as")
+            && !matches!(self.peek_n_kind(1), Some(TokKind::Comma))
+        {
+            while !self.is_eof() {
+                if self.eat(&TokKind::Semi) {
+                    break;
+                }
+                if matches!(self.peek_kind(), TokKind::String(_)) {
+                    self.advance();
+                    self.eat_semi();
+                    break;
+                }
+                self.advance();
+            }
+            return Ok(Stmt::Empty);
+        }
+
         let mut binding = None;
+        let mut is_namespace = false;
         let mut named = Vec::new();
         if self.eat(&TokKind::LBrace) {
             while !self.is_eof() && !matches!(self.peek_kind(), TokKind::RBrace) {
+                // TypeScript inline `import { type Foo, bar } from '...'`
+                if self.check_kw("type")
+                    && matches!(self.peek_n_kind(1), Some(TokKind::Ident(s)) if s != "as")
+                {
+                    self.advance(); // 'type'
+                    let _ = self.expect_ident();
+                    if self.eat_kw("as") {
+                        let _ = self.expect_ident();
+                    }
+                    self.eat(&TokKind::Comma);
+                    continue;
+                }
                 let orig = self.expect_ident()?;
                 let local = if self.eat_kw("as") {
                     self.expect_ident()?
@@ -933,20 +1007,37 @@ impl JsParser {
         } else if self.eat(&TokKind::Star) {
             self.eat_kw("as");
             binding = Some(self.expect_ident()?);
+            is_namespace = true;
         } else if matches!(self.peek_kind(), TokKind::Ident(_)) {
             binding = Some(self.expect_ident()?);
-            if self.eat(&TokKind::Comma) && self.eat(&TokKind::LBrace) {
-                while !self.is_eof() && !matches!(self.peek_kind(), TokKind::RBrace) {
-                    let orig = self.expect_ident()?;
-                    let local = if self.eat_kw("as") {
-                        self.expect_ident()?
-                    } else {
-                        orig.clone()
-                    };
-                    named.push((orig, local));
-                    self.eat(&TokKind::Comma);
+            if self.eat(&TokKind::Comma) {
+                if self.eat(&TokKind::LBrace) {
+                    while !self.is_eof() && !matches!(self.peek_kind(), TokKind::RBrace) {
+                        if self.check_kw("type")
+                            && matches!(self.peek_n_kind(1), Some(TokKind::Ident(s)) if s != "as")
+                        {
+                            self.advance();
+                            let _ = self.expect_ident();
+                            if self.eat_kw("as") {
+                                let _ = self.expect_ident();
+                            }
+                            self.eat(&TokKind::Comma);
+                            continue;
+                        }
+                        let orig = self.expect_ident()?;
+                        let local = if self.eat_kw("as") {
+                            self.expect_ident()?
+                        } else {
+                            orig.clone()
+                        };
+                        named.push((orig, local));
+                        self.eat(&TokKind::Comma);
+                    }
+                    self.expect(&TokKind::RBrace, "'}'")?;
+                } else if self.eat(&TokKind::Star) {
+                    self.eat_kw("as");
+                    let _ = self.expect_ident();
                 }
-                self.expect(&TokKind::RBrace, "'}'")?;
             }
         }
         self.eat_kw("from");
@@ -960,12 +1051,34 @@ impl JsParser {
         Ok(Stmt::ImportCds {
             module,
             binding,
+            is_namespace,
             named,
         })
     }
 
     fn parse_export(&mut self) -> Result<Stmt, Box<PlaygroundDiagnostic>> {
         self.advance(); // 'export'
+        // TypeScript `export interface ...` / `export type ...`
+        if self.check_kw("interface") && matches!(self.peek_n_kind(1), Some(TokKind::Ident(_))) {
+            self.skip_ts_interface();
+            return Ok(Stmt::Empty);
+        }
+        if self.check_kw("type")
+            && matches!(self.peek_n_kind(1), Some(TokKind::Ident(_)))
+            && matches!(self.peek_n_kind(2), Some(TokKind::Eq | TokKind::Lt))
+        {
+            self.skip_ts_type_alias();
+            return Ok(Stmt::Empty);
+        }
+        if self.check_kw("type") && matches!(self.peek_n_kind(1), Some(TokKind::LBrace)) {
+            self.advance(); // 'type'
+            self.skip_balanced(&TokKind::LBrace, &TokKind::RBrace);
+            if self.eat_kw("from") && matches!(self.peek_kind(), TokKind::String(_)) {
+                self.advance();
+            }
+            self.eat_semi();
+            return Ok(Stmt::Empty);
+        }
         if self.eat_kw("default") {
             if self.check_kw("class") {
                 return Ok(Stmt::ExportDefault(Box::new(self.parse_class_decl()?)));
@@ -983,12 +1096,84 @@ impl JsParser {
             self.eat_semi();
             return Ok(Stmt::ExportDefault(Box::new(Stmt::Expr(expr))));
         }
-        self.parse_stmt()
+        // `export { a, b as c } [from './mod.js']`
+        if self.eat(&TokKind::LBrace) {
+            let mut specifiers = Vec::new();
+            while !self.is_eof() && !matches!(self.peek_kind(), TokKind::RBrace) {
+                if self.check_kw("type")
+                    && matches!(self.peek_n_kind(1), Some(TokKind::Ident(s)) if s != "as")
+                {
+                    self.advance();
+                    let _ = self.expect_ident();
+                    if self.eat_kw("as") {
+                        let _ = self.expect_ident();
+                    }
+                    self.eat(&TokKind::Comma);
+                    continue;
+                }
+                let local = self.expect_ident()?;
+                let exported = if self.eat_kw("as") {
+                    self.expect_ident()?
+                } else {
+                    local.clone()
+                };
+                specifiers.push((local, exported));
+                self.eat(&TokKind::Comma);
+            }
+            self.expect(&TokKind::RBrace, "'}'")?;
+            let from_module = if self.eat_kw("from") {
+                if let TokKind::String(m) = self.peek_kind().clone() {
+                    self.advance();
+                    Some(m)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            self.eat_semi();
+            return Ok(Stmt::ExportNamed {
+                decl: None,
+                specifiers,
+                from_module,
+            });
+        }
+        // `export * [as ns] from './mod.js'`
+        if self.eat(&TokKind::Star) {
+            let exported = if self.eat_kw("as") {
+                self.expect_ident()?
+            } else {
+                "*".to_owned()
+            };
+            self.eat_kw("from");
+            let from_module = if let TokKind::String(m) = self.peek_kind().clone() {
+                self.advance();
+                Some(m)
+            } else {
+                None
+            };
+            self.eat_semi();
+            return Ok(Stmt::ExportNamed {
+                decl: None,
+                specifiers: vec![("*".to_owned(), exported)],
+                from_module,
+            });
+        }
+        // `export function ...` / `export async function ...` / `export const ...` / `export class ...`
+        let inner = self.parse_stmt()?;
+        Ok(Stmt::ExportNamed {
+            decl: Some(Box::new(inner)),
+            specifiers: Vec::new(),
+            from_module: None,
+        })
     }
 
     fn parse_var_decl(&mut self) -> Result<Stmt, Box<PlaygroundDiagnostic>> {
         self.advance(); // const / let / var
         let pattern = self.parse_pattern()?;
+        if self.eat(&TokKind::Colon) {
+            self.skip_ts_type();
+        }
         let init = if self.eat(&TokKind::Eq) {
             Some(self.parse_expr()?)
         } else {
@@ -999,6 +1184,9 @@ impl JsParser {
             let mut stmts = vec![Stmt::VarDecl { pattern, init }];
             loop {
                 let p = self.parse_pattern()?;
+                if self.eat(&TokKind::Colon) {
+                    self.skip_ts_type();
+                }
                 let i = if self.eat(&TokKind::Eq) {
                     Some(self.parse_expr()?)
                 } else {
@@ -1071,23 +1259,40 @@ impl JsParser {
         } else {
             String::new()
         };
+        self.skip_ts_generics();
         let params = self.parse_param_list()?;
+        if self.eat(&TokKind::Colon) {
+            self.skip_ts_type();
+        }
         let body = self.parse_block()?;
         Ok(Stmt::FunctionDecl { name, params, body })
     }
 
     fn parse_class_decl(&mut self) -> Result<Stmt, Box<PlaygroundDiagnostic>> {
         self.advance(); // 'class'
-        let name = if matches!(self.peek_kind(), TokKind::Ident(_)) && !self.check_kw("extends") {
+        let name = if matches!(self.peek_kind(), TokKind::Ident(_))
+            && !self.check_kw("extends")
+            && !self.check_kw("implements")
+        {
             self.expect_ident()?
         } else {
             "Service".to_owned()
         };
+        self.skip_ts_generics();
         if self.eat_kw("extends") {
             // Consume base class expression like `cds.ApplicationService`
             let _ = self.expect_ident();
             while self.eat(&TokKind::Dot) {
                 let _ = self.expect_ident();
+            }
+            self.skip_ts_generics();
+        }
+        if self.eat_kw("implements") {
+            while !self.is_eof() && !matches!(self.peek_kind(), TokKind::LBrace) {
+                self.skip_ts_type();
+                if !self.eat(&TokKind::Comma) {
+                    break;
+                }
             }
         }
         self.expect(&TokKind::LBrace, "'{'")?;
@@ -1096,12 +1301,39 @@ impl JsParser {
             if self.eat(&TokKind::Semi) {
                 continue;
             }
-            let _is_async = self.eat_kw("async");
-            let _is_static = self.eat_kw("static");
+            // Skip TS/JS method & field modifiers
+            while self.eat_kw("async")
+                || self.eat_kw("static")
+                || self.eat_kw("public")
+                || self.eat_kw("private")
+                || self.eat_kw("protected")
+                || self.eat_kw("readonly")
+                || self.eat_kw("override")
+            {}
+            if matches!(self.peek_kind(), TokKind::RBrace) {
+                break;
+            }
             let mname = self.expect_ident()?;
-            let params = self.parse_param_list()?;
-            let body = self.parse_block()?;
-            methods.push((mname, params, body));
+            self.skip_ts_generics();
+            if matches!(self.peek_kind(), TokKind::LParen) {
+                let params = self.parse_param_list()?;
+                if self.eat(&TokKind::Colon) {
+                    self.skip_ts_type();
+                }
+                let body = self.parse_block()?;
+                methods.push((mname, params, body));
+            } else {
+                // Class field declaration (e.g. `private client?: any = null;`)
+                self.eat(&TokKind::Question);
+                self.eat(&TokKind::Bang);
+                if self.eat(&TokKind::Colon) {
+                    self.skip_ts_type();
+                }
+                if self.eat(&TokKind::Eq) {
+                    let _ = self.parse_assignment()?;
+                }
+                self.eat_semi();
+            }
         }
         self.expect(&TokKind::RBrace, "'}'")?;
         Ok(Stmt::ClassDecl { name, methods })
@@ -1111,8 +1343,18 @@ impl JsParser {
         self.expect(&TokKind::LParen, "'('")?;
         let mut params = Vec::new();
         while !self.is_eof() && !matches!(self.peek_kind(), TokKind::RParen) {
+            while self.eat_kw("public")
+                || self.eat_kw("private")
+                || self.eat_kw("protected")
+                || self.eat_kw("readonly")
+            {}
             let rest = self.eat(&TokKind::Spread);
             let pattern = self.parse_pattern()?;
+            // Optional TS parameter `?` and type annotation `: Type`
+            self.eat(&TokKind::Question);
+            if self.eat(&TokKind::Colon) {
+                self.skip_ts_type();
+            }
             let default = if self.eat(&TokKind::Eq) {
                 Some(self.parse_assignment()?)
             } else {
@@ -1288,6 +1530,7 @@ impl JsParser {
             TokKind::PlusEq => Some(AssignOp::AddAssign),
             TokKind::MinusEq => Some(AssignOp::SubAssign),
             TokKind::StarEq => Some(AssignOp::MulAssign),
+            TokKind::StarStarEq => Some(AssignOp::PowAssign),
             TokKind::SlashEq => Some(AssignOp::DivAssign),
             _ => None,
         };
@@ -1302,6 +1545,7 @@ impl JsParser {
     fn try_parse_arrow_fn(&mut self) -> Result<Option<Expr>, Box<PlaygroundDiagnostic>> {
         let saved = self.pos;
         let _is_async = self.eat_kw("async");
+        self.skip_ts_generics();
 
         // Single-ident arrow: `x => ...`
         if let TokKind::Ident(name) = self.peek_kind().clone()
@@ -1321,17 +1565,21 @@ impl JsParser {
             }));
         }
 
-        // Parenthesized params arrow: `(a, b) => ...`
+        // Parenthesized params arrow: `(a, b) => ...` or `(a: string): number => ...`
         if matches!(self.peek_kind(), TokKind::LParen)
             && let Ok(params) = self.parse_param_list()
-            && self.eat(&TokKind::Arrow)
         {
-            let body = self.parse_arrow_body()?;
-            return Ok(Some(Expr::Function {
-                name: None,
-                params,
-                body,
-            }));
+            if self.eat(&TokKind::Colon) {
+                self.skip_ts_type();
+            }
+            if self.eat(&TokKind::Arrow) {
+                let body = self.parse_arrow_body()?;
+                return Ok(Some(Expr::Function {
+                    name: None,
+                    params,
+                    body,
+                }));
+            }
         }
 
         self.pos = saved;
@@ -1442,7 +1690,7 @@ impl JsParser {
     }
 
     fn parse_multiplicative(&mut self) -> Result<Expr, Box<PlaygroundDiagnostic>> {
-        let mut left = self.parse_unary()?;
+        let mut left = self.parse_exponentiation()?;
         loop {
             let op = match self.peek_kind() {
                 TokKind::Star => Some(BinOp::Mul),
@@ -1452,10 +1700,20 @@ impl JsParser {
             };
             let Some(op) = op else { break };
             self.advance();
-            let right = self.parse_unary()?;
+            let right = self.parse_exponentiation()?;
             left = Expr::Binary(op, Box::new(left), Box::new(right));
         }
         Ok(left)
+    }
+
+    fn parse_exponentiation(&mut self) -> Result<Expr, Box<PlaygroundDiagnostic>> {
+        let base = self.parse_unary()?;
+        if self.eat(&TokKind::StarStar) {
+            // Right-associative: `2 ** 3 ** 2 === 2 ** (3 ** 2)`
+            let exp = self.parse_exponentiation()?;
+            return Ok(Expr::Binary(BinOp::Pow, Box::new(base), Box::new(exp)));
+        }
+        Ok(base)
     }
 
     fn parse_unary(&mut self) -> Result<Expr, Box<PlaygroundDiagnostic>> {
@@ -1540,6 +1798,49 @@ impl JsParser {
                     args,
                     optional: false,
                 };
+            } else if !self.peek().had_newline_before
+                && matches!(self.peek_kind(), TokKind::Template(_))
+            {
+                let TokKind::Template(chunks) = self.advance().kind else {
+                    unreachable!()
+                };
+                let (quasis, exprs) = self.split_template_chunks(chunks)?;
+                expr = Expr::TaggedTemplate {
+                    tag: Box::new(expr),
+                    quasis,
+                    exprs,
+                };
+            } else if matches!(self.peek_kind(), TokKind::Lt) && self.try_skip_ts_call_generics() {
+                let args = self.parse_call_args()?;
+                expr = Expr::Call {
+                    callee: Box::new(expr),
+                    args,
+                    optional: false,
+                };
+            } else if !self.peek().had_newline_before
+                && (self.eat_kw("as") || self.eat_kw("satisfies"))
+            {
+                // TypeScript `expr as Type` / `expr satisfies Type` assertion
+                self.skip_ts_type();
+            } else if !self.peek().had_newline_before
+                && matches!(self.peek_kind(), TokKind::Bang)
+                && matches!(
+                    self.peek_n_kind(1),
+                    Some(
+                        TokKind::Dot
+                            | TokKind::OptChain
+                            | TokKind::LBracket
+                            | TokKind::LParen
+                            | TokKind::Semi
+                            | TokKind::Comma
+                            | TokKind::RParen
+                            | TokKind::RBracket
+                            | TokKind::RBrace
+                    )
+                )
+            {
+                // TypeScript non-null postfix assertion `expr!.prop`
+                self.advance();
             } else if !self.peek().had_newline_before && self.eat(&TokKind::PlusPlus) {
                 expr = Expr::Update {
                     target: Box::new(expr),
@@ -1596,6 +1897,9 @@ impl JsParser {
                     optional: false,
                 };
             }
+            if matches!(self.peek_kind(), TokKind::Lt) {
+                let _ = self.try_skip_ts_call_generics();
+            }
             let args = if matches!(self.peek_kind(), TokKind::LParen) {
                 self.parse_call_args()?
             } else {
@@ -1605,6 +1909,28 @@ impl JsParser {
                 callee: Box::new(callee),
                 args,
             });
+        }
+
+        // Handle `import.meta` (e.g. `import.meta.dirname`, `import.meta.url`)
+        if self.check_kw("import")
+            && matches!(self.peek_n_kind(1), Some(TokKind::Dot))
+            && matches!(self.peek_n_kind(2), Some(TokKind::Ident(s)) if s == "meta")
+        {
+            self.advance(); // import
+            self.advance(); // .
+            self.advance(); // meta
+            let dir = self
+                .file_name
+                .rsplit_once('/')
+                .map(|(d, _)| d.to_owned())
+                .unwrap_or_else(|| ".".to_owned());
+            return Ok(Expr::Object(vec![
+                ObjEntry::Prop("dirname".into(), Expr::String(dir)),
+                ObjEntry::Prop(
+                    "url".into(),
+                    Expr::String(format!("file:///{}", self.file_name)),
+                ),
+            ]));
         }
 
         let tok = self.peek().clone();
@@ -1685,9 +2011,199 @@ impl JsParser {
         } else {
             None
         };
+        self.skip_ts_generics();
         let params = self.parse_param_list()?;
+        if self.eat(&TokKind::Colon) {
+            self.skip_ts_type();
+        }
         let body = self.parse_block()?;
         Ok(Expr::Function { name, params, body })
+    }
+
+    fn split_template_chunks(
+        &self,
+        chunks: Vec<RawTemplateChunk>,
+    ) -> Result<(Vec<String>, Vec<Expr>), Box<PlaygroundDiagnostic>> {
+        let mut quasis = Vec::new();
+        let mut exprs = Vec::new();
+        let mut cur = String::new();
+        for ch in chunks {
+            match ch {
+                RawTemplateChunk::Lit(l) => cur.push_str(&l),
+                RawTemplateChunk::ExprSrc(src) => {
+                    quasis.push(std::mem::take(&mut cur));
+                    let mut sub = JsParser {
+                        file_name: self.file_name.clone(),
+                        tokens: JsLexer::new(&src).tokenize(),
+                        pos: 0,
+                    };
+                    exprs.push(sub.parse_expr()?);
+                }
+            }
+        }
+        quasis.push(cur);
+        Ok((quasis, exprs))
+    }
+
+    // -----------------------------------------------------------------------
+    // TypeScript Type-Annotation Stripping Helpers
+    // -----------------------------------------------------------------------
+
+    fn skip_balanced(&mut self, open: &TokKind, close: &TokKind) {
+        if !self.eat(open) {
+            return;
+        }
+        let mut depth = 1usize;
+        while !self.is_eof() && depth > 0 {
+            if self.peek_kind() == open {
+                depth += 1;
+            } else if self.peek_kind() == close {
+                depth -= 1;
+            }
+            self.advance();
+        }
+    }
+
+    fn skip_ts_generics(&mut self) {
+        if !matches!(self.peek_kind(), TokKind::Lt) {
+            return;
+        }
+        self.advance(); // '<'
+        let mut depth = 1usize;
+        while !self.is_eof() && depth > 0 {
+            match self.peek_kind() {
+                TokKind::Lt => {
+                    depth += 1;
+                    self.advance();
+                }
+                TokKind::Gt => {
+                    depth -= 1;
+                    self.advance();
+                }
+                TokKind::LBrace => self.skip_balanced(&TokKind::LBrace, &TokKind::RBrace),
+                TokKind::LParen => self.skip_balanced(&TokKind::LParen, &TokKind::RParen),
+                TokKind::LBracket => self.skip_balanced(&TokKind::LBracket, &TokKind::RBracket),
+                _ => {
+                    self.advance();
+                }
+            }
+        }
+    }
+
+    fn try_skip_ts_call_generics(&mut self) -> bool {
+        if !matches!(self.peek_kind(), TokKind::Lt) {
+            return false;
+        }
+        let saved = self.pos;
+        self.advance(); // '<'
+        let mut depth = 1usize;
+        while !self.is_eof() && depth > 0 {
+            match self.peek_kind() {
+                TokKind::Lt => {
+                    depth += 1;
+                    self.advance();
+                }
+                TokKind::Gt => {
+                    depth -= 1;
+                    self.advance();
+                }
+                TokKind::Semi | TokKind::Eof => {
+                    self.pos = saved;
+                    return false;
+                }
+                TokKind::LBrace => self.skip_balanced(&TokKind::LBrace, &TokKind::RBrace),
+                TokKind::LParen => self.skip_balanced(&TokKind::LParen, &TokKind::RParen),
+                TokKind::LBracket => self.skip_balanced(&TokKind::LBracket, &TokKind::RBracket),
+                _ => {
+                    self.advance();
+                }
+            }
+        }
+        if depth == 0 && matches!(self.peek_kind(), TokKind::LParen) {
+            true
+        } else {
+            self.pos = saved;
+            false
+        }
+    }
+
+    fn skip_ts_interface(&mut self) {
+        self.advance(); // 'interface'
+        if matches!(self.peek_kind(), TokKind::Ident(_)) {
+            self.advance();
+        }
+        self.skip_ts_generics();
+        if self.eat_kw("extends") {
+            while !self.is_eof() && !matches!(self.peek_kind(), TokKind::LBrace) {
+                self.skip_ts_type();
+                if !self.eat(&TokKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.skip_balanced(&TokKind::LBrace, &TokKind::RBrace);
+        self.eat_semi();
+    }
+
+    fn skip_ts_type_alias(&mut self) {
+        self.advance(); // 'type'
+        if matches!(self.peek_kind(), TokKind::Ident(_)) {
+            self.advance();
+        }
+        self.skip_ts_generics();
+        if self.eat(&TokKind::Eq) {
+            self.skip_ts_type();
+        }
+        self.eat_semi();
+    }
+
+    fn skip_ts_type(&mut self) {
+        self.skip_ts_type_atom();
+        while self.eat(&TokKind::Pipe) || self.eat(&TokKind::Amp) {
+            self.skip_ts_type_atom();
+        }
+    }
+
+    fn skip_ts_type_atom(&mut self) {
+        // Optional leading union/intersection pipe or modifiers
+        self.eat(&TokKind::Pipe);
+        self.eat(&TokKind::Amp);
+        while self.eat_kw("readonly") || self.eat_kw("keyof") || self.eat_kw("typeof") {}
+
+        match self.peek_kind() {
+            TokKind::LBrace => self.skip_balanced(&TokKind::LBrace, &TokKind::RBrace),
+            TokKind::LBracket => self.skip_balanced(&TokKind::LBracket, &TokKind::RBracket),
+            TokKind::LParen => {
+                self.skip_balanced(&TokKind::LParen, &TokKind::RParen);
+                if self.eat(&TokKind::Arrow) {
+                    self.skip_ts_type();
+                }
+            }
+            TokKind::String(_) | TokKind::Number(_) => {
+                self.advance();
+            }
+            TokKind::Minus => {
+                self.advance();
+                if matches!(self.peek_kind(), TokKind::Number(_)) {
+                    self.advance();
+                }
+            }
+            TokKind::Ident(_) => {
+                self.advance();
+                while self.eat(&TokKind::Dot) {
+                    if matches!(self.peek_kind(), TokKind::Ident(_)) {
+                        self.advance();
+                    }
+                }
+                self.skip_ts_generics();
+            }
+            _ => {}
+        }
+
+        // Array suffixes `T[]` or indexed access `T['key']`
+        while matches!(self.peek_kind(), TokKind::LBracket) {
+            self.skip_balanced(&TokKind::LBracket, &TokKind::RBracket);
+        }
     }
 
     fn parse_object_literal(&mut self) -> Result<Expr, Box<PlaygroundDiagnostic>> {
@@ -1703,6 +2219,11 @@ impl JsParser {
                 let v = self.parse_assignment()?;
                 entries.push(ObjEntry::Computed(k, v));
             } else {
+                // Support `{ async foo(a: string): Promise<void> { ... } }`
+                if self.check_kw("async") && matches!(self.peek_n_kind(1), Some(TokKind::Ident(_)))
+                {
+                    self.advance();
+                }
                 let key = match self.peek_kind().clone() {
                     TokKind::Ident(s) | TokKind::String(s) => {
                         self.advance();
@@ -1717,8 +2238,12 @@ impl JsParser {
                 if self.eat(&TokKind::Colon) {
                     let val = self.parse_assignment()?;
                     entries.push(ObjEntry::Prop(key, val));
-                } else if matches!(self.peek_kind(), TokKind::LParen) {
+                } else if matches!(self.peek_kind(), TokKind::LParen | TokKind::Lt) {
+                    self.skip_ts_generics();
                     let params = self.parse_param_list()?;
+                    if self.eat(&TokKind::Colon) {
+                        self.skip_ts_type();
+                    }
                     let body = self.parse_block()?;
                     entries.push(ObjEntry::Prop(
                         key,
@@ -1821,6 +2346,7 @@ enum NativeFn {
     Console(ConsoleLevel),
     CqlStart(CqlKind),
     CqlMethod,
+    CqlColumnProxy,
     RemoteMethod,
     // SAP AI SDK & Cloud SDK & Agentic JS Shims
     OrchestrationClientCtor,
@@ -1839,6 +2365,16 @@ enum NativeFn {
     StateGraphCompiledInvoke,
     LiteLlmCompletion,
     LiteLlmEmbedding,
+    RptClientCtor,
+    RptPredict,
+    TextSplitterCtor,
+    TextSplitterMethod(&'static str),
+    TextLoaderCtor,
+    TextLoaderLoad,
+    PathFn(&'static str),
+    DotenvConfig,
+    NoOpFn,
+    ProcessCwd,
     // Test runner & assertions
     TestDescribe,
     TestIt,
@@ -1997,6 +2533,12 @@ pub struct CapJsSession<'a, 'm> {
     messaging_only_mode: bool,
     req_state: Rc<RefCell<ReqRuntimeState>>,
     call_depth: usize,
+    // Multi-file workspace module resolution state
+    current_file_stack: Vec<String>,
+    module_cache: BTreeMap<String, JsValue>,
+    loading_modules: std::collections::BTreeSet<String>,
+    current_exports: Option<Rc<RefCell<BTreeMap<String, JsValue>>>>,
+    collected_cql_cols: Vec<String>,
     // Test runner state
     suite_stack: Vec<String>,
     test_results: Vec<TestCaseOutcome>,
@@ -2062,6 +2604,11 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
             messaging_only_mode: false,
             req_state: Rc::new(RefCell::new(ReqRuntimeState::default())),
             call_depth: 0,
+            current_file_stack: Vec::new(),
+            module_cache: BTreeMap::new(),
+            loading_modules: std::collections::BTreeSet::new(),
+            current_exports: None,
+            collected_cql_cols: Vec::new(),
             suite_stack: Vec::new(),
             test_results: Vec::new(),
             before_each_hooks: Vec::new(),
@@ -2079,7 +2626,10 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
         // Also register intra-workspace `messaging.on(...)` subscribers from sibling services
         if let Some(all_bindings) = js_bindings {
             session.messaging_only_mode = true;
-            for progs in all_bindings.values() {
+            for (svc_key, progs) in all_bindings {
+                if svc_key == "__workspace_modules__" {
+                    continue;
+                }
                 for prog in progs {
                     if !loaded_files.contains(&prog.file_name) {
                         loaded_files.insert(prog.file_name.clone());
@@ -2192,15 +2742,40 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
         // Math
         let mut math_ns = BTreeMap::new();
         for name in [
-            "round", "floor", "ceil", "max", "min", "abs", "trunc", "pow", "sqrt",
+            "round", "floor", "ceil", "max", "min", "abs", "trunc", "pow", "sqrt", "sin", "cos",
+            "tan", "asin", "acos", "atan", "atan2", "log", "log10", "exp", "sign",
         ] {
             math_ns.insert(name.into(), JsValue::Native(NativeFn::MathFn(name)));
         }
         math_ns.insert("PI".into(), JsValue::Number(std::f64::consts::PI));
+        math_ns.insert("E".into(), JsValue::Number(std::f64::consts::E));
         Env::define(
             &self.global_env,
             "Math".into(),
             JsValue::Object(Rc::new(RefCell::new(math_ns))),
+        );
+
+        // Node-compatible `__dirname`, `__filename`, `process`
+        Env::define(
+            &self.global_env,
+            "__dirname".into(),
+            JsValue::String(".".into()),
+        );
+        Env::define(
+            &self.global_env,
+            "__filename".into(),
+            JsValue::String("index.js".into()),
+        );
+        let mut proc_map = BTreeMap::new();
+        proc_map.insert(
+            "env".into(),
+            JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))),
+        );
+        proc_map.insert("cwd".into(), JsValue::Native(NativeFn::ProcessCwd));
+        Env::define(
+            &self.global_env,
+            "process".into(),
+            JsValue::Object(Rc::new(RefCell::new(proc_map))),
         );
 
         // Date
@@ -2327,8 +2902,13 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
         JsValue::Object(Rc::new(RefCell::new(cds_map)))
     }
 
-    fn load_module(&self, mod_name: &str) -> JsValue {
-        match mod_name {
+    fn load_module(&mut self, mod_name: &str) -> Result<JsValue, JsError> {
+        // Resolve relative multi-file workspace imports (`./helper/ai-helper.js`, `../utils/db`)
+        if mod_name.starts_with("./") || mod_name.starts_with("../") || mod_name == "." {
+            return self.load_workspace_module(mod_name);
+        }
+
+        let val = match mod_name {
             "@sap/cds" => self.build_cds_object(),
             m if m.starts_with("@sap/cds/") => self.build_cds_object(),
             "@sap-ai-sdk/orchestration" => {
@@ -2363,6 +2943,29 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
                 );
                 JsValue::Object(Rc::new(RefCell::new(m)))
             }
+            "@sap-ai-sdk/rpt" => {
+                let mut m = BTreeMap::new();
+                m.insert("RptClient".into(), JsValue::Native(NativeFn::RptClientCtor));
+                JsValue::Object(Rc::new(RefCell::new(m)))
+            }
+            "@langchain/textsplitters" | "langchain/text_splitter" => {
+                let mut m = BTreeMap::new();
+                m.insert(
+                    "RecursiveCharacterTextSplitter".into(),
+                    JsValue::Native(NativeFn::TextSplitterCtor),
+                );
+                JsValue::Object(Rc::new(RefCell::new(m)))
+            }
+            "@langchain/classic/document_loaders/fs/text"
+            | "langchain/document_loaders/fs/text"
+            | "@langchain/community/document_loaders/fs/text" => {
+                let mut m = BTreeMap::new();
+                m.insert(
+                    "TextLoader".into(),
+                    JsValue::Native(NativeFn::TextLoaderCtor),
+                );
+                JsValue::Object(Rc::new(RefCell::new(m)))
+            }
             "@sap-cloud-sdk/http-client" => {
                 let mut m = BTreeMap::new();
                 m.insert(
@@ -2393,56 +2996,265 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
                 );
                 JsValue::Object(Rc::new(RefCell::new(m)))
             }
+            "path" | "node:path" => build_path_module(),
+            "dotenv/config" => JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))),
+            "dotenv" => {
+                let mut m = BTreeMap::new();
+                m.insert("config".into(), JsValue::Native(NativeFn::DotenvConfig));
+                JsValue::Object(Rc::new(RefCell::new(m)))
+            }
+            "node:test" | "test" => {
+                let mut m = BTreeMap::new();
+                m.insert("describe".into(), JsValue::Native(NativeFn::TestDescribe));
+                m.insert("suite".into(), JsValue::Native(NativeFn::TestDescribe));
+                m.insert("it".into(), JsValue::Native(NativeFn::TestIt));
+                m.insert("test".into(), JsValue::Native(NativeFn::TestIt));
+                m.insert(
+                    "before".into(),
+                    JsValue::Native(NativeFn::TestHook("before")),
+                );
+                m.insert("after".into(), JsValue::Native(NativeFn::TestHook("after")));
+                m.insert(
+                    "beforeEach".into(),
+                    JsValue::Native(NativeFn::TestHook("beforeEach")),
+                );
+                m.insert(
+                    "afterEach".into(),
+                    JsValue::Native(NativeFn::TestHook("afterEach")),
+                );
+                m.insert("default".into(), JsValue::Native(NativeFn::TestIt));
+                JsValue::Object(Rc::new(RefCell::new(m)))
+            }
             "assert" | "node:assert" | "node:assert/strict" => build_assert_object(),
             _ => JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))),
-        }
+        };
+        Ok(val)
     }
 
-    fn load_program(&mut self, prog: &JsProgram) -> Result<(), JsError> {
+    fn load_workspace_module(&mut self, specifier: &str) -> Result<JsValue, JsError> {
+        self.fuel.consume(1)?;
+        let current_file = self
+            .current_file_stack
+            .last()
+            .map(String::as_str)
+            .unwrap_or("");
+        let candidates = resolve_relative_candidates(current_file, specifier);
+
+        // First look up matching workspace file in CapDatabase
+        let mut matched: Option<(String, String)> = None;
+        for cand in &candidates {
+            if let Some((path, content)) = self.db.find_workspace_file(cand) {
+                matched = Some((path.to_owned(), content.to_owned()));
+                break;
+            }
+        }
+
+        // Also check pre-parsed programs in `js_bindings` if not found in db.workspace_files
+        let mut pre_parsed: Option<JsProgram> = None;
+        if let Some(bindings) = self.js_bindings {
+            for cand in &candidates {
+                for progs in bindings.values() {
+                    if let Some(p) = progs.iter().find(|p| {
+                        let norm = p.file_name.replace('\\', "/");
+                        let norm_trimmed = norm.trim_start_matches("./");
+                        norm_trimmed.eq_ignore_ascii_case(cand)
+                    }) {
+                        pre_parsed = Some(p.clone());
+                        if matched.is_none() {
+                            matched = Some((p.file_name.clone(), String::new()));
+                        }
+                        break;
+                    }
+                }
+                if pre_parsed.is_some() {
+                    break;
+                }
+            }
+        }
+
+        let Some((resolved_path, raw_content)) = matched else {
+            return Ok(JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))));
+        };
+
+        let cache_key = resolved_path.to_ascii_lowercase();
+        if let Some(cached) = self.module_cache.get(&cache_key) {
+            return Ok(cached.clone());
+        }
+        if self.loading_modules.contains(&cache_key) {
+            return Ok(JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))));
+        }
+
+        if cache_key.ends_with(".json") {
+            let v: Value = serde_json::from_str(&raw_content).map_err(|e| {
+                JsError::Runtime(format!("Invalid JSON module '{resolved_path}': {e}"))
+            })?;
+            let jsv = json_to_js(&v);
+            self.module_cache.insert(cache_key, jsv.clone());
+            return Ok(jsv);
+        }
+
+        let prog = if let Some(p) = pre_parsed {
+            p
+        } else {
+            parse_js_handler(&raw_content, &resolved_path)
+                .map_err(|d| JsError::Runtime(format!("{}: {}", d.file, d.message)))?
+        };
+
+        self.loading_modules.insert(cache_key.clone());
+        let mod_val = self.eval_workspace_module(&prog);
+        self.loading_modules.remove(&cache_key);
+
+        let exported = mod_val?;
+        self.module_cache.insert(cache_key, exported.clone());
+        Ok(exported)
+    }
+
+    fn eval_workspace_module(&mut self, prog: &JsProgram) -> Result<JsValue, JsError> {
         let mod_env = Env::new(Some(Rc::clone(&self.global_env)));
-        let exports_obj = JsValue::Object(Rc::new(RefCell::new(BTreeMap::new())));
+        let exports_map = Rc::new(RefCell::new(BTreeMap::new()));
+        let exports_obj = JsValue::Object(Rc::clone(&exports_map));
         let mut module_map = BTreeMap::new();
         module_map.insert("exports".into(), exports_obj.clone());
         let module_obj = JsValue::Object(Rc::new(RefCell::new(module_map)));
         Env::define(&mod_env, "module".into(), module_obj.clone());
         Env::define(&mod_env, "exports".into(), exports_obj);
+        let dir = prog
+            .file_name
+            .replace('\\', "/")
+            .rsplit_once('/')
+            .map(|(d, _)| d.to_owned())
+            .unwrap_or_else(|| ".".to_owned());
+        Env::define(&mod_env, "__dirname".into(), JsValue::String(dir));
+        Env::define(
+            &mod_env,
+            "__filename".into(),
+            JsValue::String(prog.file_name.clone()),
+        );
+
+        let prev_exports = self.current_exports.replace(Rc::clone(&exports_map));
+        self.current_file_stack.push(prog.file_name.clone());
+
+        let mut default_export: Option<JsValue> = None;
+        let run_res = (|| -> Result<(), JsError> {
+            for stmt in &prog.statements {
+                if let Stmt::ExportDefault(inner) = stmt {
+                    let v = self.eval_export_default_inner(inner, &mod_env)?;
+                    exports_map.borrow_mut().insert("default".into(), v.clone());
+                    default_export = Some(v);
+                } else {
+                    let flow = self.exec_stmt(stmt, &mod_env, &self.service_obj.clone())?;
+                    if let ControlFlow::Throw(err) = flow {
+                        return Err(JsError::Runtime(js_to_string(&err)));
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        self.current_file_stack.pop();
+        self.current_exports = prev_exports;
+        run_res?;
+
+        // Check if CJS `module.exports = ...` replaced the original exports object
+        if let JsValue::Object(m) = &module_obj
+            && let Some(cjs_exp) = m.borrow().get("exports").cloned()
+        {
+            let is_same_obj = match &cjs_exp {
+                JsValue::Object(rc) => Rc::ptr_eq(rc, &exports_map),
+                _ => false,
+            };
+            if !is_same_obj {
+                return Ok(cjs_exp);
+            }
+        }
+
+        if let Some(def) = default_export
+            && exports_map.borrow().len() == 1
+            && exports_map.borrow().contains_key("default")
+        {
+            // Keep namespace object with `default` key so both `import * as X` and `import X` work!
+            let _ = def;
+        }
+
+        Ok(JsValue::Object(exports_map))
+    }
+
+    fn eval_export_default_inner(
+        &mut self,
+        inner: &Stmt,
+        mod_env: &Rc<RefCell<Env>>,
+    ) -> Result<JsValue, JsError> {
+        match inner {
+            Stmt::ClassDecl { name, methods } => {
+                let cls = self.make_class(name, methods, mod_env);
+                Env::define(mod_env, name.clone(), cls.clone());
+                Ok(cls)
+            }
+            Stmt::FunctionDecl { name, params, body } => {
+                let f = JsValue::Closure(JsClosure {
+                    params: params.clone(),
+                    body: body.clone(),
+                    env: Rc::clone(mod_env),
+                });
+                if !name.is_empty() {
+                    Env::define(mod_env, name.clone(), f.clone());
+                }
+                Ok(f)
+            }
+            Stmt::Expr(e) => self.eval_expr(e, mod_env, &self.service_obj.clone()),
+            other => {
+                self.exec_stmt(other, mod_env, &self.service_obj.clone())?;
+                Ok(JsValue::Undefined)
+            }
+        }
+    }
+
+    fn load_program(&mut self, prog: &JsProgram) -> Result<(), JsError> {
+        let mod_env = Env::new(Some(Rc::clone(&self.global_env)));
+        let exports_map = Rc::new(RefCell::new(BTreeMap::new()));
+        let exports_obj = JsValue::Object(Rc::clone(&exports_map));
+        let mut module_map = BTreeMap::new();
+        module_map.insert("exports".into(), exports_obj.clone());
+        let module_obj = JsValue::Object(Rc::new(RefCell::new(module_map)));
+        Env::define(&mod_env, "module".into(), module_obj.clone());
+        Env::define(&mod_env, "exports".into(), exports_obj);
+        let dir = prog
+            .file_name
+            .replace('\\', "/")
+            .rsplit_once('/')
+            .map(|(d, _)| d.to_owned())
+            .unwrap_or_else(|| ".".to_owned());
+        Env::define(&mod_env, "__dirname".into(), JsValue::String(dir));
+        Env::define(
+            &mod_env,
+            "__filename".into(),
+            JsValue::String(prog.file_name.clone()),
+        );
+
+        let prev_exports = self.current_exports.replace(Rc::clone(&exports_map));
+        self.current_file_stack.push(prog.file_name.clone());
 
         let mut default_export: Option<JsValue> = None;
 
-        for stmt in &prog.statements {
-            if let Stmt::ExportDefault(inner) = stmt {
-                match inner.as_ref() {
-                    Stmt::ClassDecl { name, methods } => {
-                        let cls = self.make_class(name, methods, &mod_env);
-                        Env::define(&mod_env, name.clone(), cls.clone());
-                        default_export = Some(cls);
+        let run_res = (|| -> Result<(), JsError> {
+            for stmt in &prog.statements {
+                if let Stmt::ExportDefault(inner) = stmt {
+                    let v = self.eval_export_default_inner(inner, &mod_env)?;
+                    exports_map.borrow_mut().insert("default".into(), v.clone());
+                    default_export = Some(v);
+                } else {
+                    let flow = self.exec_stmt(stmt, &mod_env, &self.service_obj.clone())?;
+                    if let ControlFlow::Throw(err) = flow {
+                        return Err(JsError::Runtime(js_to_string(&err)));
                     }
-                    Stmt::FunctionDecl { name, params, body } => {
-                        let f = JsValue::Closure(JsClosure {
-                            params: params.clone(),
-                            body: body.clone(),
-                            env: Rc::clone(&mod_env),
-                        });
-                        if !name.is_empty() {
-                            Env::define(&mod_env, name.clone(), f.clone());
-                        }
-                        default_export = Some(f);
-                    }
-                    Stmt::Expr(e) => {
-                        let v = self.eval_expr(e, &mod_env, &self.service_obj.clone())?;
-                        default_export = Some(v);
-                    }
-                    other => {
-                        self.exec_stmt(other, &mod_env, &self.service_obj.clone())?;
-                    }
-                }
-            } else {
-                let flow = self.exec_stmt(stmt, &mod_env, &self.service_obj.clone())?;
-                if let ControlFlow::Throw(err) = flow {
-                    return Err(JsError::Runtime(js_to_string(&err)));
                 }
             }
-        }
+            Ok(())
+        })();
+
+        self.current_file_stack.pop();
+        self.current_exports = prev_exports;
+        run_res?;
 
         // Check `export default` or `module.exports`
         let exported = default_export.or_else(|| {
@@ -2710,11 +3522,21 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
             Stmt::ImportCds {
                 module,
                 binding,
+                is_namespace,
                 named,
             } => {
-                let mod_obj = self.load_module(module);
+                let mod_obj = self.load_module(module)?;
                 if let Some(b) = binding {
-                    Env::define(env, b.clone(), mod_obj.clone());
+                    let bound = if *is_namespace {
+                        mod_obj.clone()
+                    } else if let JsValue::Object(m) = &mod_obj
+                        && let Some(def) = m.borrow().get("default").cloned()
+                    {
+                        def
+                    } else {
+                        mod_obj.clone()
+                    };
+                    Env::define(env, b.clone(), bound);
                 }
                 for (orig, local) in named {
                     let val = if module == "@sap/cds" || module.starts_with("@sap/cds/") {
@@ -2729,6 +3551,64 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
                         self.get_property(&mod_obj, orig)?
                     };
                     Env::define(env, local.clone(), val);
+                }
+                Ok(ControlFlow::Normal)
+            }
+            Stmt::ExportNamed {
+                decl,
+                specifiers,
+                from_module,
+            } => {
+                if let Some(src_mod_name) = from_module {
+                    let src_mod = self.load_module(src_mod_name)?;
+                    if let Some(exp_rc) = self.current_exports.clone() {
+                        let mut exp_map = exp_rc.borrow_mut();
+                        for (local, exported) in specifiers {
+                            if local == "*" {
+                                if exported == "*" {
+                                    if let JsValue::Object(sm) = &src_mod {
+                                        for (k, v) in sm.borrow().iter() {
+                                            if k != "default" {
+                                                exp_map.insert(k.clone(), v.clone());
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    exp_map.insert(exported.clone(), src_mod.clone());
+                                }
+                            } else {
+                                let v = self.get_property(&src_mod, local)?;
+                                exp_map.insert(exported.clone(), v);
+                            }
+                        }
+                    }
+                    return Ok(ControlFlow::Normal);
+                }
+
+                if let Some(inner) = decl {
+                    let flow = self.exec_stmt(inner, env, this_val)?;
+                    if !matches!(flow, ControlFlow::Normal) {
+                        return Ok(flow);
+                    }
+                    if let Some(exp_rc) = self.current_exports.clone() {
+                        let mut names = Vec::new();
+                        collect_stmt_declared_names(inner, &mut names);
+                        let mut exp_map = exp_rc.borrow_mut();
+                        for name in names {
+                            if let Some(v) = Env::get(env, &name) {
+                                exp_map.insert(name, v);
+                            }
+                        }
+                    }
+                    return Ok(ControlFlow::Normal);
+                }
+
+                if let Some(exp_rc) = self.current_exports.clone() {
+                    let mut exp_map = exp_rc.borrow_mut();
+                    for (local, exported) in specifiers {
+                        let v = Env::get(env, local).unwrap_or(JsValue::Undefined);
+                        exp_map.insert(exported.clone(), v);
+                    }
                 }
                 Ok(ControlFlow::Normal)
             }
@@ -3050,6 +3930,85 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
                 }
                 Ok(JsValue::String(out))
             }
+            Expr::TaggedTemplate { tag, quasis, exprs } => {
+                let mut eval_vals = Vec::with_capacity(exprs.len());
+                for e in exprs {
+                    eval_vals.push(self.eval_expr(e, env, this_val)?);
+                }
+                let mut interp = String::new();
+                for (i, q) in quasis.iter().enumerate() {
+                    interp.push_str(q);
+                    if let Some(v) = eval_vals.get(i) {
+                        interp.push_str(&js_to_string(v));
+                    }
+                }
+
+                // Special handling for CQL tagged templates:
+                // `SELECT.one`from Books where ID = ${id}``, `SELECT`from Books``, `SELECT.from(Books).where`ID = ${id}``
+                if let Expr::Member {
+                    object, property, ..
+                } = tag.as_ref()
+                {
+                    let receiver = self.eval_expr(object, env, this_val)?;
+                    match &receiver {
+                        JsValue::Native(NativeFn::CqlStart(kind)) => {
+                            let mut b = CqlBuilder::new(*kind);
+                            apply_cql_tagged_method(&mut b, property, &interp);
+                            return Ok(JsValue::Cql(Rc::new(RefCell::new(b))));
+                        }
+                        JsValue::Cql(b_rc) => {
+                            let mut b = b_rc.borrow().clone();
+                            apply_cql_tagged_method(&mut b, property, &interp);
+                            return Ok(JsValue::Cql(Rc::new(RefCell::new(b))));
+                        }
+                        JsValue::Object(map) => {
+                            if let Some(fn_val) = map.borrow().get(property).cloned() {
+                                let strings_arr = JsValue::Array(Rc::new(RefCell::new(
+                                    quasis.iter().map(|s| JsValue::String(s.clone())).collect(),
+                                )));
+                                let mut call_args = Vec::with_capacity(1 + eval_vals.len());
+                                call_args.push(strings_arr);
+                                call_args.extend(eval_vals);
+                                return self.call_value(&fn_val, &receiver, call_args);
+                            }
+                            return Ok(JsValue::String(interp));
+                        }
+                        _ => return Ok(JsValue::String(interp)),
+                    }
+                }
+
+                let tag_val = self.eval_expr(tag, env, this_val)?;
+                match &tag_val {
+                    JsValue::Native(NativeFn::CqlStart(kind)) => {
+                        let mut b = CqlBuilder::new(*kind);
+                        parse_tagged_cql_query(&mut b, &interp);
+                        Ok(JsValue::Cql(Rc::new(RefCell::new(b))))
+                    }
+                    JsValue::Cql(b_rc) => {
+                        let mut b = b_rc.borrow().clone();
+                        parse_tagged_cql_query(&mut b, &interp);
+                        Ok(JsValue::Cql(Rc::new(RefCell::new(b))))
+                    }
+                    JsValue::Native(NativeFn::CqlColumnProxy) => {
+                        let col = interp.trim().to_owned();
+                        if !col.is_empty() {
+                            self.collected_cql_cols.push(col);
+                        }
+                        Ok(JsValue::String(interp))
+                    }
+                    JsValue::Closure(_) | JsValue::Native(_) => {
+                        let strings_arr = JsValue::Array(Rc::new(RefCell::new(
+                            quasis.iter().map(|s| JsValue::String(s.clone())).collect(),
+                        )));
+                        let mut call_args = Vec::with_capacity(1 + eval_vals.len());
+                        call_args.push(strings_arr);
+                        call_args.extend(eval_vals);
+                        self.call_value(&tag_val, this_val, call_args)
+                    }
+                    // For CQL column helpers like `c`.*`` when `c` is an unbound helper tag
+                    _ => Ok(JsValue::String(interp)),
+                }
+            }
             Expr::Ident(name) => Ok(Env::get(env, name).unwrap_or(JsValue::Undefined)),
             Expr::This => Ok(this_val.clone()),
             Expr::Super => {
@@ -3167,6 +4126,7 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
                         AssignOp::SubAssign => eval_binary(BinOp::Sub, &cur, &rhs),
                         AssignOp::MulAssign => eval_binary(BinOp::Mul, &cur, &rhs),
                         AssignOp::DivAssign => eval_binary(BinOp::Div, &cur, &rhs),
+                        AssignOp::PowAssign => eval_binary(BinOp::Pow, &cur, &rhs),
                         AssignOp::Assign => unreachable!(),
                     }
                 };
@@ -3374,6 +4334,10 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
                 }
                 Ok(JsValue::Native(NativeFn::CqlMethod))
             }
+            JsValue::Native(NativeFn::CdsTest) => match prop {
+                "Test" | "in" => Ok(JsValue::Native(NativeFn::CdsTest)),
+                _ => Ok(JsValue::Undefined),
+            },
             JsValue::RemoteService(_) => Ok(JsValue::Native(NativeFn::RemoteMethod)),
             JsValue::Expect(st) => eval_expect_property(st, prop),
             _ => Ok(JsValue::Undefined),
@@ -3538,7 +4502,7 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
         match nf {
             NativeFn::Require => {
                 let mod_name = args.first().map(js_to_string).unwrap_or_default();
-                Ok(self.load_module(&mod_name))
+                self.load_module(&mod_name)
             }
             NativeFn::CdsServiceImpl => Ok(args.into_iter().next().unwrap_or(JsValue::Undefined)),
             NativeFn::CdsConnectTo => {
@@ -3609,6 +4573,16 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
                 );
                 test_obj.insert("expect".into(), JsValue::Native(NativeFn::ExpectStart));
                 test_obj.insert("assert".into(), build_assert_object());
+                test_obj.insert("in".into(), JsValue::Native(NativeFn::CdsTest));
+                test_obj.insert("Test".into(), JsValue::Native(NativeFn::CdsTest));
+                test_obj.insert("start".into(), JsValue::Native(NativeFn::NoOpFn));
+                test_obj.insert("stop".into(), JsValue::Native(NativeFn::NoOpFn));
+                let mut data_ns = BTreeMap::new();
+                data_ns.insert("reset".into(), JsValue::Native(NativeFn::NoOpFn));
+                test_obj.insert(
+                    "data".into(),
+                    JsValue::Object(Rc::new(RefCell::new(data_ns))),
+                );
                 Ok(JsValue::Object(Rc::new(RefCell::new(test_obj))))
             }
             NativeFn::CdsTestHttp(method) => self.call_cds_test_http(method, args),
@@ -3817,6 +4791,73 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
                     "model": model,
                     "data": [{ "index": 0, "embedding": emb }]
                 })))
+            }
+            NativeFn::RptClientCtor => {
+                let cfg = args
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| JsValue::Object(Rc::new(RefCell::new(BTreeMap::new()))));
+                let mut inst = BTreeMap::new();
+                inst.insert("__config".into(), cfg);
+                inst.insert("predict".into(), JsValue::Native(NativeFn::RptPredict));
+                inst.insert(
+                    "predictWithSchema".into(),
+                    JsValue::Native(NativeFn::RptPredict),
+                );
+                Ok(JsValue::Object(Rc::new(RefCell::new(inst))))
+            }
+            NativeFn::RptPredict => call_rpt_predict(this_val, args),
+            NativeFn::TextSplitterCtor => {
+                let cfg = args.first().map(js_to_json).unwrap_or_else(|| json!({}));
+                let chunk_size = cfg
+                    .get("chunkSize")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1000)
+                    .max(1);
+                let chunk_overlap = cfg
+                    .get("chunkOverlap")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(200)
+                    .min(chunk_size.saturating_sub(1));
+                let mut inst = BTreeMap::new();
+                inst.insert("chunkSize".into(), JsValue::Number(chunk_size as f64));
+                inst.insert("chunkOverlap".into(), JsValue::Number(chunk_overlap as f64));
+                inst.insert(
+                    "splitText".into(),
+                    JsValue::Native(NativeFn::TextSplitterMethod("splitText")),
+                );
+                inst.insert(
+                    "splitDocuments".into(),
+                    JsValue::Native(NativeFn::TextSplitterMethod("splitDocuments")),
+                );
+                inst.insert(
+                    "createDocuments".into(),
+                    JsValue::Native(NativeFn::TextSplitterMethod("createDocuments")),
+                );
+                Ok(JsValue::Object(Rc::new(RefCell::new(inst))))
+            }
+            NativeFn::TextSplitterMethod(mname) => {
+                self.call_text_splitter_method(this_val, mname, args)
+            }
+            NativeFn::TextLoaderCtor => {
+                let path = args.first().map(js_to_string).unwrap_or_default();
+                let mut inst = BTreeMap::new();
+                inst.insert("filePathOrBlob".into(), JsValue::String(path.clone()));
+                inst.insert("__path".into(), JsValue::String(path));
+                inst.insert("load".into(), JsValue::Native(NativeFn::TextLoaderLoad));
+                Ok(JsValue::Object(Rc::new(RefCell::new(inst))))
+            }
+            NativeFn::TextLoaderLoad => self.call_text_loader_load(this_val),
+            NativeFn::PathFn(op) => Ok(eval_path_fn(op, &args)),
+            NativeFn::DotenvConfig => Ok(json_to_js(&json!({ "parsed": {} }))),
+            NativeFn::NoOpFn => Ok(JsValue::Undefined),
+            NativeFn::ProcessCwd => Ok(JsValue::String("/".into())),
+            NativeFn::CqlColumnProxy => {
+                let col = args.first().map(js_to_string).unwrap_or_default();
+                if !col.is_empty() {
+                    self.collected_cql_cols.push(col.clone());
+                }
+                Ok(JsValue::String(col))
             }
             // ----- Test Runner & Assertions -----
             NativeFn::TestDescribe => {
@@ -4057,6 +5098,25 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
                     "pow" => x.powf(nums.get(1).copied().unwrap_or(1.0)),
                     "max" => nums.into_iter().fold(f64::NEG_INFINITY, f64::max),
                     "min" => nums.into_iter().fold(f64::INFINITY, f64::min),
+                    "sin" => x.sin(),
+                    "cos" => x.cos(),
+                    "tan" => x.tan(),
+                    "asin" => x.asin(),
+                    "acos" => x.acos(),
+                    "atan" => x.atan(),
+                    "atan2" => x.atan2(nums.get(1).copied().unwrap_or(0.0)),
+                    "log" => x.ln(),
+                    "log10" => x.log10(),
+                    "exp" => x.exp(),
+                    "sign" => {
+                        if x > 0.0 {
+                            1.0
+                        } else if x < 0.0 {
+                            -1.0
+                        } else {
+                            0.0
+                        }
+                    }
                     _ => x,
                 };
                 Ok(JsValue::Number(out))
@@ -4192,8 +5252,23 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
             }
             "columns" => {
                 for a in &args {
-                    for col in extract_string_list(a) {
-                        b.columns.push(col);
+                    if let JsValue::Closure(_) = a {
+                        let prev = std::mem::take(&mut self.collected_cql_cols);
+                        let _ = self.call_value(
+                            a,
+                            &JsValue::Undefined,
+                            vec![JsValue::Native(NativeFn::CqlColumnProxy)],
+                        )?;
+                        let collected = std::mem::replace(&mut self.collected_cql_cols, prev);
+                        for col in collected {
+                            let clean = if col == ".*" { "*".to_owned() } else { col };
+                            b.columns.push(clean);
+                        }
+                    } else {
+                        for col in extract_string_list(a) {
+                            let clean = if col == ".*" { "*".to_owned() } else { col };
+                            b.columns.push(clean);
+                        }
                     }
                 }
             }
@@ -5280,6 +6355,166 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
     }
 
     // -----------------------------------------------------------------------
+    // `@langchain/textsplitters` & `TextLoader` Shims
+    // -----------------------------------------------------------------------
+
+    fn call_text_splitter_method(
+        &mut self,
+        this_val: &JsValue,
+        method: &str,
+        args: Vec<JsValue>,
+    ) -> Result<JsValue, JsError> {
+        let (chunk_size, chunk_overlap) = match this_val {
+            JsValue::Object(m) => {
+                let b = m.borrow();
+                let cs = b
+                    .get("chunkSize")
+                    .map(|v| (to_number(v) as usize).max(1))
+                    .unwrap_or(1000);
+                let co = b
+                    .get("chunkOverlap")
+                    .map(|v| (to_number(v) as usize).min(cs.saturating_sub(1)))
+                    .unwrap_or(200.min(cs.saturating_sub(1)));
+                (cs, co)
+            }
+            _ => (1000, 200),
+        };
+
+        match method {
+            "splitText" => {
+                let text = args.first().map(js_to_string).unwrap_or_default();
+                let chunks = recursive_split_text(&text, chunk_size, chunk_overlap, self.fuel)?;
+                Ok(JsValue::Array(Rc::new(RefCell::new(
+                    chunks.into_iter().map(JsValue::String).collect(),
+                ))))
+            }
+            "splitDocuments" => {
+                let mut out_docs = Vec::new();
+                if let Some(JsValue::Array(docs)) = args.first() {
+                    let snapshot = docs.borrow().clone();
+                    for doc in snapshot {
+                        self.fuel.consume(1)?;
+                        let (content, meta) = match &doc {
+                            JsValue::Object(dm) => {
+                                let b = dm.borrow();
+                                let c = b
+                                    .get("pageContent")
+                                    .or_else(|| b.get("content"))
+                                    .map(js_to_string)
+                                    .unwrap_or_default();
+                                let md = b
+                                    .get("metadata")
+                                    .map(js_to_json)
+                                    .unwrap_or_else(|| json!({}));
+                                (c, md)
+                            }
+                            other => (js_to_string(other), json!({})),
+                        };
+                        let chunks =
+                            recursive_split_text(&content, chunk_size, chunk_overlap, self.fuel)?;
+                        for (idx, chunk) in chunks.into_iter().enumerate() {
+                            let mut chunk_meta = meta.as_object().cloned().unwrap_or_default();
+                            chunk_meta.insert("chunkIndex".into(), json!(idx));
+                            out_docs.push(json_to_js(&json!({
+                                "pageContent": chunk,
+                                "metadata": Value::Object(chunk_meta)
+                            })));
+                        }
+                    }
+                }
+                Ok(JsValue::Array(Rc::new(RefCell::new(out_docs))))
+            }
+            "createDocuments" => {
+                let mut out_docs = Vec::new();
+                let metas: Vec<Value> = match args.get(1) {
+                    Some(JsValue::Array(ma)) => ma.borrow().iter().map(js_to_json).collect(),
+                    _ => Vec::new(),
+                };
+                if let Some(JsValue::Array(texts)) = args.first() {
+                    let snapshot = texts.borrow().clone();
+                    for (t_idx, t_val) in snapshot.into_iter().enumerate() {
+                        self.fuel.consume(1)?;
+                        let text = js_to_string(&t_val);
+                        let base_meta = metas.get(t_idx).cloned().unwrap_or_else(|| json!({}));
+                        let chunks =
+                            recursive_split_text(&text, chunk_size, chunk_overlap, self.fuel)?;
+                        for (c_idx, chunk) in chunks.into_iter().enumerate() {
+                            let mut chunk_meta = base_meta.as_object().cloned().unwrap_or_default();
+                            chunk_meta.insert("chunkIndex".into(), json!(c_idx));
+                            out_docs.push(json_to_js(&json!({
+                                "pageContent": chunk,
+                                "metadata": Value::Object(chunk_meta)
+                            })));
+                        }
+                    }
+                }
+                Ok(JsValue::Array(Rc::new(RefCell::new(out_docs))))
+            }
+            _ => Ok(JsValue::Array(Rc::new(RefCell::new(Vec::new())))),
+        }
+    }
+
+    fn call_text_loader_load(&mut self, this_val: &JsValue) -> Result<JsValue, JsError> {
+        self.fuel.consume(1)?;
+        let raw_path = match this_val {
+            JsValue::Object(m) => {
+                let b = m.borrow();
+                b.get("__path")
+                    .or_else(|| b.get("filePathOrBlob"))
+                    .map(js_to_string)
+                    .unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+
+        let mut candidates = Vec::new();
+        let norm = normalize_posix_path(&raw_path);
+        let stripped = norm.trim_start_matches('/').to_owned();
+        candidates.push(stripped.clone());
+        if let Some(cur) = self.current_file_stack.last() {
+            let cur_dir = cur
+                .replace('\\', "/")
+                .rsplit_once('/')
+                .map(|(d, _)| d.to_owned())
+                .unwrap_or_default();
+            if !cur_dir.is_empty() {
+                let rel = normalize_posix_path(&format!("{cur_dir}/{raw_path}"));
+                candidates.push(rel.trim_start_matches('/').to_owned());
+            }
+        }
+
+        let mut found: Option<(String, String)> = None;
+        for cand in &candidates {
+            if let Some((k, v)) = self.db.find_workspace_file(cand) {
+                found = Some((k.to_owned(), v.to_owned()));
+                break;
+            }
+        }
+        if found.is_none() {
+            // Suffix / basename fallback across workspace files
+            let needle = stripped.to_ascii_lowercase();
+            let base = needle.rsplit('/').next().unwrap_or(&needle);
+            if let Some((k, v)) = self.db.workspace_files().iter().find(|(k, _)| {
+                let kl = k.to_ascii_lowercase();
+                kl.ends_with(&needle) || kl.rsplit('/').next().unwrap_or(&kl) == base
+            }) {
+                found = Some((k.clone(), v.clone()));
+            }
+        }
+
+        let Some((source, content)) = found else {
+            return Err(JsError::Runtime(format!(
+                "TextLoader: workspace file '{raw_path}' not found on SAP Business AI Platform"
+            )));
+        };
+
+        Ok(json_to_js(&json!([{
+            "pageContent": content,
+            "metadata": { "source": source }
+        }])))
+    }
+
+    // -----------------------------------------------------------------------
     // `cds.test()` Live HTTP Dispatcher
     // -----------------------------------------------------------------------
 
@@ -5346,6 +6581,7 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
             self.console,
             self.mesh.as_deref_mut(),
             &mut self.emitted_events,
+            0,
         );
 
         let data = if let Some(j) = resp.json {
@@ -5441,12 +6677,18 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
         }
 
         let test_env = Env::new(Some(Rc::clone(&session.global_env)));
-        for stmt in &test_prog.statements {
-            let flow = session.exec_stmt(stmt, &test_env, &JsValue::Undefined)?;
-            if let ControlFlow::Throw(err) = flow {
-                return Err(JsError::Runtime(js_to_string(&err)));
+        session.current_file_stack.push(test_prog.file_name.clone());
+        let run_res = (|| -> Result<(), JsError> {
+            for stmt in &test_prog.statements {
+                let flow = session.exec_stmt(stmt, &test_env, &JsValue::Undefined)?;
+                if let ControlFlow::Throw(err) = flow {
+                    return Err(JsError::Runtime(js_to_string(&err)));
+                }
             }
-        }
+            Ok(())
+        })();
+        session.current_file_stack.pop();
+        run_res?;
         Ok(session.test_results)
     }
 
@@ -5932,6 +7174,7 @@ fn eval_binary(op: BinOp, l: &JsValue, r: &JsValue) -> JsValue {
         BinOp::Mul => JsValue::Number(to_number(l) * to_number(r)),
         BinOp::Div => JsValue::Number(to_number(l) / to_number(r)),
         BinOp::Mod => JsValue::Number(to_number(l) % to_number(r)),
+        BinOp::Pow => JsValue::Number(to_number(l).powf(to_number(r))),
         BinOp::StrictEq => JsValue::Bool(strict_eq(l, r)),
         BinOp::StrictNe => JsValue::Bool(!strict_eq(l, r)),
         BinOp::Eq => JsValue::Bool(loose_eq(l, r)),
@@ -6758,5 +8001,545 @@ fn check_expect(cond: bool, negated: bool, msg: String) -> Result<(), JsError> {
         Err(JsError::Runtime(format!("AssertionError: (negated) {msg}")))
     } else {
         Err(JsError::Runtime(format!("AssertionError: {msg}")))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v0.2.1 Helpers: Multi-file Modules, Tagged CQL, RPT, TextSplitter, `path`
+// ---------------------------------------------------------------------------
+
+fn collect_stmt_declared_names(stmt: &Stmt, out: &mut Vec<String>) {
+    match stmt {
+        Stmt::FunctionDecl { name, .. } | Stmt::ClassDecl { name, .. } => {
+            if !name.is_empty() {
+                out.push(name.clone());
+            }
+        }
+        Stmt::VarDecl { pattern, .. } => collect_pattern_names(pattern, out),
+        Stmt::Block(stmts) => {
+            for s in stmts {
+                collect_stmt_declared_names(s, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_pattern_names(pat: &Pattern, out: &mut Vec<String>) {
+    match pat {
+        Pattern::Ident(name) => out.push(name.clone()),
+        Pattern::Object(props) => {
+            for (_, p, _) in props {
+                collect_pattern_names(p, out);
+            }
+        }
+        Pattern::Array(elems) => {
+            for (p, _) in elems {
+                collect_pattern_names(p, out);
+            }
+        }
+    }
+}
+
+fn normalize_posix_path(raw: &str) -> String {
+    let slash = raw.replace('\\', "/");
+    let rooted = slash.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in slash.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !stack.is_empty() && stack.last() != Some(&"..") {
+                    stack.pop();
+                } else if !rooted {
+                    stack.push("..");
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    let joined = stack.join("/");
+    if rooted {
+        format!("/{joined}")
+    } else if joined.is_empty() {
+        ".".to_owned()
+    } else {
+        joined
+    }
+}
+
+fn resolve_relative_candidates(current_file: &str, specifier: &str) -> Vec<String> {
+    let cur_norm = current_file.replace('\\', "/");
+    let base_dir = cur_norm.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let raw_joined = if base_dir.is_empty() {
+        specifier.to_owned()
+    } else {
+        format!("{base_dir}/{specifier}")
+    };
+    let normalized = normalize_posix_path(&raw_joined);
+    let clean = normalized
+        .trim_start_matches('/')
+        .trim_start_matches("./")
+        .to_owned();
+
+    let mut cands = Vec::new();
+    cands.push(clean.clone());
+    // TypeScript ESM often imports `./helper.js` when the workspace file is `./helper.ts`
+    if let Some(stem) = clean.strip_suffix(".js") {
+        cands.push(format!("{stem}.ts"));
+        cands.push(format!("{stem}.mjs"));
+    } else if let Some(stem) = clean.strip_suffix(".mjs") {
+        cands.push(format!("{stem}.ts"));
+        cands.push(format!("{stem}.js"));
+    } else {
+        cands.push(format!("{clean}.js"));
+        cands.push(format!("{clean}.mjs"));
+        cands.push(format!("{clean}.ts"));
+        cands.push(format!("{clean}.json"));
+    }
+    cands.push(format!("{clean}/index.js"));
+    cands.push(format!("{clean}/index.mjs"));
+    cands.push(format!("{clean}/index.ts"));
+    cands
+}
+
+fn apply_cql_tagged_method(b: &mut CqlBuilder, property: &str, interp: &str) {
+    match property {
+        "one" => {
+            b.one = true;
+            parse_tagged_cql_query(b, interp);
+        }
+        "from" | "into" => {
+            let trimmed = interp.trim();
+            if let Some(ent) = trimmed.split_whitespace().next() {
+                b.entity = Some(ent.to_owned());
+            }
+            if trimmed.to_ascii_lowercase().contains(" where ") {
+                parse_tagged_cql_query(b, &format!("from {trimmed}"));
+            }
+        }
+        "where" => {
+            if let Some(f) = parse_simple_cql_where(interp.trim()) {
+                b.filter = Some(match b.filter.take() {
+                    Some(prev) => FilterExpr::And(Box::new(prev), Box::new(f)),
+                    None => f,
+                });
+            }
+        }
+        "columns" => {
+            for part in interp.split(',') {
+                let col = part.trim();
+                if !col.is_empty() {
+                    b.columns.push(if col == ".*" {
+                        "*".to_owned()
+                    } else {
+                        col.to_owned()
+                    });
+                }
+            }
+        }
+        _ => parse_tagged_cql_query(b, interp),
+    }
+}
+
+fn parse_tagged_cql_query(b: &mut CqlBuilder, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let work = if let Some(rest) = lower.strip_prefix("one ") {
+        b.one = true;
+        trimmed[trimmed.len() - rest.len()..].trim()
+    } else {
+        trimmed
+    };
+    let work_lower = work.to_ascii_lowercase();
+
+    let (cols_part, after_from) = if let Some(rest) = work_lower.strip_prefix("from ") {
+        ("", work[work.len() - rest.len()..].trim())
+    } else if let Some(idx) = work_lower.find(" from ") {
+        (work[..idx].trim(), work[idx + 6..].trim())
+    } else {
+        ("", work)
+    };
+
+    if !cols_part.is_empty() && cols_part != "*" && cols_part != ".*" {
+        for c in cols_part.split(',') {
+            let ct = c.trim();
+            if !ct.is_empty() {
+                b.columns.push(ct.to_owned());
+            }
+        }
+    }
+
+    // Split `after_from` into entity + optional `where ...` / `order by ...` / `limit ...`
+    let af_lower = after_from.to_ascii_lowercase();
+    let entity_end = [
+        af_lower.find(" where "),
+        af_lower.find(" order by "),
+        af_lower.find(" limit "),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .unwrap_or(after_from.len());
+
+    let ent_token = after_from[..entity_end].trim();
+    if let Some(ent) = ent_token.split_whitespace().next()
+        && !ent.is_empty()
+    {
+        b.entity = Some(ent.trim_matches(['"', '\'', '`']).to_owned());
+    }
+
+    if let Some(w_idx) = af_lower.find(" where ") {
+        let w_start = w_idx + 7;
+        let w_end = [
+            af_lower[w_start..].find(" order by ").map(|i| w_start + i),
+            af_lower[w_start..].find(" limit ").map(|i| w_start + i),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(after_from.len());
+        if let Some(f) = parse_simple_cql_where(after_from[w_start..w_end].trim()) {
+            b.filter = Some(match b.filter.take() {
+                Some(prev) => FilterExpr::And(Box::new(prev), Box::new(f)),
+                None => f,
+            });
+        }
+    }
+
+    if let Some(o_idx) = af_lower.find(" order by ") {
+        let o_start = o_idx + 10;
+        let o_end = af_lower[o_start..]
+            .find(" limit ")
+            .map(|i| o_start + i)
+            .unwrap_or(after_from.len());
+        for part in after_from[o_start..o_end].split(',') {
+            let mut ws = part.split_whitespace();
+            if let Some(field) = ws.next() {
+                let desc = ws.next().is_some_and(|d| d.eq_ignore_ascii_case("desc"));
+                b.order_by.push(OrderBy {
+                    field: field.to_owned(),
+                    descending: desc,
+                });
+            }
+        }
+    }
+
+    if let Some(l_idx) = af_lower.find(" limit ") {
+        let l_str = after_from[l_idx + 7..].trim();
+        if let Some(n_str) = l_str.split_whitespace().next()
+            && let Ok(n) = n_str.parse::<usize>()
+        {
+            b.limit = Some(n);
+        }
+    }
+}
+
+fn parse_simple_cql_where(clause: &str) -> Option<FilterExpr> {
+    let trimmed = clause.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Split on top-level ` and ` (case-insensitive)
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(idx) = lower.find(" and ") {
+        let left = parse_simple_cql_where(&trimmed[..idx])?;
+        let right = parse_simple_cql_where(&trimmed[idx + 5..])?;
+        return Some(FilterExpr::And(Box::new(left), Box::new(right)));
+    }
+    for (op_str, kind) in [
+        (">=", "ge"),
+        ("<=", "le"),
+        ("!=", "ne"),
+        ("<>", "ne"),
+        ("=", "eq"),
+        (">", "gt"),
+        ("<", "lt"),
+    ] {
+        if let Some((lhs, rhs)) = trimmed.split_once(op_str) {
+            let field = lhs.trim().trim_matches(['"', '`']).to_owned();
+            let raw_val = rhs.trim();
+            let val = if (raw_val.starts_with('\'') && raw_val.ends_with('\''))
+                || (raw_val.starts_with('"') && raw_val.ends_with('"'))
+            {
+                Value::String(raw_val[1..raw_val.len().saturating_sub(1)].to_owned())
+            } else if let Ok(i) = raw_val.parse::<i64>() {
+                json!(i)
+            } else if let Ok(f) = raw_val.parse::<f64>() {
+                json!(f)
+            } else if raw_val.eq_ignore_ascii_case("true") {
+                Value::Bool(true)
+            } else if raw_val.eq_ignore_ascii_case("false") {
+                Value::Bool(false)
+            } else {
+                Value::String(raw_val.to_owned())
+            };
+            return Some(match kind {
+                "ge" => FilterExpr::Ge(field, val),
+                "le" => FilterExpr::Le(field, val),
+                "ne" => FilterExpr::Ne(field, val),
+                "gt" => FilterExpr::Gt(field, val),
+                "lt" => FilterExpr::Lt(field, val),
+                _ => FilterExpr::Eq(field, val),
+            });
+        }
+    }
+    None
+}
+
+fn call_rpt_predict(this_val: &JsValue, args: Vec<JsValue>) -> Result<JsValue, JsError> {
+    let model = extract_nested_str(this_val, "__config", "model")
+        .or_else(|| extract_nested_str(this_val, "__config", "modelName"))
+        .unwrap_or_else(|| "sap-rpt-1-small".to_owned());
+
+    // Support both `client.predict({ rows, prediction_config })` and `client.predict(schema, data)`
+    let payload = if args.len() >= 2 {
+        js_to_json(&args[1])
+    } else {
+        args.first().map(js_to_json).unwrap_or_else(|| json!({}))
+    };
+
+    let rows: Vec<Value> = payload
+        .get("rows")
+        .or_else(|| payload.get("data"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_else(|| {
+            if let Value::Array(arr) = &payload {
+                arr.clone()
+            } else {
+                Vec::new()
+            }
+        });
+
+    let target_cols: Vec<String> = payload
+        .pointer("/prediction_config/target_columns")
+        .or_else(|| payload.get("target_columns"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("name").and_then(Value::as_str))
+                        .map(ToOwned::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let placeholder = payload
+        .pointer("/prediction_config/prediction_placeholder")
+        .and_then(Value::as_str)
+        .unwrap_or("[PREDICT]");
+
+    // Collect observed non-placeholder values per column from context rows for deterministic inference
+    let mut column_samples: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for row in &rows {
+        if let Value::Object(map) = row {
+            for (k, v) in map {
+                if v.as_str() != Some(placeholder) && !v.is_null() {
+                    column_samples.entry(k.clone()).or_default().push(v.clone());
+                }
+            }
+        }
+    }
+
+    let mut predictions = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let Some(map) = row.as_object() else {
+            continue;
+        };
+        let mut pred_row = Map::new();
+        let mut had_prediction = false;
+        for (k, v) in map {
+            let is_placeholder = v.as_str() == Some(placeholder);
+            let is_target_null = v.is_null() && target_cols.iter().any(|tc| tc == k);
+            if is_placeholder || is_target_null {
+                had_prediction = true;
+                let predicted_val = if let Some(samples) = column_samples.get(k)
+                    && !samples.is_empty()
+                {
+                    if samples.iter().all(Value::is_number) {
+                        let sum: f64 = samples.iter().filter_map(Value::as_f64).sum();
+                        let avg = ((sum / samples.len() as f64) * 100.0).round() / 100.0;
+                        json!(avg)
+                    } else {
+                        samples[idx % samples.len()].clone()
+                    }
+                } else {
+                    json!("PREDICTED")
+                };
+                pred_row.insert(
+                    k.clone(),
+                    json!([{ "prediction": predicted_val, "confidence": 0.92 }]),
+                );
+            }
+        }
+        if had_prediction {
+            predictions.push(Value::Object(pred_row));
+        }
+    }
+
+    if predictions.is_empty() && !target_cols.is_empty() {
+        let mut pred_row = Map::new();
+        for tc in &target_cols {
+            let val = column_samples
+                .get(tc)
+                .and_then(|s| s.first())
+                .cloned()
+                .unwrap_or_else(|| json!("PREDICTED"));
+            pred_row.insert(
+                tc.clone(),
+                json!([{ "prediction": val, "confidence": 0.90 }]),
+            );
+        }
+        predictions.push(Value::Object(pred_row));
+    }
+
+    let rows_predicted = predictions.len();
+    Ok(json_to_js(&json!({
+        "predictions": predictions,
+        "data": { "predictions": predictions },
+        "metadata": {
+            "model": model,
+            "platform": "SAP Business AI Platform",
+            "rows_predicted": rows_predicted
+        },
+        "status": "success"
+    })))
+}
+
+fn recursive_split_text(
+    text: &str,
+    chunk_size: usize,
+    chunk_overlap: usize,
+    fuel: &mut FuelMeter,
+) -> Result<Vec<String>, JsError> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return Ok(Vec::new());
+    }
+    if chars.len() <= chunk_size {
+        return Ok(vec![text.to_owned()]);
+    }
+
+    let mut chunks = Vec::new();
+    let step = chunk_size.saturating_sub(chunk_overlap).max(1);
+    let mut start = 0usize;
+    while start < chars.len() {
+        fuel.consume(1)?;
+        let raw_end = (start + chunk_size).min(chars.len());
+        let mut end = raw_end;
+        // Prefer splitting on paragraph, newline, or space boundary within the second half of the chunk
+        if raw_end < chars.len() {
+            let min_break = start + (chunk_size / 2);
+            if let Some(pos) = (min_break..raw_end)
+                .rev()
+                .find(|&i| chars[i] == '\n' || chars[i] == ' ')
+            {
+                end = pos;
+            }
+        }
+        let chunk: String = chars[start..end].iter().collect();
+        let trimmed = chunk.trim().to_owned();
+        if !trimmed.is_empty() {
+            chunks.push(trimmed);
+        }
+        if raw_end >= chars.len() {
+            break;
+        }
+        let next_start = end.saturating_sub(chunk_overlap);
+        start = if next_start <= start {
+            start + step
+        } else {
+            next_start
+        };
+    }
+    Ok(chunks)
+}
+
+fn build_path_module() -> JsValue {
+    let mut m = BTreeMap::new();
+    for op in ["join", "resolve", "basename", "dirname", "extname"] {
+        m.insert(op.into(), JsValue::Native(NativeFn::PathFn(op)));
+    }
+    m.insert("sep".into(), JsValue::String("/".into()));
+    JsValue::Object(Rc::new(RefCell::new(m)))
+}
+
+fn eval_path_fn(op: &str, args: &[JsValue]) -> JsValue {
+    match op {
+        "join" => {
+            let parts: Vec<String> = args
+                .iter()
+                .map(js_to_string)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                return JsValue::String(".".into());
+            }
+            JsValue::String(normalize_posix_path(&parts.join("/")))
+        }
+        "resolve" => {
+            let mut acc = String::from("/");
+            for a in args {
+                let s = js_to_string(a).replace('\\', "/");
+                if s.is_empty() {
+                    continue;
+                }
+                if s.starts_with('/') {
+                    acc = s;
+                } else {
+                    acc.push('/');
+                    acc.push_str(&s);
+                }
+            }
+            JsValue::String(normalize_posix_path(&acc))
+        }
+        "basename" => {
+            let raw = args.first().map(js_to_string).unwrap_or_default();
+            let norm = raw.replace('\\', "/");
+            let trimmed = norm.trim_end_matches('/');
+            let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+            let out = if let Some(ext_val) = args.get(1) {
+                let ext = js_to_string(ext_val);
+                if !ext.is_empty() && base.ends_with(&ext) {
+                    &base[..base.len() - ext.len()]
+                } else {
+                    base
+                }
+            } else {
+                base
+            };
+            JsValue::String(out.to_owned())
+        }
+        "dirname" => {
+            let raw = args.first().map(js_to_string).unwrap_or_default();
+            let norm = raw.replace('\\', "/");
+            let trimmed = norm.trim_end_matches('/');
+            if trimmed.is_empty() {
+                return JsValue::String(if norm.starts_with('/') { "/" } else { "." }.into());
+            }
+            match trimmed.rsplit_once('/') {
+                Some(("", _)) => JsValue::String("/".into()),
+                Some((dir, _)) => JsValue::String(dir.to_owned()),
+                None => JsValue::String(".".into()),
+            }
+        }
+        "extname" => {
+            let raw = args.first().map(js_to_string).unwrap_or_default();
+            let norm = raw.replace('\\', "/");
+            let base = norm.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+            if let Some(dot) = base.rfind('.')
+                && dot > 0
+            {
+                return JsValue::String(base[dot..].to_owned());
+            }
+            JsValue::String(String::new())
+        }
+        _ => JsValue::String(String::new()),
     }
 }

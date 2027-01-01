@@ -52,6 +52,17 @@ pub struct Directory {
     pub subaccount_ids: Vec<String>,
 }
 
+impl Directory {
+    /// Returns the canonical CIS GUID for this directory (preserving UUID `id` if already a GUID).
+    pub fn guid(&self) -> String {
+        if looks_like_uuid(&self.id) {
+            self.id.clone()
+        } else {
+            deterministic_uuid(&format!("directory:{}:{}", self.id, self.name))
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entitlement {
@@ -106,6 +117,14 @@ pub struct CfServiceBinding {
     pub binding_name: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CfServiceKey {
+    pub service_instance: String,
+    pub key_name: String,
+    pub credentials: serde_json::Value,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CfRoute {
@@ -142,6 +161,8 @@ pub struct CfSpace {
     pub service_instances: Vec<CfServiceInstance>,
     #[serde(default)]
     pub service_bindings: Vec<CfServiceBinding>,
+    #[serde(default)]
+    pub service_keys: Vec<CfServiceKey>,
     #[serde(default)]
     pub routes: Vec<CfRoute>,
 }
@@ -646,6 +667,7 @@ pub fn default_topology() -> PlatformTopology {
             apps,
             service_instances,
             service_bindings,
+            service_keys: Vec::new(),
             routes,
         }],
     };
@@ -1011,6 +1033,45 @@ impl PlatformTopology {
             "platform": "Cloud Foundry runtime on SAP platform (simulated sandbox)"
         })
     }
+    /// Generates realistic service key JSON for a Cloud Foundry service instance.
+    pub fn generate_service_key_credentials(&self, instance_name: &str) -> serde_json::Value {
+        let region = self
+            .active_subaccount()
+            .map(|s| s.region.as_str())
+            .unwrap_or("eu10");
+        let subdomain = self
+            .active_subaccount()
+            .map(|s| s.subdomain.as_str())
+            .unwrap_or("dev-sandbox-eu10");
+        if let Some(inst) = self.active_space().and_then(|sp| {
+            sp.service_instances
+                .iter()
+                .find(|s| s.name == instance_name)
+        }) {
+            return synthetic_credentials(inst, subdomain, region);
+        }
+        // Fallback: realistic CIS / UAA sandbox credentials
+        cis_service_key_credentials(region, subdomain)
+    }
+}
+
+pub fn cis_service_key_credentials(region: &str, subdomain: &str) -> serde_json::Value {
+    serde_json::json!({
+        "endpoints": {
+            "accounts_service_url": format!("https://accounts-service.cfapps.{region}.hana.ondemand.com"),
+            "entitlements_service_url": format!("https://entitlements-service.cfapps.{region}.hana.ondemand.com"),
+            "provisioning_service_url": format!("https://provisioning-service.cfapps.{region}.hana.ondemand.com")
+        },
+        "grant_type": "client_credentials",
+        "sap.cloud.service": "com.sap.cis",
+        "uaa": {
+            "url": format!("https://sandbox.authentication.{region}.hana.ondemand.com"),
+            "clientid": "sb-cis-sandbox",
+            "clientsecret": "simulated-sandbox-secret",
+            "uaadomain": format!("authentication.{region}.hana.ondemand.com"),
+            "identityzone": subdomain
+        }
+    })
 }
 
 fn synthetic_credentials(
@@ -1020,6 +1081,7 @@ fn synthetic_credentials(
 ) -> serde_json::Value {
     let id = &inst.name;
     match inst.service.to_ascii_lowercase().as_str() {
+        "cis" | "cis-local" | "cloud-management" => cis_service_key_credentials(region, subdomain),
         "xsuaa" | "uaa" => {
             let xsappname = inst
                 .parameters

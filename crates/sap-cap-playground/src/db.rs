@@ -82,16 +82,28 @@ pub struct CapDatabase {
     aliases: BTreeMap<String, String>,
     /// Native SAP HANA Cloud `.hdbview` and `.hdbcalculationview` artifacts keyed by lowercase name.
     hdb_artifacts: BTreeMap<String, HdbArtifact>,
+    /// All workspace files normalized with forward slashes (for multi-file JS imports & TextLoader).
+    workspace_files: BTreeMap<String, String>,
     /// Deterministic counter for auto-generated IDs on INSERT.
     next_id_seq: u64,
 }
 
 impl CapDatabase {
     pub fn from_workspace(files: &[WorkspaceFile], model: &CdsModel) -> Result<Self, DbError> {
+        let mut workspace_files = BTreeMap::new();
+        for f in files {
+            let norm = f
+                .name
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_owned();
+            workspace_files.insert(norm, f.content.clone());
+        }
         let mut db = Self {
             tables: BTreeMap::new(),
             aliases: BTreeMap::new(),
             hdb_artifacts: BTreeMap::new(),
+            workspace_files,
             next_id_seq: 1,
         };
 
@@ -196,6 +208,25 @@ impl CapDatabase {
         }
 
         Ok(db)
+    }
+
+    pub fn workspace_files(&self) -> &BTreeMap<String, String> {
+        &self.workspace_files
+    }
+
+    pub fn find_workspace_file(&self, candidate: &str) -> Option<(&str, &str)> {
+        let norm = candidate
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_owned();
+        if let Some((k, v)) = self.workspace_files.get_key_value(&norm) {
+            return Some((k.as_str(), v.as_str()));
+        }
+        self.workspace_files
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&norm))
+            .map(|(k, v)| (k.as_str(), v.as_str()))
     }
 
     fn register_model_entity(&mut self, ent: &CdsEntity) -> String {
@@ -466,7 +497,7 @@ impl CapDatabase {
             for nav in &query.expand {
                 keep.insert(nav.split('/').next().unwrap_or(nav).to_ascii_lowercase());
             }
-            if !keep.contains("*") {
+            if !keep.contains("*") && !keep.contains(".*") {
                 for row in &mut sliced {
                     row.retain(|k, _| keep.contains(&k.to_ascii_lowercase()));
                 }

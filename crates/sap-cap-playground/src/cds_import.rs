@@ -1,4 +1,4 @@
-//! `cds import` converter: transforms OData V2/V4 EDMX XML or OpenAPI 3.x JSON
+//! `cds import` converter: transforms OData V2/V4 EDMX XML or OpenAPI 3.x JSON/YAML
 //! specifications into clean CAP CDS external service definitions (`srv/external/<Name>.cds`).
 
 use sap_playground_core::{DiagnosticSeverity, PlaygroundDiagnostic};
@@ -16,7 +16,7 @@ pub struct CapImportResult {
     pub diagnostics: Vec<PlaygroundDiagnostic>,
 }
 
-/// Convert an external OData V2/V4 EDMX XML or OpenAPI 3.x JSON file into a CAP CDS
+/// Convert an external OData V2/V4 EDMX XML or OpenAPI 3.x JSON/YAML file into a CAP CDS
 /// external service definition (`srv/external/<Name>.cds`).
 pub fn import_external_service(file_name: &str, content: &str) -> CapImportResult {
     let trimmed = content.trim_start_matches('\u{feff}').trim();
@@ -31,13 +31,28 @@ pub fn import_external_service(file_name: &str, content: &str) -> CapImportResul
     let lower_name = file_name.to_ascii_lowercase();
     if trimmed.starts_with('<') || lower_name.ends_with(".edmx") || lower_name.ends_with(".xml") {
         import_edmx(file_name, trimmed)
-    } else if trimmed.starts_with('{') || lower_name.ends_with(".json") {
-        import_openapi_json(file_name, trimmed)
+    } else if trimmed.starts_with('{')
+        || lower_name.ends_with(".json")
+        || lower_name.ends_with(".yaml")
+        || lower_name.ends_with(".yml")
+        || trimmed.starts_with("openapi:")
+        || trimmed.starts_with("swagger:")
+        || trimmed.starts_with("---")
+    {
+        import_openapi(file_name, trimmed, &lower_name)
+    } else if let Ok(val) = serde_yaml::from_str::<Value>(trimmed)
+        && val.is_object()
+        && (val.get("openapi").is_some()
+            || val.get("swagger").is_some()
+            || val.get("components").is_some()
+            || val.get("definitions").is_some())
+    {
+        import_openapi_value(file_name, &val)
     } else {
         error_result(
             file_name,
             "CDS_IMPORT_UNSUPPORTED_FORMAT",
-            "Unsupported external service format. Provide OData V2/V4 EDMX XML or OpenAPI 3.x JSON for SAP Business AI Platform CAP import.",
+            "Unsupported external service format. Provide OData V2/V4 EDMX XML or OpenAPI 3.x JSON/YAML for SAP Business AI Platform CAP import.",
         )
     }
 }
@@ -303,21 +318,41 @@ fn map_edm_to_cds_type(
 }
 
 // ---------------------------------------------------------------------------
-// OpenAPI 3.x / Swagger 2.0 JSON Importer
+// OpenAPI 3.x / Swagger 2.0 JSON & YAML Importer
 // ---------------------------------------------------------------------------
 
-fn import_openapi_json(file_name: &str, json_src: &str) -> CapImportResult {
-    let root: Value = match serde_json::from_str(json_src) {
-        Ok(v) => v,
-        Err(e) => {
-            return error_result(
-                file_name,
-                "CDS_IMPORT_OPENAPI_JSON",
-                format!("Invalid OpenAPI JSON specification: {e}"),
-            );
+fn import_openapi(file_name: &str, src: &str, lower_name: &str) -> CapImportResult {
+    let prefer_yaml = lower_name.ends_with(".yaml") || lower_name.ends_with(".yml");
+    let root: Value = if prefer_yaml {
+        match serde_yaml::from_str::<Value>(src) {
+            Ok(v) => v,
+            Err(e) => {
+                return error_result(
+                    file_name,
+                    "CDS_IMPORT_OPENAPI_YAML",
+                    format!("Invalid OpenAPI YAML specification: {e}"),
+                );
+            }
+        }
+    } else {
+        match serde_json::from_str::<Value>(src) {
+            Ok(v) => v,
+            Err(json_err) => match serde_yaml::from_str::<Value>(src) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    return error_result(
+                        file_name,
+                        "CDS_IMPORT_OPENAPI_JSON",
+                        format!("Invalid OpenAPI JSON/YAML specification: {json_err}"),
+                    );
+                }
+            },
         }
     };
+    import_openapi_value(file_name, &root)
+}
 
+fn import_openapi_value(file_name: &str, root: &Value) -> CapImportResult {
     let schemas = root
         .get("components")
         .and_then(|c| c.get("schemas"))
@@ -328,7 +363,7 @@ fn import_openapi_json(file_name: &str, json_src: &str) -> CapImportResult {
         return error_result(
             file_name,
             "CDS_IMPORT_NO_SCHEMAS",
-            "OpenAPI JSON specification does not contain 'components.schemas'.",
+            "OpenAPI specification does not contain 'components.schemas'.",
         );
     };
 

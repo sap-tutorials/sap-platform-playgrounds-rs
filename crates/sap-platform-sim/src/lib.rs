@@ -23,10 +23,13 @@ pub use approuter::{
     AppRouterEvalResult, RouteMatchStep, XsAppDoc, XsAppRoute, XsAppScope, XsAppScopeValue,
     evaluate_route, evaluate_route_with_topology, parse_and_validate_xs_app,
 };
-pub use cis_api::{CisHttpResponse, exec_curl_cli, handle_cis_request, subaccount_to_cis_json};
+pub use cis_api::{
+    CisHttpResponse, directory_to_cis_json, exec_curl_cli, handle_cis_request,
+    subaccount_to_cis_json,
+};
 pub use cli::{
-    CliCommandResult, CliOutputLine, CliSessionResult, PlatformCliSession, complete_command,
-    execute_cli_commands, run_cli_session, split_shell_args,
+    CliCommandResult, CliOutputLine, CliSessionResult, MAX_CLI_HISTORY_REPLAY, MAX_CLI_STEPS,
+    PlatformCliSession, complete_command, execute_cli_commands, run_cli_session, split_shell_args,
 };
 pub use destinations::{
     DestinationResolution, merge_workspace_destinations, resolve_destination,
@@ -35,8 +38,10 @@ pub use destinations::{
 pub use event_broker::{
     EventBroker, EventDelivery, EventSubscription, default_event_broker, exec_aem_cli,
 };
-pub use hana_cli::exec_hana_cli;
-pub use jq::{eval_jq, format_jq_output, run_jq_cli};
+pub use hana_cli::{exec_hana_cli, exec_hana_cli_with_files};
+pub use jq::{
+    MAX_JQ_DEPTH, MAX_JQ_OUTPUT_BYTES, eval_jq, format_jq_output, run_jq_cli, run_jq_cli_with_files,
+};
 pub use kyma::exec_kubectl_cli;
 pub use mta::{
     MtaDocument, MtaGraph, MtaGraphEdge, MtaGraphNode, MtaModule, MtaProvides, MtaRequires,
@@ -47,8 +52,8 @@ pub use security::{
     mint_simulated_jwt, parse_and_validate_xs_security, resolve_xsappname,
 };
 pub use topology::{
-    AuditLogEntry, CfApp, CfOrg, CfRoute, CfServiceBinding, CfServiceInstance, CfSpace,
-    CliTargetState, CloudConnectorMapping, CredStoreEntry, DestinationEntry, Directory,
+    AuditLogEntry, CfApp, CfOrg, CfRoute, CfServiceBinding, CfServiceInstance, CfServiceKey,
+    CfSpace, CliTargetState, CloudConnectorMapping, CredStoreEntry, DestinationEntry, Directory,
     Entitlement, EventMeshTopic, GlobalAccount, KymaApiRule, KymaDeployment, KymaNamespace,
     KymaService, KymaServiceBinding, PlatformTopology, Subaccount, default_topology,
     deterministic_uuid, service_display_name,
@@ -1358,6 +1363,361 @@ spec:
                 "Display copy must use 'SAP Business AI Platform', never 'BTP': {}",
                 entry.text
             );
+        }
+    }
+
+    #[test]
+    fn p1_no_double_echo_in_run_cli_session() {
+        let res = run_cli_session(
+            &[],
+            &[],
+            Some("echo hello-world"),
+            None,
+            &RuntimeContext::default(),
+        );
+        assert!(res.ok);
+        assert_eq!(
+            res.lines.len(),
+            1,
+            "expected only command output: {:?}",
+            res.lines
+        );
+        assert_eq!(res.lines[0].text, "hello-world");
+        assert!(
+            res.lines
+                .iter()
+                .all(|l| l.ansi_kind != "cmd" && !l.text.starts_with("$ ")),
+            "run_cli_session must not double-echo '$ <cmd>': {:?}",
+            res.lines
+        );
+    }
+
+    #[test]
+    fn p1_oversized_workspace_rejected_history_capped_and_jq_guards() {
+        // 1. Oversized workspace must be rejected with ok: false + error line
+        let huge_file = WorkspaceFile {
+            name: "huge.json".to_owned(),
+            lang: Some("json".to_owned()),
+            content: "a".repeat(sap_playground_core::MAX_WORKSPACE_SOURCE_BYTES + 128),
+        };
+        let ws_res = run_cli_session(
+            &[huge_file],
+            &[],
+            Some("ls"),
+            None,
+            &RuntimeContext::default(),
+        );
+        assert!(!ws_res.ok, "oversized workspace must fail validation");
+        assert!(
+            ws_res
+                .lines
+                .iter()
+                .any(|l| l.ansi_kind == "error" && l.text.contains("SANDBOX_LIMIT_SIZE")),
+            "expected SANDBOX_LIMIT_SIZE error line: {:?}",
+            ws_res.lines
+        );
+
+        // 2. History replay capped at MAX_CLI_HISTORY_REPLAY (250)
+        let mut history = Vec::new();
+        for i in 0..300 {
+            history.push(format!(
+                "btp create accounts/directory --display-name \"Dir {i}\""
+            ));
+        }
+        let hist_res = run_cli_session(
+            &[],
+            &history,
+            Some("btp --format json list accounts/directory | jq '.directories | length'"),
+            None,
+            &RuntimeContext::default(),
+        );
+        assert!(
+            hist_res.ok,
+            "capped replay + command should succeed: {:?}",
+            hist_res.lines
+        );
+        // 1 seeded directory + 250 replayed = 251 (NOT 301)
+        assert_eq!(hist_res.lines.last().unwrap().text, "251");
+
+        // 3. Step limit guard (MAX_CLI_STEPS = 500) blocks runaway command chains
+        let giant_chain = vec!["echo x"; 520].join(" && ");
+        let step_res = run_cli_session(
+            &[],
+            &[],
+            Some(&giant_chain),
+            None,
+            &RuntimeContext::default(),
+        );
+        assert!(
+            !step_res.ok,
+            "runaway chain exceeding MAX_CLI_STEPS must fail"
+        );
+        assert!(
+            step_res
+                .lines
+                .iter()
+                .any(|l| l.text.contains("CLI step limit exceeded")),
+            "expected step limit message: {:?}",
+            step_res.lines
+        );
+
+        // 4. jq recursion depth guard (MAX_JQ_DEPTH = 32)
+        let deep_filter = format!("{} . {}", "(".repeat(40), ")".repeat(40));
+        let depth_err = eval_jq(&deep_filter, &serde_json::json!({"a": 1})).unwrap_err();
+        assert!(
+            depth_err.contains("depth"),
+            "expected jq depth error, got: {depth_err}"
+        );
+
+        // 5. jq output size cap (MAX_JQ_OUTPUT_BYTES = 128 KiB)
+        let big_str = "x".repeat(MAX_JQ_OUTPUT_BYTES + 2048);
+        let big_json = serde_json::json!({ "blob": big_str }).to_string();
+        let size_err = run_jq_cli(&["-r".to_owned(), ".blob".to_owned()], &big_json).unwrap_err();
+        assert!(
+            size_err.contains("output size limit"),
+            "expected jq output size error, got: {size_err}"
+        );
+    }
+
+    #[test]
+    fn shell_redirection_vfs_and_jq_positional_file_arg() {
+        let res = run_cli_session(
+            &[],
+            &[],
+            Some(
+                "btp --format json list accounts/available-region > regions.json 2>/dev/null # save regions\njq -r '.datacenters[0].region' regions.json",
+            ),
+            None,
+            &RuntimeContext::default(),
+        );
+        assert!(
+            res.ok,
+            "redirection + jq file read should succeed: {:?}",
+            res.lines
+        );
+        assert_eq!(res.lines.len(), 1);
+        assert_eq!(res.lines[0].text, "eu10");
+
+        // Also test >> append redirection and Unix text builtins (grep, sed, cut, head, tail, wc, tr)
+        let mut session = PlatformCliSession::new(&[], &RuntimeContext::default());
+        let (ok1, _) = session.exec("echo 'alpha:1' > notes.txt && echo 'beta:2' >> notes.txt && echo 'gamma:3' >> notes.txt");
+        assert!(ok1);
+        let (ok2, grep_lines) =
+            session.exec("grep -i BETA notes.txt | sed 's/beta/BETA/g' | cut -d: -f1");
+        assert!(ok2);
+        assert_eq!(grep_lines[0].text, "BETA");
+        let (ok3, wc_lines) = session
+            .exec("cat notes.txt | head -n 2 | tail -n 1 | tr 'a-z' 'A-Z' && wc -l notes.txt");
+        assert!(ok3);
+        assert_eq!(wc_lines[0].text, "BETA:2");
+        assert_eq!(wc_lines[1].text, "3");
+    }
+
+    #[test]
+    fn shell_export_command_substitution_jwt_and_var_expansion() {
+        let res = run_cli_session(
+            &[],
+            &[],
+            Some(
+                "export TOKEN=$(curl -s -X POST https://sandbox.authentication.eu10.hana.ondemand.com/oauth/token | jq -r '.access_token') && echo $TOKEN && echo ${TOKEN} | jwt | jq -r '.iss'",
+            ),
+            None,
+            &RuntimeContext::default(),
+        );
+        assert!(
+            res.ok,
+            "export + $(...) + $TOKEN + jwt pipeline should succeed: {:?}",
+            res.lines
+        );
+        assert_eq!(
+            res.lines.len(),
+            2,
+            "expected token line + iss line: {:?}",
+            res.lines
+        );
+        assert_eq!(
+            res.lines[0].text.split('.').count(),
+            3,
+            "TOKEN should be a 3-part JWT"
+        );
+        assert_eq!(
+            res.lines[1].text,
+            "https://sandbox.authentication.sap.example/oauth/token"
+        );
+    }
+
+    #[test]
+    fn cf_service_key_lifecycle_and_jq_extraction() {
+        let res = run_cli_session(
+            &[],
+            &[],
+            Some(
+                "cf create-service-key cis-inst cis-key && cf service-key cis-inst cis-key | jq -r '.endpoints.accounts_service_url'",
+            ),
+            None,
+            &RuntimeContext::default(),
+        );
+        assert!(
+            res.ok,
+            "cf service-key pipeline should succeed: {:?}",
+            res.lines
+        );
+        assert_eq!(
+            res.lines.last().unwrap().text,
+            "https://accounts-service.cfapps.eu10.hana.ondemand.com"
+        );
+
+        let space = res.topology.active_space().expect("active space");
+        assert!(
+            space
+                .service_keys
+                .iter()
+                .any(|k| k.service_instance == "cis-inst" && k.key_name == "cis-key")
+        );
+
+        // Save key to VFS file and read with positional jq + list/delete key
+        let mut session = PlatformCliSession::new(&[], &RuntimeContext::default());
+        let (ok, lines) = session.exec(
+            "cf create-service-key cis-inst cis-key && cf service-key cis-inst cis-key > sk.json && jq -r '.uaa.clientid' sk.json && cf service-keys cis-inst && cf delete-service-key cis-inst cis-key",
+        );
+        assert!(ok, "service key VFS + delete lifecycle failed: {lines:?}");
+        assert!(lines.iter().any(|l| l.text == "sb-cis-sandbox"));
+        assert!(
+            session
+                .topology
+                .active_space()
+                .unwrap()
+                .service_keys
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn btp_directories_security_services_aliases_and_cis_endpoints() {
+        let mut session = PlatformCliSession::new(&[], &RuntimeContext::default());
+
+        // Create directory, list/get, security/role-collection, services/offering, --subaccount trial
+        let (ok_dir, dir_lines) =
+            session.exec("btp create accounts/directory --display-name \"AI Labs\"");
+        assert!(ok_dir, "create directory failed: {dir_lines:?}");
+        assert!(
+            session
+                .topology
+                .directories
+                .iter()
+                .any(|d| d.name == "AI Labs")
+        );
+
+        let (ok_rc, rc_lines) =
+            session.exec("btp --format json list security/role-collection --subaccount trial | jq -r '.roleCollections[0].name'");
+        assert!(ok_rc, "list security/role-collection failed: {rc_lines:?}");
+        assert_eq!(rc_lines[0].text, "Subaccount Administrator");
+
+        let (ok_off, off_lines) =
+            session.exec("btp --format json list services/offering --subaccount dev-sandbox | jq '.offerings | length'");
+        assert!(ok_off, "list services/offering failed: {off_lines:?}");
+        let offering_count: usize = off_lines[0].text.parse().unwrap();
+        assert!(offering_count >= 10);
+
+        // Additional btp targets: environment-instance, subscription, security/role|user|trust, services/plan|binding, list --help, enable autocomplete
+        for cmd in [
+            "btp list accounts/environment-instance",
+            "btp list accounts/subscription",
+            "btp list accounts/directory",
+            "btp get accounts/directory \"AI Labs\"",
+            "btp list security/role",
+            "btp list security/user",
+            "btp list security/trust",
+            "btp list services/plan",
+            "btp list services/binding",
+            "btp list --help",
+            "btp enable autocomplete",
+            "btp target --subaccount trial",
+        ] {
+            let (ok, lines) = session.exec(cmd);
+            assert!(ok, "command '{cmd}' failed: {lines:?}");
+            for l in &lines {
+                assert!(
+                    !l.text.contains("BTP"),
+                    "Display output for '{cmd}' must never contain 'BTP': {}",
+                    l.text
+                );
+            }
+        }
+
+        // Delete directory via btp CLI
+        let (ok_del, _) = session.exec("btp delete accounts/directory \"AI Labs\"");
+        assert!(ok_del);
+        assert!(
+            !session
+                .topology
+                .directories
+                .iter()
+                .any(|d| d.name == "AI Labs")
+        );
+
+        // CIS REST API: POST/GET/DELETE /accounts/v1/directories + GET /entitlements/v1/globalAccountAssignments
+        let (ok_cis_post, cis_post_lines) = session.exec(
+            r#"curl -s -X POST https://accounts-service.cfapps.eu10.hana.ondemand.com/accounts/v1/directories -d '{"displayName":"CIS Dir"}' | jq -r '.guid'"#,
+        );
+        assert!(ok_cis_post, "POST directories failed: {cis_post_lines:?}");
+        let dir_guid = cis_post_lines[0].text.clone();
+        assert_eq!(dir_guid.len(), 36);
+
+        let (ok_cis_get, cis_get_lines) = session.exec(&format!(
+            "curl -s https://accounts-service.cfapps.eu10.hana.ondemand.com/accounts/v1/directories/{dir_guid} | jq -r '.displayName'"
+        ));
+        assert!(ok_cis_get);
+        assert_eq!(cis_get_lines[0].text, "CIS Dir");
+
+        let (ok_cis_del, cis_del_lines) = session.exec(&format!(
+            "curl -s -X DELETE https://accounts-service.cfapps.eu10.hana.ondemand.com/accounts/v1/directories/{dir_guid} | jq -r '.state'"
+        ));
+        assert!(ok_cis_del);
+        assert_eq!(cis_del_lines[0].text, "DELETED");
+
+        let (ok_ga_ent, ga_ent_lines) = session.exec(
+            "curl -s https://entitlements-service.cfapps.eu10.hana.ondemand.com/entitlements/v1/globalAccountAssignments | jq '.entitledServices | length'",
+        );
+        assert!(ok_ga_ent);
+        let ga_ent_count: usize = ga_ent_lines[0].text.parse().unwrap();
+        assert!(ga_ent_count >= 10);
+    }
+
+    #[test]
+    fn hana_cli_extended_subcommands_and_inline_comments() {
+        let mut session = PlatformCliSession::new(&[], &RuntimeContext::default());
+
+        let (ok_s, s_lines) = session.exec("hana-cli schemas # list schemas");
+        assert!(ok_s, "hana-cli schemas failed: {s_lines:?}");
+        assert!(s_lines.iter().any(|l| l.text.contains("DMO_FLIGHT")));
+        assert!(s_lines.iter().any(|l| l.text.contains("SIM_VECTOR_ENGINE")));
+
+        let (ok_v, v_lines) =
+            session.exec("hana-cli views --format json | jq -r '.views[0].viewName'");
+        assert!(ok_v, "hana-cli views failed: {v_lines:?}");
+        assert_eq!(v_lines[0].text, "ZI_FLIGHT_ANALYTICS");
+
+        let (ok_hc, hc_lines) =
+            session.exec("hana-cli healthCheck --format json | jq -r '.status'");
+        assert!(ok_hc, "hana-cli healthCheck failed: {hc_lines:?}");
+        assert_eq!(hc_lines[0].text, "HEALTHY");
+
+        for cmd in [
+            "hana-cli connect",
+            "hana-cli connectViaServiceKey bookshop-hana",
+            "hana-cli export /DMO/FLIGHT > flights.csv && head -n 2 flights.csv",
+            "hana-cli import --table Books --file flights.csv",
+        ] {
+            let (ok, lines) = session.exec(cmd);
+            assert!(ok, "command '{cmd}' failed: {lines:?}");
+            for l in &lines {
+                assert!(
+                    !l.text.contains("BTP"),
+                    "Display output for '{cmd}' must never contain 'BTP': {}",
+                    l.text
+                );
+            }
         }
     }
 }
