@@ -1,0 +1,38 @@
+_schema-version: "3.3.0"
+ID: sap-platform-mcp
+version: 0.1.0
+description: "Stateless pure-Rust Model Context Protocol (MCP) server for SAP platform powering https://developers.sap.com/mcp/platform (zero service bindings)"
+
+parameters:
+  enable-parallel-deployments: true
+
+modules:
+  - name: sap-platform-mcp
+    type: custom
+    path: ../..
+    parameters:
+      buildpack: binary_buildpack
+      stack: cflinuxfs5
+      memory: 128M
+      disk-quota: 128M
+      instances: 1
+      command: chmod +x ./sap-platform-mcp && exec ./sap-platform-mcp --stateless
+      health-check-type: http
+      health-check-http-endpoint: /health
+      health-check-invocation-timeout: 5
+      readiness-health-check-type: http
+      readiness-health-check-http-endpoint: /health
+      timeout: 60
+    properties:
+      SAP_PLATFORM_MCP_STATELESS: "true"
+      SAP_PLATFORM_MCP_BIND: "0.0.0.0"
+      SAP_PLATFORM_MCP_MAX_CONCURRENT: "8"
+    provides:
+      - name: srv-mcp-platform-api
+        properties:
+          srv-url: ${default-url}
+    build-parameters:
+      builder: custom
+      commands:
+        - bash scripts/build-mta-bin.sh sap-platform-mcp
+      build-result: dist

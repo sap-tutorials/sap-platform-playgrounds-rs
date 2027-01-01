@@ -1,0 +1,21 @@
+[package]
+name = "sap-platform-mesh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+sap-playground-core.workspace = true
+sap-platform-sim.workspace = true
+sap-cap-playground.workspace = true
+sap-python-playground.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

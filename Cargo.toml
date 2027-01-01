@@ -1,0 +1,58 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sap-playground-core",
+    "crates/sap-platform-sim",
+    "crates/sap-cap-playground",
+    "crates/sap-python-playground",
+    "crates/sap-platform-mesh",
+    "crates/sap-platform-wasm",
+    "bins/sap-platform-mcp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license-file = "LICENSE"
+authors = ["Thomas Jung"]
+repository = "https://github.com/sap-tutorials/sap-platform-playgrounds-rs"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+sap-playground-core = { path = "crates/sap-playground-core", version = "0.1.0" }
+sap-platform-sim = { path = "crates/sap-platform-sim", version = "0.1.0" }
+sap-cap-playground = { path = "crates/sap-cap-playground", version = "0.1.0" }
+sap-python-playground = { path = "crates/sap-python-playground", version = "0.1.0" }
+sap-platform-mesh = { path = "crates/sap-platform-mesh", version = "0.1.0" }
+sap-platform-wasm = { path = "crates/sap-platform-wasm", version = "0.1.0" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+thiserror = "2.0"
+regex = "1.11"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-std", "io-util", "signal", "sync", "time"] }
+tower = { version = "0.5", features = ["util"] }
+wasm-bindgen = "=0.2.130"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3
+
+[profile.wasm-release]
+inherits = "release"
+lto = "fat"
+opt-level = "z"
+strip = "debuginfo"
+panic = "abort"

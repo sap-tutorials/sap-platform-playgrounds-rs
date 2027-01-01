@@ -1,0 +1,2513 @@
+//! Pure-Rust CAP CDS Lexer, Parser, CSN Compiler, SQLite/SAP HANA Cloud DDL
+//! Generators, OData V4 EDMX `$metadata` Generator, and CAP 10 Clean-Core Linter.
+
+use sap_playground_core::{
+    DiagnosticSeverity, PlaygroundDiagnostic, QuickFix, TextEdit, WorkspaceFile,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+
+// ---------------------------------------------------------------------------
+// Data model
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdsModel {
+    pub namespaces: Vec<String>,
+    pub entities: BTreeMap<String, CdsEntity>,
+    pub aspects: BTreeMap<String, CdsAspect>,
+    pub types: BTreeMap<String, CdsTypeDef>,
+    pub services: BTreeMap<String, CdsService>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdsEntity {
+    pub name: String,
+    pub short_name: String,
+    pub namespace: Option<String>,
+    pub aspects: Vec<String>,
+    pub fields: Vec<CdsField>,
+    pub annotations: BTreeMap<String, Value>,
+    pub projection_on: Option<String>,
+    pub actions: Vec<CdsAction>,
+    pub source_file: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdsField {
+    pub name: String,
+    pub is_key: bool,
+    pub type_name: String,
+    pub type_args: Vec<String>,
+    pub default_value: Option<Value>,
+    pub not_null: bool,
+    pub is_many: bool,
+    pub target: Option<String>,
+    pub on_condition: Option<String>,
+    pub annotations: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdsAspect {
+    pub name: String,
+    pub fields: Vec<CdsField>,
+    pub annotations: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdsTypeDef {
+    pub name: String,
+    pub base_type: String,
+    pub type_args: Vec<String>,
+    pub fields: Vec<CdsField>,
+    pub annotations: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdsService {
+    pub name: String,
+    pub short_name: String,
+    pub path: String,
+    pub entities: Vec<CdsEntity>,
+    pub actions: Vec<CdsAction>,
+    pub annotations: BTreeMap<String, Value>,
+    pub source_file: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionKind {
+    Action,
+    Function,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdsAction {
+    pub name: String,
+    pub kind: ActionKind,
+    pub params: Vec<CdsParam>,
+    pub returns: Option<CdsReturnType>,
+    pub annotations: BTreeMap<String, Value>,
+    pub is_bound: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdsParam {
+    pub name: String,
+    pub type_name: String,
+    pub type_args: Vec<String>,
+    pub is_array: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdsReturnType {
+    pub is_array: bool,
+    pub type_name: Option<String>,
+    pub fields: Vec<CdsField>,
+}
+
+impl CdsField {
+    pub fn is_association_or_composition(&self) -> bool {
+        matches!(self.type_name.as_str(), "Association" | "Composition")
+    }
+
+    pub fn is_common_code_list(&self) -> bool {
+        matches!(self.type_name.as_str(), "Currency" | "Country" | "Language")
+    }
+
+    /// Column name materialized in SQL tables for single associations or common code lists.
+    pub fn foreign_key_col(&self) -> Option<String> {
+        if self.is_many {
+            return None;
+        }
+        if self.is_common_code_list() {
+            return Some(format!("{}_code", self.name));
+        }
+        if self.is_association_or_composition() {
+            let target_short = self
+                .target
+                .as_deref()
+                .map(|t| t.rsplit('.').next().unwrap_or(t))
+                .unwrap_or("");
+            if matches!(
+                target_short,
+                "Currencies" | "Countries" | "Languages" | "Currency" | "Country" | "Language"
+            ) {
+                return Some(format!("{}_code", self.name));
+            }
+            return Some(format!("{}_ID", self.name));
+        }
+        None
+    }
+
+    pub fn is_mandatory(&self) -> bool {
+        self.not_null
+            || annotation_truthy(&self.annotations, "mandatory")
+            || annotation_truthy(&self.annotations, "assert.notNull")
+    }
+}
+
+pub fn annotation_truthy(annotations: &BTreeMap<String, Value>, key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    annotations.iter().any(|(k, v)| {
+        k.to_ascii_lowercase() == lower
+            && match v {
+                Value::Bool(b) => *b,
+                Value::Null => false,
+                Value::String(s) => !s.is_empty() && s != "false",
+                _ => true,
+            }
+    })
+}
+
+pub fn annotation_get<'a>(
+    annotations: &'a BTreeMap<String, Value>,
+    key: &str,
+) -> Option<&'a Value> {
+    let lower = key.to_ascii_lowercase();
+    annotations
+        .iter()
+        .find(|(k, _)| k.to_ascii_lowercase() == lower)
+        .map(|(_, v)| v)
+}
+
+impl CdsModel {
+    pub fn find_entity(&self, name: &str) -> Option<&CdsEntity> {
+        if let Some(e) = self.entities.get(name) {
+            return Some(e);
+        }
+        let lower = name.to_ascii_lowercase();
+        if let Some(e) = self.entities.values().find(|e| {
+            e.name.to_ascii_lowercase() == lower || e.short_name.to_ascii_lowercase() == lower
+        }) {
+            return Some(e);
+        }
+        for svc in self.services.values() {
+            if let Some(e) = svc.entities.iter().find(|e| {
+                e.name.to_ascii_lowercase() == lower || e.short_name.to_ascii_lowercase() == lower
+            }) {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    pub fn find_service(&self, name: &str) -> Option<&CdsService> {
+        if let Some(s) = self.services.get(name) {
+            return Some(s);
+        }
+        let lower = name.to_ascii_lowercase();
+        self.services.values().find(|s| {
+            s.name.to_ascii_lowercase() == lower
+                || s.short_name.to_ascii_lowercase() == lower
+                || service_slug(&s.short_name) == lower
+        })
+    }
+
+    /// Generate CAP CSN v2-style JSON.
+    pub fn to_csn_json(&self) -> Value {
+        let mut defs = Map::new();
+
+        for (name, td) in &self.types {
+            let mut obj = Map::new();
+            obj.insert("kind".into(), json!("type"));
+            if !td.base_type.is_empty() {
+                obj.insert("type".into(), json!(cds_type_name(&td.base_type)));
+            }
+            if !td.fields.is_empty() {
+                obj.insert("elements".into(), fields_to_csn(&td.fields));
+            }
+            insert_annotations(&mut obj, &td.annotations);
+            defs.insert(name.clone(), Value::Object(obj));
+        }
+
+        for (name, asp) in &self.aspects {
+            let mut obj = Map::new();
+            obj.insert("kind".into(), json!("aspect"));
+            obj.insert("elements".into(), fields_to_csn(&asp.fields));
+            insert_annotations(&mut obj, &asp.annotations);
+            defs.insert(name.clone(), Value::Object(obj));
+        }
+
+        for (name, ent) in &self.entities {
+            defs.insert(name.clone(), entity_to_csn(ent));
+        }
+
+        for (name, svc) in &self.services {
+            let mut svc_obj = Map::new();
+            svc_obj.insert("kind".into(), json!("service"));
+            svc_obj.insert("@path".into(), json!(svc.path));
+            insert_annotations(&mut svc_obj, &svc.annotations);
+            if !svc.actions.is_empty() {
+                svc_obj.insert("actions".into(), actions_to_csn(&svc.actions));
+            }
+            defs.insert(name.clone(), Value::Object(svc_obj));
+
+            for ent in &svc.entities {
+                let full_name = format!("{}.{}", svc.name, ent.short_name);
+                defs.insert(full_name, entity_to_csn(ent));
+            }
+        }
+
+        json!({
+            "csnInteropEffective": "1.0",
+            "meta": {
+                "creator": "sap-cap-playground (SAP Business AI Platform)"
+            },
+            "definitions": Value::Object(defs)
+        })
+    }
+
+    /// Generate SQLite DDL statements for all concrete entities.
+    pub fn to_sqlite_ddl(&self) -> String {
+        let tables = self.concrete_entities();
+        let mut out = Vec::new();
+        for ent in tables {
+            let table_name = sql_table_name(&ent.name);
+            let mut col_defs = Vec::new();
+            let mut pks = Vec::new();
+
+            for field in &ent.fields {
+                if field.is_many {
+                    continue;
+                }
+                let (col_name, sql_type) = if let Some(fk) = field.foreign_key_col() {
+                    let fk_type = if fk.ends_with("_code") {
+                        "VARCHAR(3)".to_owned()
+                    } else {
+                        self.resolve_target_key_sqlite_type(field.target.as_deref())
+                    };
+                    (fk, fk_type)
+                } else {
+                    (
+                        field.name.clone(),
+                        sqlite_type(&field.type_name, &field.type_args),
+                    )
+                };
+
+                let mut def = format!("  {col_name} {sql_type}");
+                if field.is_key || field.not_null {
+                    def.push_str(" NOT NULL");
+                }
+                if let Some(dv) = &field.default_value {
+                    def.push_str(&format!(" DEFAULT {}", sql_literal(dv)));
+                }
+                if field.is_key {
+                    pks.push(col_name);
+                }
+                col_defs.push(def);
+            }
+
+            if !pks.is_empty() {
+                col_defs.push(format!("  PRIMARY KEY ({})", pks.join(", ")));
+            }
+
+            out.push(format!(
+                "CREATE TABLE {table_name} (\n{}\n);",
+                col_defs.join(",\n")
+            ));
+        }
+        out.join("\n\n")
+    }
+
+    /// Generate SAP HANA Cloud DDL statements for all concrete entities.
+    pub fn to_hana_ddl(&self) -> String {
+        let tables = self.concrete_entities();
+        let mut out = Vec::new();
+        for ent in tables {
+            let table_name = sql_table_name(&ent.name).to_ascii_uppercase();
+            let mut col_defs = Vec::new();
+            let mut pks = Vec::new();
+
+            for field in &ent.fields {
+                if field.is_many {
+                    continue;
+                }
+                let (col_name, sql_type) = if let Some(fk) = field.foreign_key_col() {
+                    let fk_type = if fk.ends_with("_code") {
+                        "NVARCHAR(3)".to_owned()
+                    } else {
+                        self.resolve_target_key_hana_type(field.target.as_deref())
+                    };
+                    (fk, fk_type)
+                } else {
+                    (
+                        field.name.clone(),
+                        hana_type(&field.type_name, &field.type_args),
+                    )
+                };
+
+                let col_ident = format!("\"{}\"", col_name.to_ascii_uppercase());
+                let mut def = format!("  {col_ident} {sql_type}");
+                if field.is_key || field.not_null {
+                    def.push_str(" NOT NULL");
+                }
+                if let Some(dv) = &field.default_value {
+                    def.push_str(&format!(" DEFAULT {}", sql_literal(dv)));
+                }
+                if field.is_key {
+                    pks.push(col_ident);
+                }
+                col_defs.push(def);
+            }
+
+            if !pks.is_empty() {
+                col_defs.push(format!("  PRIMARY KEY ({})", pks.join(", ")));
+            }
+
+            out.push(format!(
+                "CREATE COLUMN TABLE \"{table_name}\" (\n{}\n);",
+                col_defs.join(",\n")
+            ));
+        }
+        out.join("\n\n")
+    }
+
+    /// Generate OData V4 CSDL XML (`$metadata`) for the given service name.
+    pub fn to_odata_edmx(&self, service_name: &str) -> String {
+        let Some(svc) = self.find_service(service_name) else {
+            return format!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+                 <edmx:Edmx Version=\"4.0\" xmlns:edmx=\"http://docs.oasis-open.org/odata/ns/edmx\">\n\
+                   <edmx:DataServices>\n\
+                     <Schema Namespace=\"{}\" xmlns=\"http://docs.oasis-open.org/odata/ns/edm\">\n\
+                       <EntityContainer Name=\"EntityContainer\"/>\n\
+                     </Schema>\n\
+                   </edmx:DataServices>\n\
+                 </edmx:Edmx>",
+                xml_escape(service_name)
+            );
+        };
+
+        let ns = xml_escape(&svc.name);
+        let mut xml = String::new();
+        xml.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+        xml.push_str(
+            "<edmx:Edmx Version=\"4.0\" xmlns:edmx=\"http://docs.oasis-open.org/odata/ns/edmx\">\n",
+        );
+        xml.push_str("  <edmx:DataServices>\n");
+        xml.push_str(&format!(
+            "    <Schema Namespace=\"{ns}\" xmlns=\"http://docs.oasis-open.org/odata/ns/edm\">\n"
+        ));
+
+        // EntityContainer
+        xml.push_str("      <EntityContainer Name=\"EntityContainer\">\n");
+        for ent in &svc.entities {
+            let ename = xml_escape(&ent.short_name);
+            xml.push_str(&format!(
+                "        <EntitySet Name=\"{ename}\" EntityType=\"{ns}.{ename}\"/>\n"
+            ));
+        }
+        for act in &svc.actions {
+            let aname = xml_escape(&act.name);
+            match act.kind {
+                ActionKind::Action => {
+                    xml.push_str(&format!(
+                        "        <ActionImport Name=\"{aname}\" Action=\"{ns}.{aname}\"/>\n"
+                    ));
+                }
+                ActionKind::Function => {
+                    xml.push_str(&format!(
+                        "        <FunctionImport Name=\"{aname}\" Function=\"{ns}.{aname}\"/>\n"
+                    ));
+                }
+            }
+        }
+        xml.push_str("      </EntityContainer>\n");
+
+        // EntityTypes
+        let mut extra_complex_types: Vec<(String, Vec<CdsField>)> = Vec::new();
+        for ent in &svc.entities {
+            let ename = xml_escape(&ent.short_name);
+            xml.push_str(&format!("      <EntityType Name=\"{ename}\">\n"));
+
+            let keys: Vec<&CdsField> = ent.fields.iter().filter(|f| f.is_key).collect();
+            if !keys.is_empty() {
+                xml.push_str("        <Key>\n");
+                for k in keys {
+                    let kname = k.foreign_key_col().unwrap_or_else(|| k.name.clone());
+                    xml.push_str(&format!(
+                        "          <PropertyRef Name=\"{}\"/>\n",
+                        xml_escape(&kname)
+                    ));
+                }
+                xml.push_str("        </Key>\n");
+            }
+
+            for field in &ent.fields {
+                if field.is_association_or_composition() {
+                    let target_short = field
+                        .target
+                        .as_deref()
+                        .map(|t| t.rsplit('.').next().unwrap_or(t))
+                        .unwrap_or("Entity");
+                    let nav_type = if field.is_many {
+                        format!("Collection({ns}.{})", xml_escape(target_short))
+                    } else {
+                        format!("{ns}.{}", xml_escape(target_short))
+                    };
+                    xml.push_str(&format!(
+                        "        <NavigationProperty Name=\"{}\" Type=\"{nav_type}\"/>\n",
+                        xml_escape(&field.name)
+                    ));
+                    if let Some(fk) = field.foreign_key_col() {
+                        let fk_edm = if fk.ends_with("_code") {
+                            "Edm.String".to_owned()
+                        } else {
+                            self.resolve_target_key_edm_type(field.target.as_deref())
+                        };
+                        xml.push_str(&format!(
+                            "        <Property Name=\"{}\" Type=\"{fk_edm}\"/>\n",
+                            xml_escape(&fk)
+                        ));
+                    }
+                } else if field.is_common_code_list() {
+                    let fk = field
+                        .foreign_key_col()
+                        .unwrap_or_else(|| format!("{}_code", field.name));
+                    xml.push_str(&format!(
+                        "        <Property Name=\"{}\" Type=\"Edm.String\" MaxLength=\"3\"/>\n",
+                        xml_escape(&fk)
+                    ));
+                } else {
+                    let edm = edm_type(&field.type_name);
+                    let mut attrs = format!("Name=\"{}\" Type=\"{edm}\"", xml_escape(&field.name));
+                    if field.is_key || field.is_mandatory() {
+                        attrs.push_str(" Nullable=\"false\"");
+                    }
+                    if field.type_name.eq_ignore_ascii_case("String")
+                        && let Some(len) = field.type_args.first()
+                    {
+                        attrs.push_str(&format!(" MaxLength=\"{}\"", xml_escape(len)));
+                    }
+                    if field.type_name.eq_ignore_ascii_case("Decimal") {
+                        if let Some(p) = field.type_args.first() {
+                            attrs.push_str(&format!(" Precision=\"{}\"", xml_escape(p)));
+                        }
+                        if let Some(s) = field.type_args.get(1) {
+                            attrs.push_str(&format!(" Scale=\"{}\"", xml_escape(s)));
+                        }
+                    }
+                    xml.push_str(&format!("        <Property {attrs}/>\n"));
+                }
+            }
+            xml.push_str("      </EntityType>\n");
+
+            // Bound actions/functions on entity
+            for act in &ent.actions {
+                write_action_edmx(
+                    &mut xml,
+                    act,
+                    &ns,
+                    Some(&ent.short_name),
+                    &mut extra_complex_types,
+                );
+            }
+        }
+
+        // Unbound actions/functions on service
+        for act in &svc.actions {
+            write_action_edmx(&mut xml, act, &ns, None, &mut extra_complex_types);
+        }
+
+        // Inline ComplexTypes for structured return types
+        for (cname, fields) in extra_complex_types {
+            xml.push_str(&format!(
+                "      <ComplexType Name=\"{}\">\n",
+                xml_escape(&cname)
+            ));
+            for f in fields {
+                xml.push_str(&format!(
+                    "        <Property Name=\"{}\" Type=\"{}\"/>\n",
+                    xml_escape(&f.name),
+                    edm_type(&f.type_name)
+                ));
+            }
+            xml.push_str("      </ComplexType>\n");
+        }
+
+        xml.push_str("    </Schema>\n");
+        xml.push_str("  </edmx:DataServices>\n");
+        xml.push_str("</edmx:Edmx>\n");
+        xml
+    }
+
+    fn concrete_entities(&self) -> Vec<&CdsEntity> {
+        let mut list: Vec<&CdsEntity> = self
+            .entities
+            .values()
+            .filter(|e| e.projection_on.is_none())
+            .collect();
+        if list.is_empty() {
+            for svc in self.services.values() {
+                for ent in &svc.entities {
+                    list.push(ent);
+                }
+            }
+        }
+        list
+    }
+
+    fn resolve_target_key_field(&self, target: Option<&str>) -> Option<&CdsField> {
+        let target_name = target?;
+        let ent = self.find_entity(target_name)?;
+        ent.fields.iter().find(|f| f.is_key)
+    }
+
+    fn resolve_target_key_sqlite_type(&self, target: Option<&str>) -> String {
+        if let Some(k) = self.resolve_target_key_field(target) {
+            sqlite_type(&k.type_name, &k.type_args)
+        } else {
+            "INTEGER".to_owned()
+        }
+    }
+
+    fn resolve_target_key_hana_type(&self, target: Option<&str>) -> String {
+        if let Some(k) = self.resolve_target_key_field(target) {
+            hana_type(&k.type_name, &k.type_args)
+        } else {
+            "INTEGER".to_owned()
+        }
+    }
+
+    fn resolve_target_key_edm_type(&self, target: Option<&str>) -> String {
+        if let Some(k) = self.resolve_target_key_field(target) {
+            edm_type(&k.type_name).to_owned()
+        } else {
+            "Edm.Int32".to_owned()
+        }
+    }
+}
+
+fn write_action_edmx(
+    xml: &mut String,
+    act: &CdsAction,
+    ns: &str,
+    bound_entity: Option<&str>,
+    complex_types: &mut Vec<(String, Vec<CdsField>)>,
+) {
+    let tag = match act.kind {
+        ActionKind::Action => "Action",
+        ActionKind::Function => "Function",
+    };
+    let is_bound = bound_entity.is_some() || act.is_bound;
+    xml.push_str(&format!(
+        "      <{tag} Name=\"{}\" IsBound=\"{}\">\n",
+        xml_escape(&act.name),
+        if is_bound { "true" } else { "false" }
+    ));
+    if let Some(ent_name) = bound_entity {
+        xml.push_str(&format!(
+            "        <Parameter Name=\"in\" Type=\"{ns}.{}\"/>\n",
+            xml_escape(ent_name)
+        ));
+    }
+    for p in &act.params {
+        let base = if is_primitive_cds_type(&p.type_name) {
+            edm_type(&p.type_name).to_owned()
+        } else {
+            format!(
+                "{ns}.{}",
+                xml_escape(p.type_name.rsplit('.').next().unwrap_or(&p.type_name))
+            )
+        };
+        let ptype = if p.is_array {
+            format!("Collection({base})")
+        } else {
+            base
+        };
+        xml.push_str(&format!(
+            "        <Parameter Name=\"{}\" Type=\"{ptype}\"/>\n",
+            xml_escape(&p.name)
+        ));
+    }
+    if let Some(ret) = &act.returns {
+        let rtype = if !ret.fields.is_empty() {
+            let cname = format!("return_{}", act.name);
+            complex_types.push((cname.clone(), ret.fields.clone()));
+            if ret.is_array {
+                format!("Collection({ns}.{})", xml_escape(&cname))
+            } else {
+                format!("{ns}.{}", xml_escape(&cname))
+            }
+        } else if let Some(t) = &ret.type_name {
+            let base = if is_primitive_cds_type(t) {
+                edm_type(t).to_owned()
+            } else {
+                format!("{ns}.{}", xml_escape(t.rsplit('.').next().unwrap_or(t)))
+            };
+            if ret.is_array {
+                format!("Collection({base})")
+            } else {
+                base
+            }
+        } else {
+            "Edm.String".to_owned()
+        };
+        xml.push_str(&format!("        <ReturnType Type=\"{rtype}\"/>\n"));
+    }
+    xml.push_str(&format!("      </{tag}>\n"));
+}
+
+fn entity_to_csn(ent: &CdsEntity) -> Value {
+    let mut obj = Map::new();
+    obj.insert("kind".into(), json!("entity"));
+    if let Some(proj) = &ent.projection_on {
+        obj.insert("projection".into(), json!({ "from": { "ref": [proj] } }));
+    }
+    obj.insert("elements".into(), fields_to_csn(&ent.fields));
+    if !ent.actions.is_empty() {
+        obj.insert("actions".into(), actions_to_csn(&ent.actions));
+    }
+    insert_annotations(&mut obj, &ent.annotations);
+    Value::Object(obj)
+}
+
+fn fields_to_csn(fields: &[CdsField]) -> Value {
+    let mut elems = Map::new();
+    for f in fields {
+        let mut fo = Map::new();
+        if f.is_key {
+            fo.insert("key".into(), json!(true));
+        }
+        if f.is_association_or_composition() {
+            fo.insert("type".into(), json!(format!("cds.{}", f.type_name)));
+            if f.is_many {
+                fo.insert("cardinality".into(), json!({ "max": "*" }));
+            }
+            if let Some(t) = &f.target {
+                fo.insert("target".into(), json!(t));
+            }
+            if let Some(on) = &f.on_condition {
+                fo.insert("on".into(), json!(on));
+            }
+        } else {
+            fo.insert("type".into(), json!(cds_type_name(&f.type_name)));
+            if f.type_name.eq_ignore_ascii_case("String")
+                && let Some(len) = f.type_args.first().and_then(|s| s.parse::<u64>().ok())
+            {
+                fo.insert("length".into(), json!(len));
+            }
+            if f.type_name.eq_ignore_ascii_case("Decimal") {
+                if let Some(p) = f.type_args.first().and_then(|s| s.parse::<u64>().ok()) {
+                    fo.insert("precision".into(), json!(p));
+                }
+                if let Some(s) = f.type_args.get(1).and_then(|s| s.parse::<u64>().ok()) {
+                    fo.insert("scale".into(), json!(s));
+                }
+            }
+        }
+        if f.not_null {
+            fo.insert("notNull".into(), json!(true));
+        }
+        if let Some(dv) = &f.default_value {
+            fo.insert("default".into(), json!({ "val": dv }));
+        }
+        insert_annotations(&mut fo, &f.annotations);
+        elems.insert(f.name.clone(), Value::Object(fo));
+    }
+    Value::Object(elems)
+}
+
+fn actions_to_csn(actions: &[CdsAction]) -> Value {
+    let mut map = Map::new();
+    for act in actions {
+        let mut ao = Map::new();
+        ao.insert(
+            "kind".into(),
+            json!(match act.kind {
+                ActionKind::Action => "action",
+                ActionKind::Function => "function",
+            }),
+        );
+        if !act.params.is_empty() {
+            let mut params = Map::new();
+            for p in &act.params {
+                let mut po = Map::new();
+                po.insert("type".into(), json!(cds_type_name(&p.type_name)));
+                if p.is_array {
+                    po.insert(
+                        "items".into(),
+                        json!({ "type": cds_type_name(&p.type_name) }),
+                    );
+                }
+                params.insert(p.name.clone(), Value::Object(po));
+            }
+            ao.insert("params".into(), Value::Object(params));
+        }
+        if let Some(ret) = &act.returns {
+            let mut ro = Map::new();
+            if !ret.fields.is_empty() {
+                ro.insert("elements".into(), fields_to_csn(&ret.fields));
+            } else if let Some(t) = &ret.type_name {
+                if ret.is_array {
+                    ro.insert("items".into(), json!({ "type": cds_type_name(t) }));
+                } else {
+                    ro.insert("type".into(), json!(cds_type_name(t)));
+                }
+            }
+            ao.insert("returns".into(), Value::Object(ro));
+        }
+        insert_annotations(&mut ao, &act.annotations);
+        map.insert(act.name.clone(), Value::Object(ao));
+    }
+    Value::Object(map)
+}
+
+fn insert_annotations(obj: &mut Map<String, Value>, annotations: &BTreeMap<String, Value>) {
+    for (k, v) in annotations {
+        let key = if k.starts_with('@') {
+            k.clone()
+        } else {
+            format!("@{k}")
+        };
+        obj.insert(key, v.clone());
+    }
+}
+
+fn cds_type_name(t: &str) -> String {
+    if is_primitive_cds_type(t) {
+        format!("cds.{t}")
+    } else {
+        t.to_owned()
+    }
+}
+
+fn is_primitive_cds_type(t: &str) -> bool {
+    matches!(
+        t.to_ascii_lowercase().as_str(),
+        "integer"
+            | "integer64"
+            | "int16"
+            | "uint8"
+            | "decimal"
+            | "double"
+            | "boolean"
+            | "string"
+            | "largestring"
+            | "uuid"
+            | "date"
+            | "time"
+            | "datetime"
+            | "timestamp"
+            | "binary"
+            | "largebinary"
+    )
+}
+
+fn sqlite_type(t: &str, args: &[String]) -> String {
+    match t.to_ascii_lowercase().as_str() {
+        "integer" | "int16" | "uint8" | "integer64" => "INTEGER".to_owned(),
+        "decimal" => {
+            if args.len() >= 2 {
+                format!("DECIMAL({},{})", args[0], args[1])
+            } else if let Some(p) = args.first() {
+                format!("DECIMAL({p})")
+            } else {
+                "DECIMAL(15,2)".to_owned()
+            }
+        }
+        "double" => "REAL".to_owned(),
+        "boolean" => "BOOLEAN".to_owned(),
+        "uuid" => "VARCHAR(36)".to_owned(),
+        "string" => {
+            if let Some(len) = args.first() {
+                format!("VARCHAR({len})")
+            } else {
+                "VARCHAR(255)".to_owned()
+            }
+        }
+        "largestring" => "TEXT".to_owned(),
+        "timestamp" | "datetime" => "TIMESTAMP".to_owned(),
+        "date" => "DATE".to_owned(),
+        "time" => "TIME".to_owned(),
+        "binary" | "largebinary" => "BLOB".to_owned(),
+        _ => "TEXT".to_owned(),
+    }
+}
+
+fn hana_type(t: &str, args: &[String]) -> String {
+    match t.to_ascii_lowercase().as_str() {
+        "integer" | "int16" | "uint8" => "INTEGER".to_owned(),
+        "integer64" => "BIGINT".to_owned(),
+        "decimal" => {
+            if args.len() >= 2 {
+                format!("DECIMAL({},{})", args[0], args[1])
+            } else if let Some(p) = args.first() {
+                format!("DECIMAL({p})")
+            } else {
+                "DECIMAL(15,2)".to_owned()
+            }
+        }
+        "double" => "DOUBLE".to_owned(),
+        "boolean" => "BOOLEAN".to_owned(),
+        "uuid" => "NVARCHAR(36)".to_owned(),
+        "string" => {
+            if let Some(len) = args.first() {
+                format!("NVARCHAR({len})")
+            } else {
+                "NVARCHAR(5000)".to_owned()
+            }
+        }
+        "largestring" => "NCLOB".to_owned(),
+        "timestamp" | "datetime" => "TIMESTAMP".to_owned(),
+        "date" => "DATE".to_owned(),
+        "time" => "TIME".to_owned(),
+        "binary" | "largebinary" => "VARBINARY(5000)".to_owned(),
+        _ => "NVARCHAR(5000)".to_owned(),
+    }
+}
+
+fn edm_type(t: &str) -> &'static str {
+    match t.to_ascii_lowercase().as_str() {
+        "integer" => "Edm.Int32",
+        "integer64" => "Edm.Int64",
+        "int16" => "Edm.Int16",
+        "uint8" => "Edm.Byte",
+        "decimal" => "Edm.Decimal",
+        "double" => "Edm.Double",
+        "boolean" => "Edm.Boolean",
+        "uuid" => "Edm.Guid",
+        "date" => "Edm.Date",
+        "time" => "Edm.TimeOfDay",
+        "datetime" | "timestamp" => "Edm.DateTimeOffset",
+        "binary" | "largebinary" => "Edm.Binary",
+        _ => "Edm.String",
+    }
+}
+
+fn sql_table_name(qualified: &str) -> String {
+    qualified.replace('.', "_")
+}
+
+fn sql_literal(val: &Value) -> String {
+    match val {
+        Value::Null => "NULL".to_owned(),
+        Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_owned(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => format!("'{}'", s.replace('\'', "''")),
+        _ => format!("'{}'", val.to_string().replace('\'', "''")),
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+pub fn service_slug(name: &str) -> String {
+    let short = name.rsplit('.').next().unwrap_or(name);
+    let lower = short.to_ascii_lowercase();
+    let trimmed = lower
+        .strip_suffix("service")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&lower);
+    trimmed.trim_end_matches(['-', '_']).to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum TokenKind {
+    Ident(String),
+    String(String),
+    Number(String),
+    At,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Colon,
+    Semi,
+    Comma,
+    Dot,
+    Eq,
+    Star,
+    Hash,
+    Eof,
+}
+
+#[derive(Debug, Clone)]
+struct Token {
+    kind: TokenKind,
+    line: usize,
+    col: usize,
+}
+
+struct Lexer<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    line: usize,
+    col: usize,
+}
+
+impl<'a> Lexer<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            pos: 0,
+            line: 1,
+            col: 1,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn peek2(&self) -> Option<u8> {
+        self.bytes.get(self.pos + 1).copied()
+    }
+
+    fn advance(&mut self) -> Option<u8> {
+        let b = self.bytes.get(self.pos).copied()?;
+        self.pos += 1;
+        if b == b'\n' {
+            self.line += 1;
+            self.col = 1;
+        } else {
+            self.col += 1;
+        }
+        Some(b)
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            while let Some(b) = self.peek() {
+                if b.is_ascii_whitespace() {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if self.peek() == Some(b'/') && self.peek2() == Some(b'/') {
+                while let Some(b) = self.advance() {
+                    if b == b'\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if self.peek() == Some(b'/') && self.peek2() == Some(b'*') {
+                self.advance();
+                self.advance();
+                while let Some(b) = self.advance() {
+                    if b == b'*' && self.peek() == Some(b'/') {
+                        self.advance();
+                        break;
+                    }
+                }
+                continue;
+            }
+            if self.peek() == Some(b'-') && self.peek2() == Some(b'-') {
+                while let Some(b) = self.advance() {
+                    if b == b'\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn tokenize(mut self) -> Vec<Token> {
+        let mut tokens = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            let line = self.line;
+            let col = self.col;
+            let Some(b) = self.peek() else {
+                tokens.push(Token {
+                    kind: TokenKind::Eof,
+                    line,
+                    col,
+                });
+                break;
+            };
+
+            let kind = match b {
+                b'@' => {
+                    self.advance();
+                    TokenKind::At
+                }
+                b'{' => {
+                    self.advance();
+                    TokenKind::LBrace
+                }
+                b'}' => {
+                    self.advance();
+                    TokenKind::RBrace
+                }
+                b'(' => {
+                    self.advance();
+                    TokenKind::LParen
+                }
+                b')' => {
+                    self.advance();
+                    TokenKind::RParen
+                }
+                b'[' => {
+                    self.advance();
+                    TokenKind::LBracket
+                }
+                b']' => {
+                    self.advance();
+                    TokenKind::RBracket
+                }
+                b':' => {
+                    self.advance();
+                    TokenKind::Colon
+                }
+                b';' => {
+                    self.advance();
+                    TokenKind::Semi
+                }
+                b',' => {
+                    self.advance();
+                    TokenKind::Comma
+                }
+                b'.' => {
+                    self.advance();
+                    TokenKind::Dot
+                }
+                b'=' => {
+                    self.advance();
+                    TokenKind::Eq
+                }
+                b'*' => {
+                    self.advance();
+                    TokenKind::Star
+                }
+                b'#' => {
+                    self.advance();
+                    TokenKind::Hash
+                }
+                b'\'' | b'"' | b'`' => {
+                    let quote = b;
+                    self.advance();
+                    let mut s = String::new();
+                    while let Some(ch) = self.advance() {
+                        if ch == quote {
+                            if self.peek() == Some(quote) {
+                                self.advance();
+                                s.push(quote as char);
+                            } else {
+                                break;
+                            }
+                        } else if ch == b'\\' {
+                            if let Some(esc) = self.advance() {
+                                match esc {
+                                    b'n' => s.push('\n'),
+                                    b't' => s.push('\t'),
+                                    b'r' => s.push('\r'),
+                                    other => s.push(other as char),
+                                }
+                            }
+                        } else {
+                            s.push(ch as char);
+                        }
+                    }
+                    TokenKind::String(s)
+                }
+                b'-' if self.peek2().is_some_and(|n| n.is_ascii_digit()) => {
+                    let mut num = String::new();
+                    num.push(self.advance().unwrap() as char);
+                    while let Some(c) = self.peek() {
+                        if c.is_ascii_digit() || c == b'.' {
+                            num.push(self.advance().unwrap() as char);
+                        } else {
+                            break;
+                        }
+                    }
+                    TokenKind::Number(num)
+                }
+                c if c.is_ascii_digit() => {
+                    let mut num = String::new();
+                    while let Some(d) = self.peek() {
+                        if d.is_ascii_digit() || d == b'.' {
+                            num.push(self.advance().unwrap() as char);
+                        } else {
+                            break;
+                        }
+                    }
+                    TokenKind::Number(num)
+                }
+                c if c.is_ascii_alphabetic() || c == b'_' || c == b'$' => {
+                    let mut id = String::new();
+                    while let Some(ch) = self.peek() {
+                        if ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'$' {
+                            id.push(self.advance().unwrap() as char);
+                        } else {
+                            break;
+                        }
+                    }
+                    TokenKind::Ident(id)
+                }
+                _ => {
+                    // Skip unrecognized punctuation gracefully so annotations/expressions don't fail
+                    self.advance();
+                    continue;
+                }
+            };
+            tokens.push(Token { kind, line, col });
+        }
+        tokens
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct PendingExtend {
+    target: String,
+    fields: Vec<CdsField>,
+    annotations: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingAnnotate {
+    target: String,
+    annotations: BTreeMap<String, Value>,
+    field_annotations: BTreeMap<String, BTreeMap<String, Value>>,
+}
+
+struct FileParser {
+    file_name: String,
+    tokens: Vec<Token>,
+    pos: usize,
+    namespace: Option<String>,
+    aliases: BTreeMap<String, String>,
+    diagnostics: Vec<PlaygroundDiagnostic>,
+}
+
+impl FileParser {
+    fn new(file_name: &str, src: &str) -> Self {
+        Self {
+            file_name: file_name.to_owned(),
+            tokens: Lexer::new(src).tokenize(),
+            pos: 0,
+            namespace: None,
+            aliases: BTreeMap::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn peek(&self) -> &Token {
+        self.tokens
+            .get(self.pos)
+            .unwrap_or_else(|| self.tokens.last().unwrap())
+    }
+
+    fn peek_kind(&self) -> &TokenKind {
+        &self.peek().kind
+    }
+
+    fn advance(&mut self) -> Token {
+        let tok = self.peek().clone();
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn is_eof(&self) -> bool {
+        matches!(self.peek_kind(), TokenKind::Eof)
+    }
+
+    fn check_ident(&self, kw: &str) -> bool {
+        matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case(kw))
+    }
+
+    fn eat_ident(&mut self, kw: &str) -> bool {
+        if self.check_ident(kw) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_kind(&mut self, kind: &TokenKind) -> bool {
+        if self.peek_kind() == kind {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_ident_name(&mut self) -> Option<String> {
+        match self.peek_kind().clone() {
+            TokenKind::Ident(s) | TokenKind::String(s) => {
+                self.advance();
+                Some(s)
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_dotted_name(&mut self) -> Option<String> {
+        let mut name = self.parse_ident_name()?;
+        while self.eat_kind(&TokenKind::Dot) {
+            if let Some(part) = self.parse_ident_name() {
+                name.push('.');
+                name.push_str(&part);
+            }
+        }
+        Some(name)
+    }
+
+    fn qualify_name(&self, raw: &str) -> String {
+        if raw.contains('.') {
+            return raw.to_owned();
+        }
+        if let Some(ns) = &self.namespace {
+            format!("{ns}.{raw}")
+        } else {
+            raw.to_owned()
+        }
+    }
+
+    fn resolve_ref(&self, raw: &str) -> String {
+        if let Some((head, rest)) = raw.split_once('.')
+            && let Some(target_prefix) = self.aliases.get(head)
+        {
+            return format!("{target_prefix}.{rest}");
+        }
+        if let Some(resolved) = self.aliases.get(raw) {
+            return resolved.clone();
+        }
+        raw.to_owned()
+    }
+
+    fn parse_annotations(&mut self) -> BTreeMap<String, Value> {
+        let mut anns = BTreeMap::new();
+        while self.eat_kind(&TokenKind::At) {
+            if self.eat_kind(&TokenKind::LParen) {
+                // @(key: value, key2: value2)
+                while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RParen) {
+                    if let Some(key) = self.parse_dotted_name() {
+                        let val = if self.eat_kind(&TokenKind::Colon) {
+                            self.parse_annotation_value()
+                        } else {
+                            Value::Bool(true)
+                        };
+                        anns.insert(key, val);
+                    } else {
+                        self.advance();
+                    }
+                    self.eat_kind(&TokenKind::Comma);
+                }
+                self.eat_kind(&TokenKind::RParen);
+            } else if let Some(key) = self.parse_dotted_name() {
+                let val = if self.eat_kind(&TokenKind::Colon) {
+                    self.parse_annotation_value()
+                } else {
+                    Value::Bool(true)
+                };
+                anns.insert(key, val);
+            }
+        }
+        anns
+    }
+
+    fn parse_annotation_value(&mut self) -> Value {
+        match self.peek_kind().clone() {
+            TokenKind::String(s) => {
+                self.advance();
+                Value::String(s)
+            }
+            TokenKind::Number(n) => {
+                self.advance();
+                if let Ok(i) = n.parse::<i64>() {
+                    json!(i)
+                } else if let Ok(f) = n.parse::<f64>() {
+                    json!(f)
+                } else {
+                    Value::String(n)
+                }
+            }
+            TokenKind::Hash => {
+                self.advance();
+                let id = self.parse_dotted_name().unwrap_or_default();
+                Value::String(format!("#{id}"))
+            }
+            TokenKind::LBracket => {
+                self.advance();
+                let mut items = Vec::new();
+                while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RBracket) {
+                    items.push(self.parse_annotation_value());
+                    self.eat_kind(&TokenKind::Comma);
+                }
+                self.eat_kind(&TokenKind::RBracket);
+                Value::Array(items)
+            }
+            TokenKind::LBrace => {
+                self.advance();
+                let mut map = Map::new();
+                while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RBrace) {
+                    if let Some(k) = self.parse_dotted_name() {
+                        let v = if self.eat_kind(&TokenKind::Colon) {
+                            self.parse_annotation_value()
+                        } else {
+                            Value::Bool(true)
+                        };
+                        map.insert(k, v);
+                    } else {
+                        self.advance();
+                    }
+                    self.eat_kind(&TokenKind::Comma);
+                }
+                self.eat_kind(&TokenKind::RBrace);
+                Value::Object(map)
+            }
+            TokenKind::Ident(s) => {
+                self.advance();
+                match s.as_str() {
+                    "true" => Value::Bool(true),
+                    "false" => Value::Bool(false),
+                    "null" => Value::Null,
+                    _ => {
+                        let mut full = s;
+                        while self.eat_kind(&TokenKind::Dot) {
+                            if let Some(part) = self.parse_ident_name() {
+                                full.push('.');
+                                full.push_str(&part);
+                            }
+                        }
+                        Value::String(full)
+                    }
+                }
+            }
+            TokenKind::Star => {
+                self.advance();
+                Value::String("*".to_owned())
+            }
+            _ => Value::Bool(true),
+        }
+    }
+
+    fn parse_file(
+        &mut self,
+        model: &mut CdsModel,
+        extends: &mut Vec<PendingExtend>,
+        annotates: &mut Vec<PendingAnnotate>,
+    ) {
+        while !self.is_eof() {
+            let leading_anns = self.parse_annotations();
+            if self.is_eof() {
+                break;
+            }
+            if self.eat_ident("namespace") {
+                if let Some(ns) = self.parse_dotted_name() {
+                    self.namespace = Some(ns.clone());
+                    if !model.namespaces.contains(&ns) {
+                        model.namespaces.push(ns);
+                    }
+                }
+                self.eat_kind(&TokenKind::Semi);
+            } else if self.eat_ident("using") {
+                self.parse_using();
+            } else if self.eat_ident("entity") {
+                if let Some(ent) = self.parse_entity(leading_anns, false) {
+                    model.entities.insert(ent.name.clone(), ent);
+                }
+            } else if self.eat_ident("aspect") {
+                if let Some(asp) = self.parse_aspect(leading_anns) {
+                    model.aspects.insert(asp.name.clone(), asp);
+                }
+            } else if self.eat_ident("type") {
+                if let Some(td) = self.parse_typedef(leading_anns) {
+                    model.types.insert(td.name.clone(), td);
+                }
+            } else if self.eat_ident("service") {
+                if let Some(svc) = self.parse_service(leading_anns) {
+                    model.services.insert(svc.name.clone(), svc);
+                }
+            } else if self.eat_ident("extend") {
+                self.parse_extend(leading_anns, extends);
+            } else if self.eat_ident("annotate") {
+                self.parse_annotate(leading_anns, annotates);
+            } else if self.eat_kind(&TokenKind::Semi) {
+                continue;
+            } else {
+                let tok = self.advance();
+                self.diagnostics.push(PlaygroundDiagnostic {
+                    code: "CDS_UNEXPECTED_TOKEN".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!("Skipped unexpected CDS token: {:?}", tok.kind),
+                    file: self.file_name.clone(),
+                    line: tok.line,
+                    column: tok.col,
+                    end_line: None,
+                    end_column: None,
+                    quick_fix: None,
+                });
+            }
+        }
+    }
+
+    fn parse_using(&mut self) {
+        let mut imports: Vec<(String, Option<String>)> = Vec::new();
+        if self.eat_kind(&TokenKind::LBrace) {
+            while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RBrace) {
+                if let Some(item) = self.parse_dotted_name() {
+                    let alias = if self.eat_ident("as") {
+                        self.parse_ident_name()
+                    } else {
+                        None
+                    };
+                    imports.push((item, alias));
+                } else {
+                    self.advance();
+                }
+                self.eat_kind(&TokenKind::Comma);
+            }
+            self.eat_kind(&TokenKind::RBrace);
+        } else if let Some(item) = self.parse_dotted_name() {
+            let alias = if self.eat_ident("as") {
+                self.parse_ident_name()
+            } else {
+                None
+            };
+            imports.push((item, alias));
+        }
+
+        if self.eat_ident("from") {
+            let _from_path = self.parse_ident_name();
+        }
+        self.eat_kind(&TokenKind::Semi);
+
+        for (item, alias) in imports {
+            if let Some(a) = alias {
+                self.aliases.insert(a, item);
+            } else {
+                let short = item.rsplit('.').next().unwrap_or(&item).to_owned();
+                self.aliases.insert(short, item);
+            }
+        }
+    }
+
+    fn parse_entity(
+        &mut self,
+        mut anns: BTreeMap<String, Value>,
+        inside_service: bool,
+    ) -> Option<CdsEntity> {
+        let raw_name = self.parse_dotted_name()?;
+        anns.extend(self.parse_annotations());
+
+        let short_name = raw_name.rsplit('.').next().unwrap_or(&raw_name).to_owned();
+        let full_name = if inside_service {
+            short_name.clone()
+        } else {
+            self.qualify_name(&raw_name)
+        };
+
+        let mut aspects = Vec::new();
+        let mut projection_on = None;
+        let mut fields = Vec::new();
+        let mut actions = Vec::new();
+
+        // Check `as projection on ...` or `as select from ...`
+        if self.eat_ident("as") {
+            if self.eat_ident("projection") {
+                self.eat_ident("on");
+            } else if self.eat_ident("select") {
+                self.eat_ident("from");
+            }
+            if let Some(target) = self.parse_dotted_name() {
+                projection_on = Some(self.resolve_ref(&target));
+            }
+            anns.extend(self.parse_annotations());
+            // Optional projection list `{ ... }`
+            if self.eat_kind(&TokenKind::LBrace) {
+                fields = self.parse_projection_fields();
+            }
+            // Optional `excluding { ... }`
+            if self.eat_ident("excluding") && self.eat_kind(&TokenKind::LBrace) {
+                while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RBrace) {
+                    self.advance();
+                }
+                self.eat_kind(&TokenKind::RBrace);
+            }
+            // Optional `where ...` up to `actions` or `;`
+            if self.eat_ident("where") {
+                while !self.is_eof()
+                    && !matches!(self.peek_kind(), TokenKind::Semi | TokenKind::RBrace)
+                    && !self.check_ident("actions")
+                {
+                    self.advance();
+                }
+            }
+        } else {
+            // Optional `: aspect1, aspect2`
+            if self.eat_kind(&TokenKind::Colon) {
+                loop {
+                    if let Some(asp) = self.parse_dotted_name() {
+                        aspects.push(self.resolve_ref(&asp));
+                    }
+                    if !self.eat_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            anns.extend(self.parse_annotations());
+            if self.eat_kind(&TokenKind::LBrace) {
+                fields = self.parse_field_block();
+            }
+        }
+
+        // Optional `actions { ... }`
+        if self.eat_ident("actions") && self.eat_kind(&TokenKind::LBrace) {
+            actions = self.parse_actions_block(true);
+        }
+
+        self.eat_kind(&TokenKind::Semi);
+
+        Some(CdsEntity {
+            name: full_name,
+            short_name,
+            namespace: self.namespace.clone(),
+            aspects,
+            fields,
+            annotations: anns,
+            projection_on,
+            actions,
+            source_file: self.file_name.clone(),
+        })
+    }
+
+    fn parse_projection_fields(&mut self) -> Vec<CdsField> {
+        let mut fields = Vec::new();
+        while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RBrace) {
+            let mut anns = self.parse_annotations();
+            if self.eat_kind(&TokenKind::Star) {
+                self.eat_kind(&TokenKind::Comma);
+                continue;
+            }
+            if matches!(self.peek_kind(), TokenKind::RBrace) {
+                break;
+            }
+            let is_key = self.eat_ident("key");
+            if let Some(fname) = self.parse_dotted_name() {
+                let alias = if self.eat_ident("as") {
+                    self.parse_ident_name()
+                } else {
+                    None
+                };
+                let (type_name, type_args) = if self.eat_kind(&TokenKind::Colon) {
+                    self.parse_simple_type()
+                } else {
+                    (String::new(), Vec::new())
+                };
+                anns.extend(self.parse_annotations());
+                fields.push(CdsField {
+                    name: alias.unwrap_or(fname),
+                    is_key,
+                    type_name,
+                    type_args,
+                    annotations: anns,
+                    ..CdsField::default()
+                });
+            } else {
+                self.advance();
+            }
+            self.eat_kind(&TokenKind::Comma);
+            self.eat_kind(&TokenKind::Semi);
+        }
+        self.eat_kind(&TokenKind::RBrace);
+        fields
+    }
+
+    fn parse_field_block(&mut self) -> Vec<CdsField> {
+        let mut fields = Vec::new();
+        while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RBrace) {
+            let mut anns = self.parse_annotations();
+            if matches!(self.peek_kind(), TokenKind::RBrace) {
+                break;
+            }
+            let mut is_key = false;
+            loop {
+                if self.eat_ident("key") {
+                    is_key = true;
+                } else if self.eat_ident("virtual") || self.eat_ident("localized") {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            let Some(name) = self.parse_ident_name() else {
+                self.advance();
+                continue;
+            };
+            anns.extend(self.parse_annotations());
+
+            let mut field = CdsField {
+                name,
+                is_key,
+                annotations: anns,
+                ..CdsField::default()
+            };
+
+            if self.eat_kind(&TokenKind::Colon) {
+                self.parse_field_type(&mut field);
+            } else if self.eat_kind(&TokenKind::LBrace) {
+                // Inline structure: skip nested block for simplicity
+                let _nested = self.parse_field_block();
+                field.type_name = "String".to_owned();
+            }
+
+            // Modifiers after type: `not null`, `default <val>`, trailing annotations
+            loop {
+                if self.eat_ident("not") {
+                    self.eat_ident("null");
+                    field.not_null = true;
+                } else if self.eat_ident("null") {
+                    // nullable explicit
+                } else if self.eat_ident("default") {
+                    field.default_value = Some(self.parse_annotation_value());
+                } else if matches!(self.peek_kind(), TokenKind::At) {
+                    let extra = self.parse_annotations();
+                    field.annotations.extend(extra);
+                } else {
+                    break;
+                }
+            }
+
+            self.eat_kind(&TokenKind::Semi);
+            fields.push(field);
+        }
+        self.eat_kind(&TokenKind::RBrace);
+        fields
+    }
+
+    fn parse_field_type(&mut self, field: &mut CdsField) {
+        if self.eat_ident("Association") || self.eat_ident("Composition") {
+            let prev = self.tokens[self.pos.saturating_sub(1)].kind.clone();
+            field.type_name = match prev {
+                TokenKind::Ident(s) => s,
+                _ => "Association".to_owned(),
+            };
+            self.eat_ident("to");
+            self.eat_ident("of");
+            if self.eat_ident("many") {
+                field.is_many = true;
+            } else {
+                self.eat_ident("one");
+            }
+            if let Some(target) = self.parse_dotted_name() {
+                field.target = Some(self.resolve_ref(&target));
+            }
+            if self.eat_ident("on") {
+                let mut cond = Vec::new();
+                while !self.is_eof()
+                    && !matches!(
+                        self.peek_kind(),
+                        TokenKind::Semi | TokenKind::RBrace | TokenKind::At
+                    )
+                {
+                    let t = self.advance();
+                    let s = match t.kind {
+                        TokenKind::Ident(x) => x,
+                        TokenKind::Number(x) => x,
+                        TokenKind::String(x) => format!("'{x}'"),
+                        TokenKind::Dot => ".".to_owned(),
+                        TokenKind::Eq => "=".to_owned(),
+                        _ => continue,
+                    };
+                    cond.push(s);
+                }
+                field.on_condition = Some(cond.join(" ").replace(" . ", "."));
+            }
+            return;
+        }
+
+        if self.eat_ident("many") || self.eat_ident("array") {
+            self.eat_ident("of");
+            field.is_many = true;
+        }
+
+        let (tname, targs) = self.parse_simple_type();
+        field.type_name = tname;
+        field.type_args = targs;
+    }
+
+    fn parse_simple_type(&mut self) -> (String, Vec<String>) {
+        let Some(tname) = self.parse_dotted_name() else {
+            return ("String".to_owned(), Vec::new());
+        };
+        let mut args = Vec::new();
+        if self.eat_kind(&TokenKind::LParen) {
+            while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RParen) {
+                match self.peek_kind().clone() {
+                    TokenKind::Number(n) | TokenKind::Ident(n) | TokenKind::String(n) => {
+                        self.advance();
+                        args.push(n);
+                    }
+                    _ => {
+                        self.advance();
+                    }
+                }
+                self.eat_kind(&TokenKind::Comma);
+            }
+            self.eat_kind(&TokenKind::RParen);
+        }
+        (tname, args)
+    }
+
+    fn parse_aspect(&mut self, mut anns: BTreeMap<String, Value>) -> Option<CdsAspect> {
+        let name = self.parse_dotted_name()?;
+        anns.extend(self.parse_annotations());
+        let fields = if self.eat_kind(&TokenKind::LBrace) {
+            self.parse_field_block()
+        } else {
+            Vec::new()
+        };
+        self.eat_kind(&TokenKind::Semi);
+        Some(CdsAspect {
+            name,
+            fields,
+            annotations: anns,
+        })
+    }
+
+    fn parse_typedef(&mut self, mut anns: BTreeMap<String, Value>) -> Option<CdsTypeDef> {
+        let raw_name = self.parse_dotted_name()?;
+        let name = self.qualify_name(&raw_name);
+        anns.extend(self.parse_annotations());
+        let mut base_type = String::new();
+        let mut type_args = Vec::new();
+        let mut fields = Vec::new();
+
+        if self.eat_kind(&TokenKind::Colon) {
+            let (bt, args) = self.parse_simple_type();
+            base_type = bt;
+            type_args = args;
+        }
+        if self.eat_kind(&TokenKind::LBrace) {
+            fields = self.parse_field_block();
+        }
+        self.eat_kind(&TokenKind::Semi);
+        Some(CdsTypeDef {
+            name,
+            base_type,
+            type_args,
+            fields,
+            annotations: anns,
+        })
+    }
+
+    fn parse_service(&mut self, mut anns: BTreeMap<String, Value>) -> Option<CdsService> {
+        let raw_name = self.parse_dotted_name()?;
+        let short_name = raw_name.rsplit('.').next().unwrap_or(&raw_name).to_owned();
+        anns.extend(self.parse_annotations());
+
+        let mut entities = Vec::new();
+        let mut actions = Vec::new();
+
+        if self.eat_kind(&TokenKind::LBrace) {
+            while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RBrace) {
+                let item_anns = self.parse_annotations();
+                if matches!(self.peek_kind(), TokenKind::RBrace) {
+                    break;
+                }
+                if self.eat_ident("entity") {
+                    if let Some(ent) = self.parse_entity(item_anns, true) {
+                        entities.push(ent);
+                    }
+                } else if self.eat_ident("action") {
+                    if let Some(act) = self.parse_action(ActionKind::Action, item_anns, false) {
+                        actions.push(act);
+                    }
+                } else if self.eat_ident("function") {
+                    if let Some(act) = self.parse_action(ActionKind::Function, item_anns, false) {
+                        actions.push(act);
+                    }
+                } else if self.eat_ident("type") {
+                    let _ = self.parse_typedef(item_anns);
+                } else if self.eat_kind(&TokenKind::Semi) {
+                    continue;
+                } else {
+                    self.advance();
+                }
+            }
+            self.eat_kind(&TokenKind::RBrace);
+        }
+        self.eat_kind(&TokenKind::Semi);
+
+        let path = annotation_get(&anns, "path")
+            .and_then(Value::as_str)
+            .map(|p| {
+                if p.starts_with('/') {
+                    p.to_owned()
+                } else {
+                    format!("/{p}")
+                }
+            })
+            .unwrap_or_else(|| format!("/odata/v4/{}", service_slug(&short_name)));
+
+        Some(CdsService {
+            name: raw_name,
+            short_name,
+            path,
+            entities,
+            actions,
+            annotations: anns,
+            source_file: self.file_name.clone(),
+        })
+    }
+
+    fn parse_actions_block(&mut self, is_bound: bool) -> Vec<CdsAction> {
+        let mut actions = Vec::new();
+        while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RBrace) {
+            let anns = self.parse_annotations();
+            if self.eat_ident("action") {
+                if let Some(a) = self.parse_action(ActionKind::Action, anns, is_bound) {
+                    actions.push(a);
+                }
+            } else if self.eat_ident("function") {
+                if let Some(a) = self.parse_action(ActionKind::Function, anns, is_bound) {
+                    actions.push(a);
+                }
+            } else if self.eat_kind(&TokenKind::Semi) {
+                continue;
+            } else {
+                self.advance();
+            }
+        }
+        self.eat_kind(&TokenKind::RBrace);
+        actions
+    }
+
+    fn parse_action(
+        &mut self,
+        kind: ActionKind,
+        mut anns: BTreeMap<String, Value>,
+        is_bound: bool,
+    ) -> Option<CdsAction> {
+        let name = self.parse_ident_name()?;
+        anns.extend(self.parse_annotations());
+        let mut params = Vec::new();
+        if self.eat_kind(&TokenKind::LParen) {
+            while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RParen) {
+                let _p_anns = self.parse_annotations();
+                if let Some(pname) = self.parse_ident_name() {
+                    let mut is_array = false;
+                    let (mut tname, mut targs) = ("String".to_owned(), Vec::new());
+                    if self.eat_kind(&TokenKind::Colon) {
+                        if self.eat_ident("array") || self.eat_ident("many") {
+                            self.eat_ident("of");
+                            is_array = true;
+                        }
+                        (tname, targs) = self.parse_simple_type();
+                    }
+                    params.push(CdsParam {
+                        name: pname,
+                        type_name: tname,
+                        type_args: targs,
+                        is_array,
+                    });
+                } else {
+                    self.advance();
+                }
+                self.eat_kind(&TokenKind::Comma);
+            }
+            self.eat_kind(&TokenKind::RParen);
+        }
+
+        let returns = if self.eat_ident("returns") {
+            let mut is_array = false;
+            if self.eat_ident("array") || self.eat_ident("many") {
+                self.eat_ident("of");
+                is_array = true;
+            }
+            if self.eat_kind(&TokenKind::LBrace) {
+                let fields = self.parse_field_block();
+                Some(CdsReturnType {
+                    is_array,
+                    type_name: None,
+                    fields,
+                })
+            } else {
+                let (tname, _) = self.parse_simple_type();
+                Some(CdsReturnType {
+                    is_array,
+                    type_name: Some(self.resolve_ref(&tname)),
+                    fields: Vec::new(),
+                })
+            }
+        } else {
+            None
+        };
+
+        self.eat_kind(&TokenKind::Semi);
+        Some(CdsAction {
+            name,
+            kind,
+            params,
+            returns,
+            annotations: anns,
+            is_bound,
+        })
+    }
+
+    fn parse_extend(
+        &mut self,
+        mut anns: BTreeMap<String, Value>,
+        extends: &mut Vec<PendingExtend>,
+    ) {
+        self.eat_ident("entity");
+        self.eat_ident("aspect");
+        self.eat_ident("service");
+        let Some(raw_target) = self.parse_dotted_name() else {
+            return;
+        };
+        let target = self.resolve_ref(&raw_target);
+        self.eat_ident("with");
+        anns.extend(self.parse_annotations());
+        let fields = if self.eat_kind(&TokenKind::LBrace) {
+            self.parse_field_block()
+        } else {
+            Vec::new()
+        };
+        self.eat_kind(&TokenKind::Semi);
+        extends.push(PendingExtend {
+            target,
+            fields,
+            annotations: anns,
+        });
+    }
+
+    fn parse_annotate(
+        &mut self,
+        mut anns: BTreeMap<String, Value>,
+        annotates: &mut Vec<PendingAnnotate>,
+    ) {
+        let Some(raw_target) = self.parse_dotted_name() else {
+            return;
+        };
+        let target = self.resolve_ref(&raw_target);
+        self.eat_ident("with");
+        anns.extend(self.parse_annotations());
+
+        let mut field_annotations = BTreeMap::new();
+        if self.eat_kind(&TokenKind::LBrace) {
+            while !self.is_eof() && !matches!(self.peek_kind(), TokenKind::RBrace) {
+                let mut f_anns = self.parse_annotations();
+                if let Some(fname) = self.parse_ident_name() {
+                    f_anns.extend(self.parse_annotations());
+                    field_annotations
+                        .entry(fname)
+                        .or_insert_with(BTreeMap::new)
+                        .extend(f_anns);
+                } else {
+                    self.advance();
+                }
+                self.eat_kind(&TokenKind::Semi);
+                self.eat_kind(&TokenKind::Comma);
+            }
+            self.eat_kind(&TokenKind::RBrace);
+        }
+        self.eat_kind(&TokenKind::Semi);
+        annotates.push(PendingAnnotate {
+            target,
+            annotations: anns,
+            field_annotations,
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace CDS Compiler
+// ---------------------------------------------------------------------------
+
+pub fn parse_cds_workspace(files: &[WorkspaceFile]) -> (CdsModel, Vec<PlaygroundDiagnostic>) {
+    let mut model = CdsModel::default();
+    let mut diagnostics = Vec::new();
+    let mut extends = Vec::new();
+    let mut annotates = Vec::new();
+
+    // Register built-in @sap/cds/common aspects
+    register_common_aspects(&mut model);
+
+    // Parse db/ schema files first so services can resolve projections
+    let mut cds_files: Vec<&WorkspaceFile> = files
+        .iter()
+        .filter(|f| f.name.to_ascii_lowercase().ends_with(".cds"))
+        .collect();
+    cds_files.sort_by_key(|f| {
+        let lower = f.name.to_ascii_lowercase();
+        if lower.starts_with("db/") || lower.contains("schema") {
+            0
+        } else {
+            1
+        }
+    });
+
+    for file in cds_files {
+        let mut parser = FileParser::new(&file.name, &file.content);
+        parser.parse_file(&mut model, &mut extends, &mut annotates);
+        diagnostics.extend(parser.diagnostics);
+    }
+
+    // Apply `extend` directives
+    for ext in extends {
+        if let Some(ent) = find_entity_mut(&mut model, &ext.target) {
+            ent.annotations.extend(ext.annotations);
+            for f in ext.fields {
+                if let Some(existing) = ent.fields.iter_mut().find(|x| x.name == f.name) {
+                    *existing = f;
+                } else {
+                    ent.fields.push(f);
+                }
+            }
+        }
+    }
+
+    // Expand aspects (`cuid`, `managed`, custom aspects) on concrete entities
+    let aspects_snapshot = model.aspects.clone();
+    for ent in model.entities.values_mut() {
+        expand_entity_aspects(ent, &aspects_snapshot);
+    }
+    for svc in model.services.values_mut() {
+        for ent in &mut svc.entities {
+            expand_entity_aspects(ent, &aspects_snapshot);
+        }
+    }
+
+    // Resolve `projection on` targets in service entities
+    let base_entities = model.entities.clone();
+    for svc in model.services.values_mut() {
+        for ent in &mut svc.entities {
+            if let Some(target_ref) = &ent.projection_on {
+                let resolved_base = base_entities.get(target_ref).or_else(|| {
+                    let lower = target_ref.to_ascii_lowercase();
+                    let short = target_ref
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(target_ref)
+                        .to_ascii_lowercase();
+                    base_entities.values().find(|b| {
+                        b.name.to_ascii_lowercase() == lower
+                            || b.short_name.to_ascii_lowercase() == short
+                    })
+                });
+                if let Some(base) = resolved_base {
+                    ent.projection_on = Some(base.name.clone());
+                    let mut merged_anns = base.annotations.clone();
+                    merged_anns.extend(ent.annotations.clone());
+                    ent.annotations = merged_anns;
+
+                    if ent.fields.is_empty() {
+                        ent.fields = base.fields.clone();
+                    } else {
+                        // Merge projection overrides with base fields
+                        let overrides = std::mem::take(&mut ent.fields);
+                        let mut merged_fields = base.fields.clone();
+                        for ov in overrides {
+                            if let Some(existing) =
+                                merged_fields.iter_mut().find(|f| f.name == ov.name)
+                            {
+                                existing.annotations.extend(ov.annotations);
+                                if !ov.type_name.is_empty() {
+                                    existing.type_name = ov.type_name;
+                                    existing.type_args = ov.type_args;
+                                }
+                            } else {
+                                merged_fields.push(ov);
+                            }
+                        }
+                        ent.fields = merged_fields;
+                    }
+                }
+            }
+        }
+    }
+
+    // Apply `annotate` directives
+    for ann in annotates {
+        if let Some(svc) = find_service_mut(&mut model, &ann.target) {
+            svc.annotations.extend(ann.annotations.clone());
+            if let Some(p) = annotation_get(&svc.annotations, "path").and_then(Value::as_str) {
+                svc.path = if p.starts_with('/') {
+                    p.to_owned()
+                } else {
+                    format!("/{p}")
+                };
+            }
+        }
+        if let Some(ent) = find_entity_mut(&mut model, &ann.target) {
+            ent.annotations.extend(ann.annotations.clone());
+            for (fname, fanns) in &ann.field_annotations {
+                if let Some(field) = ent.fields.iter_mut().find(|f| f.name == *fname) {
+                    field.annotations.extend(fanns.clone());
+                }
+            }
+        }
+        // Also propagate annotations targeting Service.Entity or base Entity onto matching service projections
+        for svc in model.services.values_mut() {
+            for ent in &mut svc.entities {
+                let svc_qualified = format!("{}.{}", svc.name, ent.short_name);
+                let matches_target = svc_qualified.eq_ignore_ascii_case(&ann.target)
+                    || ent.short_name.eq_ignore_ascii_case(&ann.target)
+                    || ent
+                        .projection_on
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&ann.target));
+                if matches_target {
+                    ent.annotations.extend(ann.annotations.clone());
+                    for (fname, fanns) in &ann.field_annotations {
+                        if let Some(field) = ent.fields.iter_mut().find(|f| f.name == *fname) {
+                            field.annotations.extend(fanns.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (model, diagnostics)
+}
+
+fn register_common_aspects(model: &mut CdsModel) {
+    model.aspects.insert(
+        "cuid".to_owned(),
+        CdsAspect {
+            name: "cuid".to_owned(),
+            fields: vec![CdsField {
+                name: "ID".to_owned(),
+                is_key: true,
+                type_name: "UUID".to_owned(),
+                not_null: true,
+                ..CdsField::default()
+            }],
+            annotations: BTreeMap::new(),
+        },
+    );
+    model.aspects.insert(
+        "managed".to_owned(),
+        CdsAspect {
+            name: "managed".to_owned(),
+            fields: vec![
+                CdsField {
+                    name: "createdAt".to_owned(),
+                    type_name: "Timestamp".to_owned(),
+                    ..CdsField::default()
+                },
+                CdsField {
+                    name: "createdBy".to_owned(),
+                    type_name: "String".to_owned(),
+                    type_args: vec!["255".to_owned()],
+                    ..CdsField::default()
+                },
+                CdsField {
+                    name: "modifiedAt".to_owned(),
+                    type_name: "Timestamp".to_owned(),
+                    ..CdsField::default()
+                },
+                CdsField {
+                    name: "modifiedBy".to_owned(),
+                    type_name: "String".to_owned(),
+                    type_args: vec!["255".to_owned()],
+                    ..CdsField::default()
+                },
+            ],
+            annotations: BTreeMap::new(),
+        },
+    );
+}
+
+fn expand_entity_aspects(ent: &mut CdsEntity, aspects: &BTreeMap<String, CdsAspect>) {
+    let mut prepended = Vec::new();
+    let mut appended = Vec::new();
+    for asp_ref in &ent.aspects {
+        let short = asp_ref.rsplit('.').next().unwrap_or(asp_ref);
+        let Some(asp) = aspects.get(asp_ref).or_else(|| aspects.get(short)) else {
+            continue;
+        };
+        for f in &asp.fields {
+            if ent
+                .fields
+                .iter()
+                .any(|ef| ef.name.eq_ignore_ascii_case(&f.name))
+            {
+                continue;
+            }
+            if f.is_key {
+                prepended.push(f.clone());
+            } else {
+                appended.push(f.clone());
+            }
+        }
+    }
+    if !prepended.is_empty() {
+        prepended.append(&mut ent.fields);
+        ent.fields = prepended;
+    }
+    ent.fields.extend(appended);
+}
+
+fn find_entity_mut<'a>(model: &'a mut CdsModel, target: &str) -> Option<&'a mut CdsEntity> {
+    if model.entities.contains_key(target) {
+        return model.entities.get_mut(target);
+    }
+    let lower = target.to_ascii_lowercase();
+    let short = target
+        .rsplit('.')
+        .next()
+        .unwrap_or(target)
+        .to_ascii_lowercase();
+    model.entities.values_mut().find(|e| {
+        e.name.to_ascii_lowercase() == lower || e.short_name.to_ascii_lowercase() == short
+    })
+}
+
+fn find_service_mut<'a>(model: &'a mut CdsModel, target: &str) -> Option<&'a mut CdsService> {
+    if model.services.contains_key(target) {
+        return model.services.get_mut(target);
+    }
+    let lower = target.to_ascii_lowercase();
+    model.services.values_mut().find(|s| {
+        s.name.to_ascii_lowercase() == lower || s.short_name.to_ascii_lowercase() == lower
+    })
+}
+
+// ---------------------------------------------------------------------------
+// CAP 10 Clean-Core Linter
+// ---------------------------------------------------------------------------
+
+const REMOVED_CAP10_FLAGS: &[(&str, &str)] = &[
+    (
+        "service_level_restrictions",
+        "Removed in CAP 10: service-level @restrict/@requires are now enforced unconditionally without compatibility flags.",
+    ),
+    (
+        "compat_save_drafts",
+        "Removed in CAP 10: modern draft handling is always enabled on SAP Business AI Platform.",
+    ),
+    (
+        "compat_assert_not_null",
+        "Removed in CAP 10: @assert.notNull / ASSERT_NOT_NULL semantics are standard in CAP 10.",
+    ),
+    (
+        "calc_elements",
+        "Removed in CAP 10: calculated elements are natively supported without the legacy calc_elements flag.",
+    ),
+];
+
+/// Lint workspace files for CAP 10 removed flags, deprecated error codes,
+/// deprecated CLI commands, and raw SQL queries, providing deterministic QuickFixes.
+pub fn lint_cap_workspace(files: &[WorkspaceFile]) -> Vec<PlaygroundDiagnostic> {
+    let mut diagnostics = Vec::new();
+
+    for file in files {
+        let lower_name = file.name.to_ascii_lowercase();
+        let is_json = lower_name.ends_with(".json");
+        let is_js = lower_name.ends_with(".js")
+            || lower_name.ends_with(".mjs")
+            || lower_name.ends_with(".ts");
+        let is_cds = lower_name.ends_with(".cds");
+
+        for (idx, line) in file.content.lines().enumerate() {
+            let line_no = idx + 1;
+
+            // 1. Removed CAP 10 config flags
+            if is_json || is_js {
+                for &(flag, reason) in REMOVED_CAP10_FLAGS {
+                    if let Some(col_idx) = line.find(flag) {
+                        let col = col_idx + 1;
+                        let end_col = line.len() + 1;
+                        diagnostics.push(PlaygroundDiagnostic {
+                            code: "CAP10_REMOVED_FLAG".to_owned(),
+                            severity: DiagnosticSeverity::Warning,
+                            message: format!("Deprecated CAP 10 flag '{flag}': {reason}"),
+                            file: file.name.clone(),
+                            line: line_no,
+                            column: col,
+                            end_line: Some(line_no),
+                            end_column: Some(col + flag.len()),
+                            quick_fix: Some(QuickFix {
+                                title: format!("Remove deprecated CAP 10 flag '{flag}'"),
+                                edits: vec![TextEdit {
+                                    file: file.name.clone(),
+                                    start_line: line_no,
+                                    start_col: 1,
+                                    end_line: line_no,
+                                    end_col,
+                                    replacement: String::new(),
+                                }],
+                            }),
+                        });
+                    }
+                }
+            }
+
+            // 2. Deprecated ASSERT_MANDATORY -> ASSERT_NOT_NULL
+            if (is_js || is_cds || is_json)
+                && let Some(col_idx) = line.find("ASSERT_MANDATORY")
+            {
+                let col = col_idx + 1;
+                diagnostics.push(PlaygroundDiagnostic {
+                    code: "CAP10_ASSERT_MANDATORY".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: "CAP 10 replaced error code 'ASSERT_MANDATORY' with 'ASSERT_NOT_NULL' for clean-core compliance on SAP Business AI Platform.".to_owned(),
+                    file: file.name.clone(),
+                    line: line_no,
+                    column: col,
+                    end_line: Some(line_no),
+                    end_column: Some(col + "ASSERT_MANDATORY".len()),
+                    quick_fix: Some(QuickFix {
+                        title: "Replace 'ASSERT_MANDATORY' with 'ASSERT_NOT_NULL'".to_owned(),
+                        edits: vec![TextEdit {
+                            file: file.name.clone(),
+                            start_line: line_no,
+                            start_col: col,
+                            end_line: line_no,
+                            end_col: col + "ASSERT_MANDATORY".len(),
+                            replacement: "ASSERT_NOT_NULL".to_owned(),
+                        }],
+                    }),
+                });
+            }
+
+            // 3. Deprecated CLI commands (`cds serve --in-memory`, `cds run`)
+            if let Some(col_idx) = line.find("cds serve --in-memory") {
+                let col = col_idx + 1;
+                diagnostics.push(PlaygroundDiagnostic {
+                    code: "CAP10_DEPRECATED_CLI".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: "Deprecated CLI command 'cds serve --in-memory'. Use 'cds watch' for local development or 'cds serve' for production on SAP Business AI Platform.".to_owned(),
+                    file: file.name.clone(),
+                    line: line_no,
+                    column: col,
+                    end_line: Some(line_no),
+                    end_column: Some(col + "cds serve --in-memory".len()),
+                    quick_fix: Some(QuickFix {
+                        title: "Replace 'cds serve --in-memory' with 'cds watch'".to_owned(),
+                        edits: vec![TextEdit {
+                            file: file.name.clone(),
+                            start_line: line_no,
+                            start_col: col,
+                            end_line: line_no,
+                            end_col: col + "cds serve --in-memory".len(),
+                            replacement: "cds watch".to_owned(),
+                        }],
+                    }),
+                });
+            }
+            if let Some(col_idx) = find_word_sequence(line, "cds run") {
+                let col = col_idx + 1;
+                diagnostics.push(PlaygroundDiagnostic {
+                    code: "CAP10_DEPRECATED_CLI".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: "Deprecated CLI command 'cds run'. Use 'cds watch' for local CAP development on SAP Business AI Platform.".to_owned(),
+                    file: file.name.clone(),
+                    line: line_no,
+                    column: col,
+                    end_line: Some(line_no),
+                    end_column: Some(col + "cds run".len()),
+                    quick_fix: Some(QuickFix {
+                        title: "Replace 'cds run' with 'cds watch'".to_owned(),
+                        edits: vec![TextEdit {
+                            file: file.name.clone(),
+                            start_line: line_no,
+                            start_col: col,
+                            end_line: line_no,
+                            end_col: col + "cds run".len(),
+                            replacement: "cds watch".to_owned(),
+                        }],
+                    }),
+                });
+            }
+
+            // 4. Raw SQL via `db.run('SELECT ...')`
+            if is_js && let Some((col_idx, span_len, suggested_cql)) = detect_raw_sql_call(line) {
+                let col = col_idx + 1;
+                diagnostics.push(PlaygroundDiagnostic {
+                    code: "CAP10_RAW_SQL".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: "Avoid raw SQL in CAP handlers. Use CQL (`SELECT.from(...)`) for database-agnostic clean-core portability on SAP Business AI Platform.".to_owned(),
+                    file: file.name.clone(),
+                    line: line_no,
+                    column: col,
+                    end_line: Some(line_no),
+                    end_column: Some(col + span_len),
+                    quick_fix: Some(QuickFix {
+                        title: format!("Replace raw SQL with `{suggested_cql}`"),
+                        edits: vec![TextEdit {
+                            file: file.name.clone(),
+                            start_line: line_no,
+                            start_col: col,
+                            end_line: line_no,
+                            end_col: col + span_len,
+                            replacement: suggested_cql,
+                        }],
+                    }),
+                });
+            }
+        }
+    }
+
+    diagnostics
+}
+
+fn find_word_sequence(line: &str, needle: &str) -> Option<usize> {
+    let idx = line.find(needle)?;
+    let before_ok = idx == 0 || !line.as_bytes()[idx - 1].is_ascii_alphanumeric();
+    let end = idx + needle.len();
+    let after_ok = end >= line.len() || !line.as_bytes()[end].is_ascii_alphanumeric();
+    if before_ok && after_ok {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+fn detect_raw_sql_call(line: &str) -> Option<(usize, usize, String)> {
+    let start = line.find("db.run(")?;
+    let after_open = &line[start + "db.run(".len()..];
+    let trimmed = after_open.trim_start();
+    let quote = trimmed.as_bytes().first().copied()?;
+    if !matches!(quote, b'\'' | b'"' | b'`') {
+        return None;
+    }
+    let sql_start = &trimmed[1..];
+    let end_quote = sql_start.find(quote as char)?;
+    let sql = sql_start[..end_quote].trim();
+    let upper = sql.to_ascii_uppercase();
+    if !upper.starts_with("SELECT ") {
+        return None;
+    }
+    let close_paren = line[start..].find(')')?;
+    let entity = upper
+        .find(" FROM ")
+        .and_then(|pos| sql[pos + 6..].split_whitespace().next())
+        .map(|s| s.trim_matches(|c| c == '"' || c == '\'' || c == ';'))
+        .unwrap_or("Entity");
+    let short_entity = entity.rsplit('.').next().unwrap_or(entity);
+    Some((
+        start,
+        close_paren + 1,
+        format!("SELECT.from({short_entity})"),
+    ))
+}

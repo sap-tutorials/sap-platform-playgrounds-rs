@@ -1,0 +1,912 @@
+//! Pure-Rust, zero-OS, WebAssembly-ready simulator for **SAP Business AI Platform**
+//! account topology, `btp`/`cf`/`mbt` CLIs, `xs-security.json` OAuth 2.0 JWT minting,
+//! `xs-app.json` Application Router route debugging, `mta.yaml` dependency analysis &
+//! deployment, and Destination Service / Cloud Connector resolution.
+
+#![forbid(unsafe_code)]
+
+pub mod approuter;
+pub mod cli;
+pub mod destinations;
+pub mod mta;
+pub mod security;
+pub mod topology;
+
+pub use approuter::{
+    AppRouterEvalResult, RouteMatchStep, XsAppDoc, XsAppRoute, XsAppScope, XsAppScopeValue,
+    evaluate_route, evaluate_route_with_topology, parse_and_validate_xs_app,
+};
+pub use cli::{CliCommandResult, execute_cli_commands, split_shell_args};
+pub use destinations::{
+    DestinationResolution, merge_workspace_destinations, resolve_destination,
+    resolve_destination_in_list,
+};
+pub use mta::{
+    MtaDocument, MtaGraph, MtaGraphEdge, MtaGraphNode, MtaModule, MtaProvides, MtaRequires,
+    MtaResource, parse_and_analyze_mta, simulate_mta_deploy,
+};
+pub use security::{
+    SimulatedJwt, XsOAuth2Config, XsRoleCollection, XsRoleTemplate, XsScope, XsSecurityDoc,
+    mint_simulated_jwt, parse_and_validate_xs_security, resolve_xsappname,
+};
+pub use topology::{
+    AuditLogEntry, CfApp, CfOrg, CfRoute, CfServiceBinding, CfServiceInstance, CfSpace,
+    CliTargetState, CloudConnectorMapping, CredStoreEntry, DestinationEntry, Directory,
+    Entitlement, EventMeshTopic, GlobalAccount, KymaDeployment, KymaNamespace, KymaServiceBinding,
+    PlatformTopology, Subaccount, default_topology, service_display_name,
+};
+
+use sap_playground_core::diagnostics::ConsoleBuffer;
+use sap_playground_core::{
+    ConsoleEntry, ConsoleLevel, DiagnosticSeverity, PlaygroundDiagnostic, RuntimeContext,
+    WorkspaceFile, validate_workspace,
+};
+use serde::{Deserialize, Serialize};
+
+/// Optional AppRouter request to trace during a platform simulation run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteEvalInput {
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub persona: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+/// Complete request payload for running the SAP Business AI Platform simulator.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformSimRequest {
+    #[serde(default)]
+    pub files: Vec<WorkspaceFile>,
+    #[serde(default)]
+    pub commands: Vec<String>,
+    #[serde(default)]
+    pub route_req: Option<RouteEvalInput>,
+    #[serde(default)]
+    pub context: RuntimeContext,
+}
+
+/// Complete serializable output of a SAP Business AI Platform simulation run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformSimResult {
+    pub ok: bool,
+    pub topology: PlatformTopology,
+    pub vcap_services: serde_json::Value,
+    pub vcap_application: serde_json::Value,
+    pub console: Vec<ConsoleEntry>,
+    pub command_results: Vec<CliCommandResult>,
+    pub diagnostics: Vec<PlaygroundDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mta_graph: Option<MtaGraph>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulated_jwt: Option<SimulatedJwt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_eval: Option<AppRouterEvalResult>,
+}
+
+/// Executes a full stateless simulation of SAP Business AI Platform descriptors,
+/// CLI commands, OAuth 2.0 JWT minting, and Application Router route evaluation.
+pub fn run_platform_sim(
+    files: &[WorkspaceFile],
+    commands: &[String],
+    route_req: Option<RouteEvalInput>,
+    ctx: &RuntimeContext,
+) -> PlatformSimResult {
+    let mut topology = default_topology();
+    topology.target.user = ctx.effective_user().to_owned();
+    let mut console = ConsoleBuffer::default();
+    let mut diagnostics = Vec::new();
+
+    if let Err(err) = validate_workspace(files) {
+        let msg = err.to_string();
+        console.push(ConsoleLevel::Error, &msg);
+        diagnostics.push(PlaygroundDiagnostic {
+            code: "SANDBOX001".to_owned(),
+            severity: DiagnosticSeverity::Error,
+            message: msg,
+            file: "workspace".to_owned(),
+            line: 1,
+            column: 1,
+            end_line: None,
+            end_column: None,
+            quick_fix: None,
+        });
+        let vcap_services = topology.generate_vcap_services(None);
+        let vcap_application = topology.generate_vcap_application(None);
+        return PlatformSimResult {
+            ok: false,
+            topology,
+            vcap_services,
+            vcap_application,
+            console: console.into_entries(),
+            command_results: Vec::new(),
+            diagnostics,
+            mta_graph: None,
+            simulated_jwt: None,
+            route_eval: None,
+        };
+    }
+
+    // 1. Merge optional destinations.json
+    merge_workspace_destinations(files, &mut topology, &mut diagnostics);
+
+    // 2. Parse & validate xs-security.json
+    let xs_security_doc = find_file(files, "xs-security.json").and_then(|file| {
+        let (doc, diags) = parse_and_validate_xs_security(&file.name, &file.content);
+        diagnostics.extend(diags);
+        doc
+    });
+
+    // 3. Parse & analyze mta.yaml
+    let mut mta_doc: Option<MtaDocument> = None;
+    let mut mta_graph: Option<MtaGraph> = None;
+    if let Some(file) = find_file(files, "mta.yaml").or_else(|| find_file(files, "mta.yml")) {
+        let (doc, graph) = parse_and_analyze_mta(&file.name, &file.content);
+        diagnostics.extend(graph.diagnostics.clone());
+        mta_doc = doc;
+        mta_graph = Some(graph);
+    }
+
+    // 4. Execute btp / cf / mbt CLI commands
+    let command_results = execute_cli_commands(
+        commands,
+        files,
+        &mut topology,
+        mta_doc.as_ref(),
+        &mut console,
+        &mut diagnostics,
+    );
+
+    // 5. Parse & validate xs-app.json against updated topology destinations
+    let xs_app_doc = find_file(files, "xs-app.json").and_then(|file| {
+        let (doc, diags) =
+            parse_and_validate_xs_app(&file.name, &file.content, &topology.destinations);
+        diagnostics.extend(diags);
+        doc
+    });
+
+    // 6. Mint simulated OAuth 2.0 JWT
+    let (persona, user, extra_roles, extra_scopes) = if let Some(ref req) = route_req {
+        let p = req
+            .persona
+            .clone()
+            .unwrap_or_else(|| infer_persona_from_context(ctx));
+        let u = req.user.clone().or_else(|| ctx.user.clone());
+        let mut r = ctx.roles.clone();
+        r.extend(req.roles.clone());
+        let mut s = ctx.scopes.clone();
+        s.extend(req.scopes.clone());
+        (p, u, r, s)
+    } else {
+        (
+            infer_persona_from_context(ctx),
+            ctx.user.clone(),
+            ctx.roles.clone(),
+            ctx.scopes.clone(),
+        )
+    };
+
+    let simulated_jwt = if xs_security_doc.is_some() || route_req.is_some() {
+        Some(mint_simulated_jwt(
+            xs_security_doc.as_ref(),
+            &persona,
+            user.as_deref(),
+            &extra_roles,
+            &extra_scopes,
+        ))
+    } else {
+        None
+    };
+
+    // 7. Evaluate AppRouter route if requested
+    let route_eval = match (&route_req, &xs_app_doc) {
+        (Some(req), Some(doc)) => Some(evaluate_route_with_topology(
+            doc,
+            &req.method,
+            &req.path,
+            simulated_jwt.as_ref(),
+            &topology,
+        )),
+        (Some(req), None) => {
+            let msg = format!(
+                "Cannot evaluate route '{} {}': no valid xs-app.json found in workspace.",
+                req.method, req.path
+            );
+            console.push(ConsoleLevel::Warn, &msg);
+            diagnostics.push(PlaygroundDiagnostic {
+                code: "APPROUTER008".to_owned(),
+                severity: DiagnosticSeverity::Warning,
+                message: msg,
+                file: "xs-app.json".to_owned(),
+                line: 1,
+                column: 1,
+                end_line: None,
+                end_column: None,
+                quick_fix: None,
+            });
+            None
+        }
+        _ => None,
+    };
+
+    let vcap_services = topology.generate_vcap_services(None);
+    let vcap_application = topology.generate_vcap_application(None);
+
+    let has_error_diag = diagnostics
+        .iter()
+        .any(|d| d.severity == DiagnosticSeverity::Error);
+    let all_cmds_ok = command_results.iter().all(|r| r.exit_code == 0);
+
+    PlatformSimResult {
+        ok: !has_error_diag && all_cmds_ok,
+        topology,
+        vcap_services,
+        vcap_application,
+        console: console.into_entries(),
+        command_results,
+        diagnostics,
+        mta_graph,
+        simulated_jwt,
+        route_eval,
+    }
+}
+
+fn find_file<'a>(files: &'a [WorkspaceFile], suffix: &str) -> Option<&'a WorkspaceFile> {
+    let target = suffix.to_ascii_lowercase();
+    let slash_target = format!("/{target}");
+    files.iter().find(|f| {
+        let lower = f.name.to_ascii_lowercase();
+        lower == target || lower.ends_with(&slash_target)
+    })
+}
+
+fn infer_persona_from_context(ctx: &RuntimeContext) -> String {
+    if ctx
+        .user
+        .as_deref()
+        .is_some_and(|u| u.eq_ignore_ascii_case("anonymous"))
+    {
+        return "anonymous".to_owned();
+    }
+    if ctx
+        .roles
+        .iter()
+        .any(|r| r.to_ascii_lowercase().contains("admin"))
+    {
+        return "admin".to_owned();
+    }
+    if ctx
+        .roles
+        .iter()
+        .any(|r| r.to_ascii_lowercase().contains("view"))
+    {
+        return "viewer".to_owned();
+    }
+    "developer".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_btp_and_cf_mutate_topology_and_flag_deprecated_v8_flags() {
+        let commands = vec![
+            "# Setup subaccount and entitlements".to_owned(),
+            "btp login --user alice@sap.example".to_owned(),
+            "btp create accounts/subaccount --display-name \"AI Lab\" --region us10 --subdomain ai-lab-us10".to_owned(),
+            "btp assign accounts/entitlement --to-subaccount ai-lab --for-service postgresql-db --plan development --amount 2".to_owned(),
+            "btp list accounts/subaccount".to_owned(),
+            "cf create-service postgresql-db development orders-pg".to_owned(),
+            "cf push orders-api -m 512M --hostname orders-legacy --no-route".to_owned(),
+            "cf bind-service orders-api orders-pg".to_owned(),
+            "cf env orders-api".to_owned(),
+            "cf restart orders-api".to_owned(),
+        ];
+
+        let result = run_platform_sim(&[], &commands, None, &RuntimeContext::default());
+        assert!(result.ok, "commands should succeed with warnings only");
+
+        // Subaccount & entitlement created
+        let ai_lab = result
+            .topology
+            .subaccounts
+            .iter()
+            .find(|s| s.id == "ai-lab")
+            .expect("ai-lab subaccount should exist");
+        assert_eq!(ai_lab.region, "us10");
+        assert!(ai_lab.entitlements.iter().any(|e| {
+            e.service_name == "postgresql-db"
+                && e.service_display_name == "PostgreSQL service on SAP platform"
+                && e.assigned == 2
+        }));
+
+        // App & service bound in active space + live VCAP_SERVICES
+        let vcap = result.topology.generate_vcap_services(Some("orders-api"));
+        let pg_list = vcap
+            .get("postgresql-db")
+            .and_then(|v| v.as_array())
+            .expect("postgresql-db binding must appear in VCAP_SERVICES");
+        assert_eq!(pg_list.len(), 1);
+        assert_eq!(pg_list[0]["name"], "orders-pg");
+        let pg_user = pg_list[0]["credentials"]["username"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(pg_user.starts_with("simulated-sandbox-"));
+
+        // Deprecated cf v8 flags flagged with QuickFix
+        let deprecated_codes: Vec<&str> =
+            result.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(deprecated_codes.contains(&"CF_V8_DEPRECATED_HOSTNAME"));
+        assert!(deprecated_codes.contains(&"CF_V8_DEPRECATED_NO_ROUTE"));
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .filter(|d| d.code.starts_with("CF_V8_DEPRECATED"))
+                .all(|d| d.quick_fix.is_some())
+        );
+    }
+
+    #[test]
+    fn xs_security_validation_and_persona_jwt_minting() {
+        let invalid_sec = r#"{
+            "tenant-mode": "invalid-mode",
+            "scopes": [
+                { "name": "$XSAPPNAME.Read", "description": "Read access" }
+            ],
+            "role-templates": [
+                {
+                    "name": "Admin",
+                    "scope-references": ["$XSAPPNAME.Read", "$XSAPPNAME.GhostScope"]
+                }
+            ],
+            "oauth2-configuration": {
+                "redirect-uris": ["https://*"]
+            }
+        }"#;
+
+        let (doc, diags) = parse_and_validate_xs_security("xs-security.json", invalid_sec);
+        assert!(doc.is_some());
+        let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"XSUAA002"), "should flag missing xsappname");
+        assert!(
+            codes.contains(&"XSUAA003"),
+            "should flag invalid tenant-mode"
+        );
+        assert!(codes.contains(&"XSUAA006"), "should flag undefined scope");
+        assert!(
+            codes.contains(&"XSUAA008"),
+            "should flag overly broad redirect-uris"
+        );
+
+        let valid_sec = r#"{
+            "xsappname": "bookshop-app",
+            "tenant-mode": "dedicated",
+            "scopes": [
+                { "name": "$XSAPPNAME.Viewer", "description": "Read catalog" },
+                { "name": "$XSAPPNAME.Admin", "description": "Manage catalog" }
+            ],
+            "role-templates": [
+                { "name": "Viewer", "scope-references": ["$XSAPPNAME.Viewer"] },
+                { "name": "Admin", "scope-references": ["$XSAPPNAME.Viewer", "$XSAPPNAME.Admin"] }
+            ],
+            "oauth2-configuration": {
+                "redirect-uris": ["https://*.cfapps.eu10.hana.ondemand.com/**"]
+            }
+        }"#;
+
+        let (valid_doc, valid_diags) =
+            parse_and_validate_xs_security("xs-security.json", valid_sec);
+        assert!(
+            valid_diags.is_empty(),
+            "valid descriptor should have 0 diagnostics: {valid_diags:?}"
+        );
+        let valid_doc = valid_doc.unwrap();
+
+        let admin_jwt = mint_simulated_jwt(Some(&valid_doc), "admin", None, &[], &[]);
+        assert!(!admin_jwt.anonymous);
+        assert_eq!(admin_jwt.token.split('.').count(), 3);
+        assert_eq!(admin_jwt.header["alg"], "HS256-SIM");
+        assert_eq!(
+            admin_jwt.claims["iss"],
+            "https://sandbox.authentication.sap.example/oauth/token"
+        );
+        assert!(admin_jwt.scopes.contains(&"bookshop-app.Admin".to_owned()));
+        assert!(admin_jwt.scopes.contains(&"bookshop-app.Viewer".to_owned()));
+
+        let viewer_jwt = mint_simulated_jwt(Some(&valid_doc), "viewer", None, &[], &[]);
+        assert!(
+            viewer_jwt
+                .scopes
+                .contains(&"bookshop-app.Viewer".to_owned())
+        );
+        assert!(!viewer_jwt.scopes.contains(&"bookshop-app.Admin".to_owned()));
+
+        let anon_jwt = mint_simulated_jwt(Some(&valid_doc), "anonymous", None, &[], &[]);
+        assert!(anon_jwt.anonymous);
+        assert!(anon_jwt.scopes.is_empty());
+    }
+
+    #[test]
+    fn approuter_route_matching_rewriting_401_403_and_200() {
+        let topology = default_topology();
+        let xs_app_json = r#"{
+            "welcomeFile": "/index.html",
+            "authenticationMethod": "route",
+            "routes": [
+                {
+                    "source": "^/public/(.*)$",
+                    "target": "/static/$1",
+                    "localDir": "resources",
+                    "authenticationType": "none"
+                },
+                {
+                    "source": "^/api/v([0-9]+)/books/(.*)$",
+                    "target": "/odata/v$1/catalog/Books($2)",
+                    "destination": "cap-bookshop",
+                    "authenticationType": "xsuaa",
+                    "scope": {
+                        "GET": ["$XSAPPNAME.Viewer", "$XSAPPNAME.Admin"],
+                        "POST": "$XSAPPNAME.Admin"
+                    }
+                }
+            ]
+        }"#;
+
+        let (xs_app, diags) =
+            parse_and_validate_xs_app("xs-app.json", xs_app_json, &topology.destinations);
+        assert!(diags.is_empty(), "expected clean xs-app.json: {diags:?}");
+        let xs_app = xs_app.unwrap();
+
+        let sec_doc = XsSecurityDoc {
+            xsappname: Some("bookshop-app".to_owned()),
+            tenant_mode: Some("dedicated".to_owned()),
+            scopes: vec![
+                XsScope {
+                    name: "$XSAPPNAME.Viewer".to_owned(),
+                    ..Default::default()
+                },
+                XsScope {
+                    name: "$XSAPPNAME.Admin".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            role_templates: vec![
+                XsRoleTemplate {
+                    name: "Viewer".to_owned(),
+                    scope_references: vec!["$XSAPPNAME.Viewer".to_owned()],
+                    ..Default::default()
+                },
+                XsRoleTemplate {
+                    name: "Admin".to_owned(),
+                    scope_references: vec![
+                        "$XSAPPNAME.Viewer".to_owned(),
+                        "$XSAPPNAME.Admin".to_owned(),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let anon = mint_simulated_jwt(Some(&sec_doc), "anonymous", None, &[], &[]);
+        let viewer = mint_simulated_jwt(Some(&sec_doc), "viewer", None, &[], &[]);
+        let admin = mint_simulated_jwt(Some(&sec_doc), "admin", None, &[], &[]);
+
+        // 1. Public route -> 200 even when anonymous, with capture rewriting
+        let res_public = evaluate_route(
+            &xs_app,
+            "GET",
+            "/public/logo.svg",
+            Some(&anon),
+            &topology.destinations,
+        );
+        assert_eq!(res_public.status, 200);
+        assert_eq!(
+            res_public.rewritten_target.as_deref(),
+            Some("/static/logo.svg")
+        );
+        assert_eq!(res_public.local_dir.as_deref(), Some("resources"));
+
+        // 2. Protected route with anonymous caller -> 401 Unauthorized
+        let res_401 = evaluate_route(
+            &xs_app,
+            "GET",
+            "/api/v4/books/42",
+            Some(&anon),
+            &topology.destinations,
+        );
+        assert_eq!(res_401.status, 401);
+        assert_eq!(res_401.decision, "401 Unauthorized");
+        assert_eq!(
+            res_401.rewritten_target.as_deref(),
+            Some("/odata/v4/catalog/Books(42)")
+        );
+
+        // 3. POST by viewer lacking Admin scope -> 403 Forbidden
+        let res_403 = evaluate_route(
+            &xs_app,
+            "POST",
+            "/api/v4/books/42",
+            Some(&viewer),
+            &topology.destinations,
+        );
+        assert_eq!(res_403.status, 403);
+        assert_eq!(res_403.decision, "403 Forbidden");
+        assert_eq!(
+            res_403.missing_scopes,
+            vec!["bookshop-app.Admin".to_owned()]
+        );
+
+        // 4. POST by admin -> 200 Forward with capture rewriting & destination resolution
+        let res_200 = evaluate_route(
+            &xs_app,
+            "POST",
+            "/api/v4/books/42",
+            Some(&admin),
+            &topology.destinations,
+        );
+        assert_eq!(res_200.status, 200);
+        assert_eq!(res_200.decision, "200 Forward");
+        assert_eq!(
+            res_200.rewritten_target.as_deref(),
+            Some("/odata/v4/catalog/Books(42)")
+        );
+        assert_eq!(res_200.destination_name.as_deref(), Some("cap-bookshop"));
+        assert!(
+            res_200
+                .resolved_destination
+                .as_ref()
+                .is_some_and(|d| d.found)
+        );
+
+        // 5. Unknown path -> 404 No Matching Route
+        let res_404 = evaluate_route(
+            &xs_app,
+            "GET",
+            "/unknown/path",
+            Some(&admin),
+            &topology.destinations,
+        );
+        assert_eq!(res_404.status, 404);
+    }
+
+    #[test]
+    fn mta_lint_broken_requires_cycle_detection_and_deploy() {
+        // Broken requires + circular dependency + deprecated buildpack
+        let bad_mta = r#"
+_schema-version: "3.3.0"
+ID: broken-app
+version: 1.0.0
+modules:
+  - name: mod-a
+    type: java
+    parameters:
+      buildpack: sap_java_buildpack
+    provides:
+      - name: api-a
+    requires:
+      - name: api-b
+      - name: nonexistent-db
+  - name: mod-b
+    type: nodejs
+    provides:
+      - name: api-b
+    requires:
+      - name: api-a
+"#;
+        let (_, bad_graph) = parse_and_analyze_mta("mta.yaml", bad_mta);
+        assert!(bad_graph.has_cycle, "should detect circular dependency");
+        let codes: Vec<&str> = bad_graph
+            .diagnostics
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect();
+        assert!(codes.contains(&"MTA006"), "should flag broken requires");
+        assert!(
+            codes.contains(&"MTA008"),
+            "should flag deprecated buildpack"
+        );
+        assert!(codes.contains(&"MTA009"), "should flag circular dependency");
+
+        // Valid MTA -> topological order + simulated cf deploy
+        let good_mta = r#"
+_schema-version: "3.3.0"
+ID: sales-order-mta
+version: 1.2.0
+modules:
+  - name: sales-approuter
+    type: approuter.nodejs
+    path: router
+    build-parameters:
+      builder: npm
+    requires:
+      - name: sales-xsuaa
+      - name: sales-srv-api
+        group: destinations
+        properties:
+          name: sales-backend
+  - name: sales-srv
+    type: nodejs
+    path: srv
+    build-parameters:
+      builder: npm-ci
+    parameters:
+      memory: 512M
+    provides:
+      - name: sales-srv-api
+    requires:
+      - name: sales-db
+      - name: sales-xsuaa
+resources:
+  - name: sales-db
+    type: com.sap.xs.hdi-container
+    parameters:
+      service: hana
+      service-plan: hdi-shared
+  - name: sales-xsuaa
+    type: org.cloudfoundry.managed-service
+    parameters:
+      service: xsuaa
+      service-plan: application
+"#;
+        let files = vec![WorkspaceFile {
+            name: "mta.yaml".to_owned(),
+            lang: Some("yaml".to_owned()),
+            content: good_mta.to_owned(),
+        }];
+        let commands = vec![
+            "mbt build".to_owned(),
+            "cf deploy mta_archives/sales-order-mta_1.2.0.mtar".to_owned(),
+        ];
+
+        let sim = run_platform_sim(&files, &commands, None, &RuntimeContext::default());
+        assert!(
+            sim.ok,
+            "valid MTA build + deploy should succeed: {:?}",
+            sim.diagnostics
+        );
+
+        let graph = sim.mta_graph.expect("mta_graph should be populated");
+        assert!(!graph.has_cycle);
+        let pos = |name: &str| {
+            graph
+                .deploy_order
+                .iter()
+                .position(|n| n == name)
+                .unwrap_or(usize::MAX)
+        };
+        assert!(pos("sales-db") < pos("sales-srv"));
+        assert!(pos("sales-xsuaa") < pos("sales-srv"));
+        assert!(pos("sales-srv") < pos("sales-approuter"));
+
+        // Verify simulated deploy created services, apps, bindings, audit log & event mesh topic
+        let space = sim.topology.active_space().expect("active space");
+        assert!(space.service_instances.iter().any(|s| s.name == "sales-db"));
+        assert!(space.apps.iter().any(|a| a.name == "sales-srv"));
+        assert!(space.apps.iter().any(|a| a.name == "sales-approuter"));
+        assert!(
+            space
+                .service_bindings
+                .iter()
+                .any(|b| b.app_name == "sales-srv" && b.service_instance == "sales-db")
+        );
+        assert!(
+            sim.topology
+                .audit_log
+                .iter()
+                .any(|a| a.action == "mta.deploy" && a.target == "sales-order-mta")
+        );
+        assert!(
+            sim.topology
+                .event_mesh_topics
+                .iter()
+                .any(|t| t.topic == "sap/platform/mta/deployed/v1")
+        );
+    }
+
+    #[test]
+    fn onpremise_cloud_connector_destination_resolution_and_merge() {
+        let mut topology = default_topology();
+        let res = resolve_destination(&topology, "s4-onprem-cloud-connector");
+        assert!(res.found);
+        assert_eq!(res.proxy_type.as_deref(), Some("OnPremise"));
+        assert!(res.cloud_connector_matched);
+        assert_eq!(
+            res.resolved_internal_url.as_deref(),
+            Some("https://s4prod.corp.internal:44300")
+        );
+        assert!(
+            res.auth_strategy_trace
+                .iter()
+                .any(|t| t.contains("PrincipalPropagation"))
+        );
+
+        // Merge custom destinations.json with SAP export capitalization
+        let files = vec![WorkspaceFile {
+            name: "destinations.json".to_owned(),
+            lang: Some("json".to_owned()),
+            content: r#"[
+                {
+                    "Name": "erp-custom-onprem",
+                    "URL": "http://s4hana.virtual:44300/sap/opu/odata4",
+                    "ProxyType": "OnPremise",
+                    "Authentication": "BasicAuthentication",
+                    "CloudConnectorLocationId": "EU_HQ"
+                }
+            ]"#
+            .to_owned(),
+        }];
+        let mut diags = Vec::new();
+        merge_workspace_destinations(&files, &mut topology, &mut diags);
+        assert!(diags.is_empty());
+
+        let custom = resolve_destination(&topology, "erp-custom-onprem");
+        assert!(custom.found);
+        assert!(custom.cloud_connector_matched);
+        assert_eq!(
+            custom.resolved_internal_url.as_deref(),
+            Some("https://s4prod.corp.internal:44300/sap/opu/odata4")
+        );
+    }
+
+    #[test]
+    fn branding_rules_never_emit_btp_in_display_copy() {
+        let sim = run_platform_sim(
+            &[],
+            &[
+                "btp --help".to_owned(),
+                "cf --help".to_owned(),
+                "btp target".to_owned(),
+                "cf target".to_owned(),
+            ],
+            None,
+            &RuntimeContext::default(),
+        );
+        for entry in &sim.console {
+            assert!(
+                !entry.text.contains("BTP"),
+                "Display copy must use 'SAP Business AI Platform', never 'BTP': {}",
+                entry.text
+            );
+        }
+    }
+
+    #[test]
+    fn shell_arg_splitting_and_full_cli_lifecycle() {
+        let args = split_shell_args(
+            r#"btp create accounts/subaccount --display-name "My \"Sandbox\" Lab" --region 'eu10' # comment"#,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "btp",
+                "create",
+                "accounts/subaccount",
+                "--display-name",
+                r#"My "Sandbox" Lab"#,
+                "--region",
+                "eu10",
+            ]
+        );
+
+        let commands = vec![
+            "btp get accounts/global-account\nbtp list accounts/entitlement\nbtp create services/instance --name obj-store-1 --offering-name objectstore --plan-name standard\nbtp list services/instance".to_owned(),
+            "cf login -u dev@sap.example -o sap-dev-org -s dev".to_owned(),
+            "cf push worker-app --no-hostname".to_owned(),
+            "cf bind-service worker-app obj-store-1".to_owned(),
+            "cf routes".to_owned(),
+            "cf logs worker-app --recent".to_owned(),
+            "cf unbind-service worker-app obj-store-1".to_owned(),
+            "cf delete-service obj-store-1 -f".to_owned(),
+        ];
+
+        let sim = run_platform_sim(&[], &commands, None, &RuntimeContext::default());
+        assert!(sim.ok, "full lifecycle CLI commands should succeed");
+        assert!(
+            sim.diagnostics
+                .iter()
+                .any(|d| d.code == "CF_V8_DEPRECATED_NO_HOSTNAME")
+        );
+        let space = sim.topology.active_space().expect("active space");
+        assert!(
+            !space
+                .service_instances
+                .iter()
+                .any(|s| s.name == "obj-store-1")
+        );
+        assert!(space.apps.iter().any(|a| a.name == "worker-app"));
+    }
+
+    #[test]
+    fn end_to_end_approuter_onpremise_cloud_connector_and_invalid_regex_diag() {
+        let files = vec![
+            WorkspaceFile {
+                name: "xs-security.json".to_owned(),
+                lang: Some("json".to_owned()),
+                content: r#"{
+                    "xsappname": "erp-gateway",
+                    "tenant-mode": "dedicated",
+                    "scopes": [
+                        { "name": "$XSAPPNAME.ErpRead", "description": "Read ERP OData" }
+                    ],
+                    "role-templates": [
+                        { "name": "ErpViewer", "scope-references": ["$XSAPPNAME.ErpRead"] }
+                    ]
+                }"#
+                .to_owned(),
+            },
+            WorkspaceFile {
+                name: "xs-app.json".to_owned(),
+                lang: Some("json".to_owned()),
+                content: r#"{
+                    "welcomeFile": "/erp/index.html",
+                    "authenticationMethod": "route",
+                    "routes": [
+                        {
+                            "source": "^/erp/(.*)$",
+                            "target": "/sap/opu/odata4/$1",
+                            "destination": "s4-onprem-cloud-connector",
+                            "authenticationType": "xsuaa",
+                            "scope": "$XSAPPNAME.ErpRead"
+                        }
+                    ]
+                }"#
+                .to_owned(),
+            },
+        ];
+
+        let sim = run_platform_sim(
+            &files,
+            &[],
+            Some(RouteEvalInput {
+                method: "GET".to_owned(),
+                path: "/erp/API_BUSINESS_PARTNER/A_BusinessPartner".to_owned(),
+                persona: Some("ErpViewer".to_owned()),
+                user: Some("erp.user@sap.example".to_owned()),
+                roles: Vec::new(),
+                scopes: Vec::new(),
+            }),
+            &RuntimeContext::default(),
+        );
+        assert!(sim.ok);
+        let eval = sim.route_eval.expect("route_eval should be present");
+        assert_eq!(eval.status, 200);
+        assert_eq!(
+            eval.rewritten_target.as_deref(),
+            Some("/sap/opu/odata4/API_BUSINESS_PARTNER/A_BusinessPartner")
+        );
+        let dest = eval
+            .resolved_destination
+            .expect("resolved destination should be present");
+        assert!(dest.cloud_connector_matched);
+        assert_eq!(
+            dest.resolved_internal_url.as_deref(),
+            Some("https://s4prod.corp.internal:44300")
+        );
+
+        // Also validate invalid regex and unknown destination diagnostics
+        let bad_xs_app = r#"{
+            "routes": [
+                {
+                    "source": "^/broken([$",
+                    "destination": "missing-dest"
+                }
+            ]
+        }"#;
+        let (_, bad_diags) =
+            parse_and_validate_xs_app("xs-app.json", bad_xs_app, &sim.topology.destinations);
+        let codes: Vec<&str> = bad_diags.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"APPROUTER002"));
+        assert!(codes.contains(&"APPROUTER003"));
+    }
+}

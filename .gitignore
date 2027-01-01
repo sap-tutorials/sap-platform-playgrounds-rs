@@ -1,0 +1,9 @@
+/target
+/dist
+/pkg
+/pkg-web
+/pkg-node
+node_modules/
+*.wasm
+*.mtar
+.DS_Store
