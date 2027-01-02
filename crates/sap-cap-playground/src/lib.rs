@@ -22,10 +22,11 @@ pub use cds_parser::{
 };
 pub use db::{
     CapDatabase, CqlSelect, DbError, FilterExpr, OrderBy, TableData, UpdateOp, evaluate_cds_expr,
-    parse_vector_value,
+    parse_sql_where_filter, parse_vector_value, sql_like_match,
 };
 pub use hdb_artifacts::{
-    HdbArtifact, HdbArtifactKind, HdbColumn, parse_hdb_artifacts, parse_hdbcalculationview,
+    HdbArtifact, HdbArtifactKind, HdbColumn, HdbJoinMapping, HdbJoinSpec, HdbProcedure,
+    parse_hdb_artifacts, parse_hdb_procedures, parse_hdbcalculationview, parse_hdbprocedure,
     parse_hdbview,
 };
 pub use js_vm::{JsError, JsProgram, TestCaseOutcome, parse_js_handler};
@@ -60,6 +61,8 @@ pub struct CapCompileResult {
     pub csn: Value,
     pub sqlite_ddl: String,
     pub hana_ddl: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xsuaa_json: Option<String>,
     pub services: Vec<MountedServiceInfo>,
     pub diagnostics: Vec<PlaygroundDiagnostic>,
 }
@@ -156,6 +159,7 @@ impl CapWorkspaceRuntime {
                 csn: empty_model.to_csn_json(),
                 sqlite_ddl: String::new(),
                 hana_ddl: String::new(),
+                xsuaa_json: None,
                 services: Vec::new(),
                 model: empty_model,
                 diagnostics,
@@ -220,6 +224,12 @@ impl CapWorkspaceRuntime {
         let csn = model.to_csn_json();
         let sqlite_ddl = model.to_sqlite_ddl();
         let hana_ddl = model.to_hana_ddl();
+        let xsuaa_json = if model.collect_custom_roles().is_empty() {
+            None
+        } else {
+            let app_name = derive_app_name(files, &model);
+            Some(model.to_xsuaa_json(&app_name))
+        };
         let services = model
             .services
             .values()
@@ -253,6 +263,7 @@ impl CapWorkspaceRuntime {
             csn,
             sqlite_ddl,
             hana_ddl,
+            xsuaa_json,
             services,
             diagnostics,
         };
@@ -550,7 +561,8 @@ pub fn eval_cap_repl(
         if hline.trim().is_empty() {
             continue;
         }
-        match parse_js_handler(hline, &format!("<repl-history-{}>", idx + 1)) {
+        let effective_hline = rewrite_direct_sql_for_repl(hline);
+        match parse_js_handler(&effective_hline, &format!("<repl-history-{}>", idx + 1)) {
             Ok(p) => history_progs.push(p),
             Err(diag) => {
                 let msg = diag.message.clone();
@@ -569,7 +581,8 @@ pub fn eval_cap_repl(
         }
     }
 
-    let line_prog = match parse_js_handler(line, "<repl>") {
+    let effective_line = rewrite_direct_sql_for_repl(line);
+    let line_prog = match parse_js_handler(&effective_line, "<repl>") {
         Ok(p) => p,
         Err(diag) => {
             let msg = diag.message.clone();
@@ -722,6 +735,45 @@ fn normalize_ident(s: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
         .collect()
+}
+
+fn derive_app_name(files: &[WorkspaceFile], model: &CdsModel) -> String {
+    for f in files {
+        if f.name.eq_ignore_ascii_case("package.json")
+            && let Ok(val) = serde_json::from_str::<Value>(&f.content)
+            && let Some(name) = val
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return name.to_owned();
+        }
+    }
+    model
+        .services
+        .values()
+        .next()
+        .map(|s| cds_parser::service_slug(&s.short_name))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "cap-app".to_owned())
+}
+
+fn rewrite_direct_sql_for_repl(line: &str) -> String {
+    let trimmed = line.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    let is_direct_select = (upper.starts_with("SELECT ")
+        || upper.starts_with("SELECT\t")
+        || upper.starts_with("SELECT\n"))
+        && (upper.contains(" FROM ") || upper.contains("\nFROM ") || upper.contains("\tFROM "));
+    let is_direct_call =
+        upper.starts_with("CALL ") || upper.starts_with("CALL\t") || upper.starts_with("CALL\n");
+    if is_direct_select || is_direct_call {
+        let escaped = serde_json::to_string(trimmed).unwrap_or_else(|_| "\"\"".to_owned());
+        format!("await cds.run({escaped})")
+    } else {
+        line.to_owned()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3230,5 +3282,625 @@ export default class ShimsService extends cds.ApplicationService {
         assert_eq!(j["baseName"], "sap-guide");
         assert_eq!(j["dirName"], "docs");
         assert_eq!(j["extName"], ".txt");
+    }
+
+    #[test]
+    fn test_cap_hana_mission_full_stack_end_to_end() {
+        let pkg_json = wf(
+            "package.json",
+            r#"{ "name": "my-hana-app", "version": "1.0.0" }"#,
+        );
+        let interactions_cds = wf(
+            "db/interactions.cds",
+            r#"
+using { Country, Currency } from '@sap/cds/common';
+
+context app.interactions {
+  type BusinessKey : String(10);
+  type LText : String(1024);
+
+  entity Headers {
+    key ID      : Integer;
+        items   : Composition of many Items on items.interaction = $self;
+        partner : BusinessKey;
+        country : Country;
+  }
+
+  entity Items {
+    key ID          : Integer;
+        interaction : Association to Headers;
+        text        : localized LText;
+        date        : String(10);
+        price       : Decimal(10, 2);
+        currency    : Currency;
+  }
+}
+
+@cds.persistence.exists
+@cds.persistence.calcview
+entity V_INTERACTION {
+  key PARTNER       : String(10);
+      COUNTRY_CODE  : String(3);
+      TEXT          : String(1024);
+      DATE          : String(10);
+      PRICE         : Decimal(10, 2);
+      CURRENCY_CODE : String(3);
+}
+"#,
+        );
+        let srv_cds = wf(
+            "srv/interaction_srv.cds",
+            r#"
+using app.interactions from '../db/interactions';
+using V_INTERACTION from '../db/interactions';
+using { sap } from '@sap/cds-common-content';
+
+service CatalogService @(path: '/odata/v4/catalog') {
+  entity Interactions_Header as projection on interactions.Headers;
+  entity Interactions_Items as projection on interactions.Items;
+  entity Languages as projection on sap.common.Languages;
+
+  @restrict: [{ grant: 'READ', where: 'country_code = ''DE''' }]
+  entity HeaderView as projection on interactions.Headers;
+
+  @readonly
+  entity V_Interaction as projection on V_INTERACTION;
+
+  function sleep() returns Boolean;
+}
+"#,
+        );
+        let annotations_cds = wf(
+            "app/interactions/annotations.cds",
+            r#"
+using CatalogService as service from '../../srv/interaction_srv';
+
+annotate service.Interactions_Header with @(
+  UI.LineItem : [
+    { $Type : 'UI.DataField', Label : 'Partner', Value : partner },
+    { $Type : 'UI.DataField', Label : 'Country', Value : country.name }
+  ],
+  UI.FieldGroup #GeneratedGroup1 : {
+    $Type : 'UI.FieldGroupType',
+    Data : [
+      { $Type : 'UI.DataField', Label : 'Partner', Value : partner },
+      { $Type : 'UI.DataField', Label : 'Country', Value : country_code }
+    ]
+  }
+);
+"#,
+        );
+        let headers_csv = wf(
+            "db/data/app.interactions-Headers.csv",
+            "ID;partner;country_code\n\
+             1;0000000001;CA\n\
+             2;0000000002;US\n\
+             3;0000000003;DE\n",
+        );
+        let items_csv = wf(
+            "db/data/app.interactions-Items.csv",
+            "ID;interaction_ID;text;date;price;currency_code\n\
+             1;1;Customer is very happy with delivery;2026-01-10;120.50;CAD\n\
+             2;1;Follow-up support call;2026-01-12;45.00;CAD\n\
+             3;2;Requested cloud architecture review;2026-02-01;300.00;USD\n\
+             4;2;Happy to renew annual subscription;2026-02-05;999.99;USD\n\
+             5;3;SAP HANA Cloud onboarding session;2026-03-01;250.00;EUR\n\
+             6;3;Calculation view deployment check;2026-03-04;180.00;EUR\n",
+        );
+        let items_texts_csv = wf(
+            "db/data/app.interactions-Items.texts.csv",
+            "locale;ID;text\n\
+             de;5;SAP HANA Cloud Einfuehrungssitzung\n\
+             de;6;Pruefung der Calculation View Bereitstellung\n",
+        );
+        let calc_view_xml = wf(
+            "db/src/V_INTERACTION.hdbcalculationview",
+            r##"<?xml version="1.0" encoding="UTF-8"?>
+<Calculation:scenario xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:Calculation="http://www.sap.com/ndb/BiModelCalculation.ecore" id="V_INTERACTION" dataCategory="DIMENSION">
+  <dataSources>
+    <DataSource id="APP_INTERACTIONS_HEADERS">
+      <resourceUri>APP_INTERACTIONS_HEADERS</resourceUri>
+    </DataSource>
+    <DataSource id="APP_INTERACTIONS_ITEMS">
+      <resourceUri>APP_INTERACTIONS_ITEMS</resourceUri>
+    </DataSource>
+  </dataSources>
+  <calculationViews>
+    <calculationView xsi:type="Calculation:JoinView" id="Join_1" joinType="inner" cardinality="C1_N">
+      <viewAttributes>
+        <viewAttribute id="PARTNER"/>
+        <viewAttribute id="COUNTRY_CODE"/>
+        <viewAttribute id="TEXT"/>
+        <viewAttribute id="DATE"/>
+        <viewAttribute id="PRICE"/>
+        <viewAttribute id="CURRENCY_CODE"/>
+      </viewAttributes>
+      <input node="#APP_INTERACTIONS_HEADERS">
+        <mapping xsi:type="Calculation:AttributeMapping" target="ID" source="ID"/>
+        <mapping xsi:type="Calculation:AttributeMapping" target="PARTNER" source="PARTNER"/>
+        <mapping xsi:type="Calculation:AttributeMapping" target="COUNTRY_CODE" source="COUNTRY_CODE"/>
+      </input>
+      <input node="#APP_INTERACTIONS_ITEMS">
+        <mapping xsi:type="Calculation:AttributeMapping" target="ID" source="INTERACTION_ID"/>
+        <mapping xsi:type="Calculation:AttributeMapping" target="TEXT" source="TEXT"/>
+        <mapping xsi:type="Calculation:AttributeMapping" target="DATE" source="DATE"/>
+        <mapping xsi:type="Calculation:AttributeMapping" target="PRICE" source="PRICE"/>
+        <mapping xsi:type="Calculation:AttributeMapping" target="CURRENCY_CODE" source="CURRENCY_CODE"/>
+      </input>
+      <joinAttribute name="ID"/>
+    </calculationView>
+  </calculationViews>
+  <logicalModel id="Join_1">
+    <attributes>
+      <attribute id="PARTNER" keyMapping="PARTNER"/>
+      <attribute id="COUNTRY_CODE" keyMapping="COUNTRY_CODE"/>
+      <attribute id="TEXT" keyMapping="TEXT"/>
+      <attribute id="DATE" keyMapping="DATE"/>
+      <attribute id="PRICE" keyMapping="PRICE"/>
+      <attribute id="CURRENCY_CODE" keyMapping="CURRENCY_CODE"/>
+    </attributes>
+  </logicalModel>
+</Calculation:scenario>"##,
+        );
+        let sleep_proc = wf(
+            "db/src/sleep.hdbprocedure",
+            r#"PROCEDURE "sleep" ( )
+   LANGUAGE SQLSCRIPT
+   SQL SECURITY INVOKER
+   READS SQL DATA AS
+BEGIN USING SQLSCRIPT_SYNC as SyncLib;
+call SyncLib:SLEEP_SECONDS(10);
+END"#,
+        );
+        let srv_js = wf(
+            "srv/interaction_srv.js",
+            r#"
+const cds = require('@sap/cds');
+module.exports = cds.service.impl(function () {
+  this.on('sleep', async () => {
+    try {
+      let dbQuery = ' Call "sleep"( )';
+      let result = await cds.run(dbQuery, {});
+      console.log(result);
+      return true;
+    } catch (error) {
+      console.error(error);
+      return false;
+    }
+  });
+});
+"#,
+        );
+
+        let files = vec![
+            pkg_json,
+            interactions_cds,
+            srv_cds,
+            annotations_cds,
+            headers_csv,
+            items_csv,
+            items_texts_csv,
+            calc_view_xml,
+            sleep_proc,
+            srv_js,
+        ];
+
+        let mut rt = CapWorkspaceRuntime::compile(&files);
+        assert!(
+            rt.compile_result().ok,
+            "diagnostics: {:?}",
+            rt.compile_result().diagnostics
+        );
+
+        // Verify doubled single quote unescaping in @restrict where annotation
+        let header_view_ent = rt
+            .model()
+            .find_service("CatalogService")
+            .unwrap()
+            .entities
+            .iter()
+            .find(|e| e.short_name == "HeaderView")
+            .unwrap();
+        assert_eq!(
+            header_view_ent.annotations["restrict"][0]["where"],
+            "country_code = 'DE'"
+        );
+
+        let ctx = RuntimeContext::default();
+
+        // 1. Multi-table Join Calculation View: GET /odata/v4/catalog/V_Interaction -> 6 joined rows
+        let cv_res = rt.handle_request(
+            VirtualHttpRequest::get("/odata/v4/catalog/V_Interaction"),
+            &ctx,
+            None,
+        );
+        assert_eq!(cv_res.response.status, 200, "body: {}", cv_res.response.body);
+        let cv_rows = cv_res.response.json.unwrap()["value"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(cv_rows.len(), 6);
+        assert_eq!(cv_rows[0]["PARTNER"], "0000000001");
+        assert_eq!(cv_rows[0]["COUNTRY_CODE"], "CA");
+        assert_eq!(cv_rows[0]["TEXT"], "Customer is very happy with delivery");
+        assert_eq!(cv_rows[0]["DATE"], "2026-01-10");
+        assert_eq!(cv_rows[0]["PRICE"], 120.5);
+        assert_eq!(cv_rows[0]["CURRENCY_CODE"], "CAD");
+        assert_eq!(cv_rows[5]["PARTNER"], "0000000003");
+        assert_eq!(cv_rows[5]["COUNTRY_CODE"], "DE");
+        assert_eq!(cv_rows[5]["CURRENCY_CODE"], "EUR");
+
+        // 2. SQLScript sleep procedure via OData V4 function GET /odata/v4/catalog/sleep()
+        let sleep_res = rt.handle_request(
+            VirtualHttpRequest::get("/odata/v4/catalog/sleep()"),
+            &ctx,
+            None,
+        );
+        assert_eq!(
+            sleep_res.response.status, 200,
+            "body: {}",
+            sleep_res.response.body
+        );
+        assert_eq!(sleep_res.response.json.unwrap()["value"], true);
+        assert!(
+            sleep_res.console.iter().any(|c| {
+                c.text
+                    .contains("Simulated SQLSCRIPT_SYNC:SLEEP_SECONDS(10) completed in sandbox")
+            }),
+            "console: {:?}",
+            sleep_res.console
+        );
+
+        // 3. Row-level @restrict where: HeaderView returns ONLY 1 row (country_code == "DE")
+        let hv_res = rt.handle_request(
+            VirtualHttpRequest::get("/odata/v4/catalog/HeaderView?$count=true"),
+            &ctx,
+            None,
+        );
+        assert_eq!(hv_res.response.status, 200, "body: {}", hv_res.response.body);
+        let hv_json = hv_res.response.json.unwrap();
+        assert_eq!(hv_json["@odata.count"], 1);
+        let hv_rows = hv_json["value"].as_array().unwrap();
+        assert_eq!(hv_rows.len(), 1);
+        assert_eq!(hv_rows[0]["country_code"], "DE");
+        assert_eq!(hv_rows[0]["partner"], "0000000003");
+
+        // Single-entity GET on restricted HeaderView blocks non-DE row with 404 and allows DE row
+        let hv_denied = rt.handle_request(
+            VirtualHttpRequest::get("/odata/v4/catalog/HeaderView(1)"),
+            &ctx,
+            None,
+        );
+        assert_eq!(hv_denied.response.status, 404);
+        let hv_allowed = rt.handle_request(
+            VirtualHttpRequest::get("/odata/v4/catalog/HeaderView(3)"),
+            &ctx,
+            None,
+        );
+        assert_eq!(hv_allowed.response.status, 200);
+        assert_eq!(hv_allowed.response.json.unwrap()["country_code"], "DE");
+
+        // 4. Seeded @sap/cds/common Languages projection
+        let lang_res = rt.handle_request(
+            VirtualHttpRequest::get("/odata/v4/catalog/Languages"),
+            &ctx,
+            None,
+        );
+        assert_eq!(
+            lang_res.response.status, 200,
+            "body: {}",
+            lang_res.response.body
+        );
+        let lang_rows = lang_res.response.json.unwrap()["value"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(lang_rows.len(), 4);
+        assert!(lang_rows.iter().any(|r| r["code"] == "en" && r["name"] == "English"));
+        assert!(lang_rows.iter().any(|r| r["code"] == "de" && r["name"] == "German"));
+
+        // 5. $expand=country on Interactions_Header resolves country.name & country.descr
+        let exp_res = rt.handle_request(
+            VirtualHttpRequest::get(
+                "/odata/v4/catalog/Interactions_Header?$expand=country&$orderby=ID asc",
+            ),
+            &ctx,
+            None,
+        );
+        assert_eq!(
+            exp_res.response.status, 200,
+            "body: {}",
+            exp_res.response.body
+        );
+        let exp_rows = exp_res.response.json.unwrap()["value"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(exp_rows.len(), 3);
+        assert_eq!(exp_rows[0]["country"]["name"], "Canada");
+        assert_eq!(exp_rows[0]["country"]["descr"], "Canada");
+        assert_eq!(exp_rows[1]["country"]["name"], "United States");
+        assert_eq!(exp_rows[2]["country"]["name"], "Germany");
+
+        // 6. Localized German texts from app.interactions-Items.texts.csv
+        let loc_res = rt.handle_request(
+            VirtualHttpRequest::get("/odata/v4/catalog/Interactions_Items(5)?$locale=de"),
+            &ctx,
+            None,
+        );
+        assert_eq!(loc_res.response.status, 200);
+        assert_eq!(
+            loc_res.response.json.unwrap()["text"],
+            "SAP HANA Cloud Einfuehrungssitzung"
+        );
+
+        // 7. Raw SQL via REPL: `await cds.run('SELECT ...')` AND direct SQL `SELECT ...`
+        let repl_cds_run = eval_cap_repl(
+            &files,
+            &[],
+            r#"await cds.run('SELECT ID, text, price, currency_code FROM app_interactions_Items WHERE "TEXT" LIKE \'%happy%\'')"#,
+            &ctx,
+            None,
+        );
+        assert!(repl_cds_run.ok, "formatted: {}", repl_cds_run.formatted);
+        let happy_rows_1 = repl_cds_run.value.as_array().unwrap();
+        assert_eq!(happy_rows_1.len(), 2);
+        assert_eq!(happy_rows_1[0]["ID"], 1);
+        assert_eq!(happy_rows_1[1]["ID"], 4);
+
+        let repl_direct_sql = eval_cap_repl(
+            &files,
+            &[],
+            r#"SELECT * FROM APP_INTERACTIONS_ITEMS WHERE "TEXT" LIKE '%happy%'"#,
+            &ctx,
+            None,
+        );
+        assert!(
+            repl_direct_sql.ok,
+            "formatted: {}",
+            repl_direct_sql.formatted
+        );
+        let happy_rows_2 = repl_direct_sql.value.as_array().unwrap();
+        assert_eq!(happy_rows_2.len(), 2);
+        assert_eq!(happy_rows_2[0]["ID"], 1);
+        assert_eq!(happy_rows_2[1]["ID"], 4);
+
+        let repl_count_sql = eval_cap_repl(
+            &files,
+            &[],
+            "SELECT COUNT(*) AS total FROM APP_INTERACTIONS_ITEMS",
+            &ctx,
+            None,
+        );
+        assert!(repl_count_sql.ok, "formatted: {}", repl_count_sql.formatted);
+        assert_eq!(repl_count_sql.value[0]["total"], 6);
+    }
+
+    #[test]
+    fn test_cap_hana_mission_namespace_schema_and_select_procedure() {
+        let interactions_cds = wf(
+            "db/interactions.cds",
+            r#"
+namespace app.interactions;
+using { Country, Currency } from '@sap/cds/common';
+
+entity Headers {
+  key ID      : Integer;
+      partner : String(10);
+      country : Country;
+}
+
+entity Items {
+  key ID          : Integer;
+      interaction : Association to Headers;
+      text        : String(1024);
+      price       : Decimal(10, 2);
+      currency    : Currency;
+}
+"#,
+        );
+        let srv_cds = wf(
+            "srv/interaction_srv.cds",
+            r#"
+using app.interactions from '../db/interactions';
+
+service CatalogService @(path: '/odata/v4/catalog') {
+  entity Interactions_Header as projection on interactions.Headers;
+  entity Interactions_Items as projection on interactions.Items;
+  function happyItems() returns array of Interactions_Items;
+}
+"#,
+        );
+        let items_csv = wf(
+            "db/data/app.interactions-Items.csv",
+            "ID;interaction_ID;text;price;currency_code\n\
+             1;1;Very happy customer;100;USD\n\
+             2;1;Neutral feedback;50;USD\n\
+             3;1;Happy ending;75;EUR\n",
+        );
+        let select_proc = wf(
+            "db/src/get_happy_items.hdbprocedure",
+            r#"PROCEDURE "get_happy_items" ( )
+  LANGUAGE SQLSCRIPT
+  SQL SECURITY INVOKER
+  READS SQL DATA AS
+BEGIN
+  SELECT ID, text, price FROM APP_INTERACTIONS_ITEMS WHERE "TEXT" LIKE '%happy%' ORDER BY price DESC;
+END"#,
+        );
+        let srv_js = wf(
+            "srv/interaction_srv.js",
+            r#"
+const cds = require('@sap/cds');
+module.exports = cds.service.impl(function () {
+  this.on('happyItems', async () => {
+    return await cds.run('CALL "get_happy_items"()');
+  });
+});
+"#,
+        );
+
+        let files = vec![interactions_cds, srv_cds, items_csv, select_proc, srv_js];
+        let mut rt = CapWorkspaceRuntime::compile(&files);
+        assert!(rt.compile_result().ok);
+
+        let res = rt.handle_request(
+            VirtualHttpRequest::get("/odata/v4/catalog/happyItems()"),
+            &RuntimeContext::default(),
+            None,
+        );
+        assert_eq!(res.response.status, 200, "body: {}", res.response.body);
+        let rows = res.response.json.unwrap()["value"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["ID"], 1);
+        assert_eq!(rows[0]["price"], 100);
+        assert_eq!(rows[1]["ID"], 3);
+        assert_eq!(rows[1]["price"], 75);
+    }
+
+    #[test]
+    fn test_restrict_where_user_multi_rule_and_xsuaa_compile() {
+        let pkg = wf("package.json", r#"{ "name": "secure-hana-app" }"#);
+        let schema = wf(
+            "db/schema.cds",
+            r#"
+namespace app.sec;
+entity Tickets {
+  key ID           : Integer;
+      country_code : String(3);
+      createdBy    : String(100);
+      priority     : Integer;
+}
+"#,
+        );
+        let srv = wf(
+            "srv/sec-service.cds",
+            r#"
+using { app.sec as sec } from '../db/schema';
+
+service SecService @(path: '/odata/v4/sec', requires: 'authenticated-user') {
+  @restrict: [
+    { grant: 'READ', to: 'RegionalViewer', where: 'country_code IN (''DE'', ''FR'')' },
+    { grant: 'READ', to: 'SelfViewer', where: 'createdBy = $user.id' },
+    { grant: '*', to: 'Admin' }
+  ]
+  entity Tickets as projection on sec.Tickets;
+}
+"#,
+        );
+        let csv = wf(
+            "db/data/app.sec-Tickets.csv",
+            "ID;country_code;createdBy;priority\n\
+             1;DE;bob;1\n\
+             2;FR;carol;2\n\
+             3;US;alice;3\n\
+             4;CA;dave;4\n",
+        );
+
+        let files = vec![pkg, schema, srv, csv];
+        let mut rt = CapWorkspaceRuntime::compile(&files);
+        assert!(rt.compile_result().ok);
+
+        // Verify XSUAA xs-security.json generation excludes built-in roles & includes custom roles
+        let xsuaa_str = rt
+            .compile_result()
+            .xsuaa_json
+            .as_deref()
+            .expect("xsuaa_json should be populated for custom roles");
+        let xsuaa: Value = serde_json::from_str(xsuaa_str).unwrap();
+        assert_eq!(xsuaa["xsappname"], "secure-hana-app");
+        assert_eq!(xsuaa["tenant-mode"], "dedicated");
+        assert_eq!(xsuaa["attributes"], json!([]));
+        let scope_names: Vec<&str> = xsuaa["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            scope_names,
+            vec![
+                "$XSAPPNAME.Admin",
+                "$XSAPPNAME.RegionalViewer",
+                "$XSAPPNAME.SelfViewer",
+            ]
+        );
+        assert!(!xsuaa_str.contains("authenticated-user"));
+        let template_names: Vec<&str> = xsuaa["role-templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            template_names,
+            vec!["Admin", "RegionalViewer", "SelfViewer"]
+        );
+
+        // 1. RegionalViewer sees only DE & FR (2 rows)
+        let reg_ctx = RuntimeContext {
+            user: Some("alice".into()),
+            roles: vec!["RegionalViewer".into()],
+            ..RuntimeContext::default()
+        };
+        let r1 = rt.handle_request(
+            VirtualHttpRequest::get("/odata/v4/sec/Tickets?$orderby=ID asc"),
+            &reg_ctx,
+            None,
+        );
+        assert_eq!(r1.response.status, 200);
+        let rows1 = r1.response.json.unwrap()["value"].as_array().unwrap().clone();
+        assert_eq!(rows1.len(), 2);
+        assert_eq!(rows1[0]["ID"], 1);
+        assert_eq!(rows1[1]["ID"], 2);
+
+        // 2. SelfViewer (alice) sees only her own ticket (ID=3)
+        let self_ctx = RuntimeContext {
+            user: Some("alice".into()),
+            roles: vec!["SelfViewer".into()],
+            ..RuntimeContext::default()
+        };
+        let r2 = rt.handle_request(
+            VirtualHttpRequest::get("/odata/v4/sec/Tickets"),
+            &self_ctx,
+            None,
+        );
+        assert_eq!(r2.response.status, 200);
+        let rows2 = r2.response.json.unwrap()["value"].as_array().unwrap().clone();
+        assert_eq!(rows2.len(), 1);
+        assert_eq!(rows2[0]["ID"], 3);
+
+        // 3. Caller with BOTH RegionalViewer + SelfViewer sees union (IDs 1, 2, 3)
+        let combo_ctx = RuntimeContext {
+            user: Some("alice".into()),
+            roles: vec!["RegionalViewer".into(), "SelfViewer".into()],
+            ..RuntimeContext::default()
+        };
+        let r3 = rt.handle_request(
+            VirtualHttpRequest::get("/odata/v4/sec/Tickets?$orderby=ID asc"),
+            &combo_ctx,
+            None,
+        );
+        assert_eq!(r3.response.status, 200);
+        let rows3 = r3.response.json.unwrap()["value"].as_array().unwrap().clone();
+        assert_eq!(rows3.len(), 3);
+
+        // 4. Admin rule has no `where` -> sees ALL 4 rows
+        let admin_ctx = RuntimeContext {
+            user: Some("admin".into()),
+            roles: vec!["Admin".into()],
+            ..RuntimeContext::default()
+        };
+        let r4 = rt.handle_request(
+            VirtualHttpRequest::get("/odata/v4/sec/Tickets"),
+            &admin_ctx,
+            None,
+        );
+        assert_eq!(r4.response.status, 200);
+        let rows4 = r4.response.json.unwrap()["value"].as_array().unwrap().clone();
+        assert_eq!(rows4.len(), 4);
     }
 }

@@ -556,6 +556,8 @@ pub fn simulate_mta_deploy(
                     bound_apps: Vec::new(),
                     parameters: params_json,
                     tags: vec![service.clone()],
+                    mapped_org: None,
+                    mapped_space: None,
                 });
                 console.push(
                     ConsoleLevel::Info,

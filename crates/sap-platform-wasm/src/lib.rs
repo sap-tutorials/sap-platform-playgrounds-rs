@@ -340,6 +340,7 @@ pub fn compile_cap_cds_json(req_json: &str) -> String {
             "hana": compiled.hana_ddl,
         },
         "edmx": edmx,
+        "xsuaaJson": compiled.xsuaa_json,
         "diagnostics": compiled.diagnostics,
         "entities": entities,
         "services": services,

@@ -5,7 +5,9 @@ use crate::cds_parser::{
     ActionKind, CdsAction, CdsEntity, CdsModel, CdsService, annotation_get, annotation_truthy,
     service_slug,
 };
-use crate::db::{CapDatabase, CqlSelect, FilterExpr, OrderBy, UpdateOp};
+use crate::db::{
+    CapDatabase, CqlSelect, FilterExpr, OrderBy, UpdateOp, eval_filter, parse_sql_where_filter,
+};
 use crate::js_vm::{CapJsSession, JsError, JsProgram, JsRequestInput};
 use sap_playground_core::diagnostics::ConsoleBuffer;
 use sap_playground_core::{
@@ -503,6 +505,13 @@ fn handle_entity_collection<'m>(
                 Ok(q) => q,
                 Err(msg) => return VirtualHttpResponse::error(400, "INVALID_QUERY", msg),
             };
+            let restrict_filter = build_restrict_where_filter(svc, ent, "READ", ctx);
+            if let Some(ref rf) = restrict_filter {
+                cql.filter = Some(match cql.filter {
+                    Some(existing) => FilterExpr::And(Box::new(existing), Box::new(rf.clone())),
+                    None => rf.clone(),
+                });
+            }
             cql.locale = extract_request_locale(req, query, ctx);
             let include_count = query
                 .get("$count")
@@ -555,12 +564,17 @@ fn handle_entity_collection<'m>(
                 session.run_before(&mut js_input)?;
 
                 let (rows_val, total_count) = if let Some(custom) = session.run_on(&js_input)? {
+                    let filtered_custom = if let Some(ref rf) = restrict_filter {
+                        filter_json_rows_by_restrict(custom, rf)
+                    } else {
+                        custom
+                    };
                     let cnt = if include_count {
-                        custom.as_array().map(Vec::len)
+                        filtered_custom.as_array().map(Vec::len)
                     } else {
                         None
                     };
-                    (custom, cnt)
+                    (filtered_custom, cnt)
                 } else {
                     let cnt = if include_count {
                         Some(
@@ -770,7 +784,14 @@ fn handle_single_entity<'m>(
                 Err(msg) => return VirtualHttpResponse::error(400, "INVALID_QUERY", msg),
             };
             cql.locale = extract_request_locale(req, query, ctx);
-            cql.filter = Some(FilterExpr::MapMatch(key_map));
+            let base_key_filter = FilterExpr::MapMatch(key_map);
+            cql.filter = Some(
+                if let Some(rf) = build_restrict_where_filter(svc, ent, "READ", ctx) {
+                    FilterExpr::And(Box::new(base_key_filter), Box::new(rf))
+                } else {
+                    base_key_filter
+                },
+            );
             cql.limit = Some(1);
 
             let mut js_input = JsRequestInput {
@@ -1330,7 +1351,7 @@ fn check_annotations_rbac(
                 let tos = rule
                     .get("to")
                     .map(value_to_string_vec)
-                    .unwrap_or_else(|| vec!["authenticated-user".to_owned()]);
+                    .unwrap_or_else(|| vec!["any".to_owned()]);
                 if tos.iter().any(|role| ctx.has_role(role)) {
                     granted = true;
                     break;
@@ -1356,6 +1377,117 @@ fn check_annotations_rbac(
     }
 
     None
+}
+
+fn build_restrict_where_filter(
+    svc: &CdsService,
+    ent: &CdsEntity,
+    event: &str,
+    ctx: &RuntimeContext,
+) -> Option<FilterExpr> {
+    let svc_f = extract_annotations_restrict_where(&svc.annotations, event, ctx);
+    let ent_f = extract_annotations_restrict_where(&ent.annotations, event, ctx);
+    match (svc_f, ent_f) {
+        (Some(a), Some(b)) => Some(FilterExpr::And(Box::new(a), Box::new(b))),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn extract_annotations_restrict_where(
+    anns: &BTreeMap<String, Value>,
+    event: &str,
+    ctx: &RuntimeContext,
+) -> Option<FilterExpr> {
+    let restrict_val = annotation_get(anns, "restrict")?;
+    let rules: Vec<&Value> = match restrict_val {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![restrict_val],
+        _ => return None,
+    };
+    if rules.is_empty() {
+        return None;
+    }
+
+    let mut matched_wheres: Vec<FilterExpr> = Vec::new();
+    let mut matched_any = false;
+    let caller_user = ctx.effective_user();
+
+    for rule in rules {
+        let grants = rule
+            .get("grant")
+            .map(value_to_string_vec)
+            .unwrap_or_else(|| vec!["*".to_owned()]);
+        let grant_matches = grants.iter().any(|g| {
+            g == "*"
+                || g.eq_ignore_ascii_case(event)
+                || (g.eq_ignore_ascii_case("WRITE")
+                    && matches!(
+                        event.to_ascii_uppercase().as_str(),
+                        "CREATE" | "UPDATE" | "DELETE"
+                    ))
+        });
+        if !grant_matches {
+            continue;
+        }
+        let tos = rule
+            .get("to")
+            .map(value_to_string_vec)
+            .unwrap_or_else(|| vec!["any".to_owned()]);
+        if !tos.iter().any(|role| ctx.has_role(role)) {
+            continue;
+        }
+        matched_any = true;
+
+        match rule
+            .get("where")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => {
+                // Any matching rule without a `where` clause grants unrestricted row visibility
+                return None;
+            }
+            Some(where_str) => {
+                if let Ok(parsed) = parse_sql_where_filter(where_str, Some(caller_user)) {
+                    matched_wheres.push(parsed);
+                }
+            }
+        }
+    }
+
+    if !matched_any || matched_wheres.is_empty() {
+        return None;
+    }
+
+    let mut iter = matched_wheres.into_iter();
+    let first = iter.next()?;
+    Some(iter.fold(first, |acc, next| {
+        FilterExpr::Or(Box::new(acc), Box::new(next))
+    }))
+}
+
+fn filter_json_rows_by_restrict(val: Value, rf: &FilterExpr) -> Value {
+    match val {
+        Value::Array(items) => {
+            let kept: Vec<Value> = items
+                .into_iter()
+                .filter(|item| {
+                    if let Value::Object(map) = item {
+                        let btree: BTreeMap<String, Value> =
+                            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                        eval_filter(rf, &btree)
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+            Value::Array(kept)
+        }
+        other => other,
+    }
 }
 
 fn value_to_string_vec(v: &Value) -> Vec<String> {

@@ -84,11 +84,21 @@ pub struct XsAppRoute {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XsAppLogout {
+    #[serde(default, rename = "logoutEndpoint")]
+    pub logout_endpoint: Option<String>,
+    #[serde(default, rename = "logoutPage")]
+    pub logout_page: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct XsAppDoc {
     #[serde(default, rename = "welcomeFile")]
     pub welcome_file: Option<String>,
     #[serde(default, rename = "authenticationMethod")]
     pub authentication_method: Option<String>,
+    #[serde(default)]
+    pub logout: Option<XsAppLogout>,
     #[serde(default)]
     pub routes: Vec<XsAppRoute>,
 }
@@ -363,6 +373,46 @@ fn evaluate_route_internal(
     let granted_scopes = jwt.map(|j| j.scopes.clone()).unwrap_or_default();
     let xsappname = jwt.map(|j| j.xsappname.as_str()).unwrap_or("sandbox-app");
 
+    // Step 0: Check AppRouter built-in logout configuration (`logout.logoutEndpoint`)
+    if let Some(ref logout_cfg) = xs_app.logout
+        && let Some(ref endpoint) = logout_cfg.logout_endpoint
+    {
+        let norm_ep = normalize_logout_path(endpoint);
+        let norm_req = normalize_logout_path(&effective_path);
+        if !norm_ep.is_empty() && norm_req.eq_ignore_ascii_case(&norm_ep) {
+            let logout_page = logout_cfg
+                .logout_page
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/")
+                .to_owned();
+            trace.push(format!(
+                "Logout endpoint '{endpoint}' matched; terminating AppRouter session -> 302 Redirect to '{logout_page}'."
+            ));
+            return AppRouterEvalResult {
+                status: 302,
+                decision: "302 Logout Redirect".to_owned(),
+                method: method_upper,
+                original_path: path.to_owned(),
+                matched_route_index: None,
+                rewritten_target: Some(logout_page),
+                target_type: Some("logout".to_owned()),
+                destination_name: None,
+                resolved_destination: None,
+                local_dir: None,
+                service: None,
+                authentication_type: Some("none".to_owned()),
+                required_scopes: Vec::new(),
+                granted_scopes,
+                missing_scopes: Vec::new(),
+                csrf_protection: false,
+                steps,
+                trace,
+            };
+        }
+    }
+
     for (idx, route) in xs_app.routes.iter().enumerate() {
         let re = match RegexBuilder::new(&route.source)
             .size_limit(REGEX_SIZE_LIMIT)
@@ -583,8 +633,13 @@ fn evaluate_route_internal(
                 .as_deref()
                 .or(resolution.url.as_deref())
                 .unwrap_or("");
+            let sep = if rewritten_target.starts_with('/') || forward_base.ends_with('/') {
+                ""
+            } else {
+                "/"
+            };
             trace.push(format!(
-                "200 Forward -> destination '{dest_name}' ({forward_base}{rewritten_target})."
+                "200 Forward -> destination '{dest_name}' ({forward_base}{sep}{rewritten_target})."
             ));
             return AppRouterEvalResult {
                 status: 200,
@@ -704,6 +759,23 @@ fn expand_target_template(template: &str, caps: &regex::Captures<'_>) -> String 
         i += ch.len_utf8();
     }
     out
+}
+
+fn normalize_logout_path(p: &str) -> String {
+    let trimmed = p.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let with_slash = if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    };
+    if with_slash.len() > 1 {
+        with_slash.trim_end_matches('/').to_owned()
+    } else {
+        with_slash
+    }
 }
 
 fn find_token_pos(content: &str, needle: &str) -> (usize, usize) {

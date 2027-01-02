@@ -2,6 +2,24 @@
 
 All notable changes to `sap-platform-playgrounds-rs` are documented in this file.
 
+## [0.2.2] - 2027-01-02
+
+### Added (SAP HANA Cloud + CAP Full-Stack Mission Parity)
+- **Core Highlighter (`sap-playground-core`):**
+  - Added `"sql"` (SQL / SQLScript for `.sql`, `.hdbprocedure`, `.hdbview`) and `"xml"` (`.xml`, `.hdbcalculationview`, `.edmx`) syntax highlighters.
+- **CAP (`sap-cap-playground`) & WASM (`sap-platform-wasm`):**
+  - Auto-registered and seeded built-in `@sap/cds/common` and `@sap/cds-common-content` code-list entities (`sap.common.Countries`, `sap.common.Currencies`, `sap.common.Languages`) with `$expand` support and custom CDS type-alias preservation during CSV import.
+  - Implemented row-level `@restrict` `where` predicate enforcement (`=`, `!=`, `<>`, `>`, `<`, `>=`, `<=`, `LIKE`, `IN`, `IS [NOT] NULL`, `AND`/`OR`/`NOT`, `$user`/`$user.id`, and escaped CDS single quotes `''`).
+  - Added multi-table `Calculation:JoinView` execution for `.hdbcalculationview` artifacts (`DataSource` → `JoinView` → `ProjectionView` → `logicalModel`) over in-memory tables.
+  - Added `.hdbprocedure` SQLScript parsing (deterministic `SQLSCRIPT_SYNC:SLEEP_SECONDS(n)` simulation and `SELECT` procedures) and raw SQL `SELECT ... WHERE ... LIKE ...` / `CALL "proc"()` support in `cds.run(sql, params)` and `eval_cap_repl`.
+  - Added `to_xsuaa_json()` (`xsuaaJson` in `compileCapCdsJson`) generating `xs-security.json` from custom `@requires`/`@restrict` roles.
+- **Platform Simulator (`sap-platform-sim`) & Virtual Mesh (`sap-platform-mesh`):**
+  - Added `cf update-service` (SAP HANA Cloud IP allowlist, Cloud Foundry org/space instance mapping, `serviceStopped` stop/start lifecycle) and rich `cf service` status output.
+  - Added `btp create/assign/add/list security/role-collection` mutating in-memory subaccount role collections.
+  - Added simulated `cds` (`init`, `build`, `compile --to xsuaa`, `bind -2`, `bind --exec`, `watch`, `--version`), `npm` (`install`/`add` with deprecated `--save` Clean-Core warning), and stateful `git` (`init`, `status`, `add`, `commit`, `log`) CLI commands.
+  - Added `hana-cli inspectView -v <VIEW> -o cds` and workspace-aware `hana-cli` `tables`, `views`, `procedures`, and `querySimple` (`LIKE`, `AND`/`OR`).
+  - Added AppRouter `logout` (`logoutEndpoint`/`logoutPage` `302` redirect), built-in `sap-approuter-userapi` Mesh handler (`/user-api/attributes` and `/user-api/currentUser` from minted persona JWT claims), and default `srv-api` destination resolution.
+
 ## [0.2.1] - 2027-01-01
 
 ### Security & Hardening
