@@ -20,8 +20,8 @@ pub mod security;
 pub mod topology;
 
 pub use approuter::{
-    AppRouterEvalResult, RouteMatchStep, XsAppDoc, XsAppRoute, XsAppScope, XsAppScopeValue,
-    evaluate_route, evaluate_route_with_topology, parse_and_validate_xs_app,
+    AppRouterEvalResult, RouteMatchStep, XsAppDoc, XsAppLogout, XsAppRoute, XsAppScope,
+    XsAppScopeValue, evaluate_route, evaluate_route_with_topology, parse_and_validate_xs_app,
 };
 pub use cis_api::{
     CisHttpResponse, directory_to_cis_json, exec_curl_cli, handle_cis_request,
@@ -55,8 +55,8 @@ pub use topology::{
     AuditLogEntry, CfApp, CfOrg, CfRoute, CfServiceBinding, CfServiceInstance, CfServiceKey,
     CfSpace, CliTargetState, CloudConnectorMapping, CredStoreEntry, DestinationEntry, Directory,
     Entitlement, EventMeshTopic, GlobalAccount, KymaApiRule, KymaDeployment, KymaNamespace,
-    KymaService, KymaServiceBinding, PlatformTopology, Subaccount, default_topology,
-    deterministic_uuid, service_display_name,
+    KymaService, KymaServiceBinding, PlatformTopology, RoleCollectionRecord, Subaccount,
+    default_topology, deterministic_uuid, service_display_name,
 };
 
 use sap_playground_core::diagnostics::ConsoleBuffer;
@@ -1719,5 +1719,449 @@ spec:
                 );
             }
         }
+    }
+
+    #[test]
+    fn cf_hana_cloud_lifecycle_create_update_service_and_vcap() {
+        let files = vec![WorkspaceFile {
+            name: "hana-start.json".to_owned(),
+            lang: Some("json".to_owned()),
+            content: r#"{"data":{"serviceStopped":false}}"#.to_owned(),
+        }];
+        let mut session = PlatformCliSession::new(&files, &RuntimeContext::default());
+
+        let (ok_hc, hc_lines) =
+            session.exec("cf create-service hana-cloud hana my-hana-db");
+        assert!(ok_hc, "create hana-cloud failed: {hc_lines:?}");
+        let (ok_hdi, hdi_lines) =
+            session.exec("cf create-service hana hdi-shared MyHANAApp-db");
+        assert!(ok_hdi, "create hdi-shared failed: {hdi_lines:?}");
+
+        // Update HANA Cloud with allowAllIPs, instanceMapping, and serviceStopped=true
+        let (ok_upd, upd_lines) = session.exec(
+            r#"cf update-service my-hana-db -c '{"data":{"allowAllIPs":true,"whitelistIPs":["0.0.0.0/0"],"serviceStopped":true},"instanceMapping":{"org":"sap-dev-org","space":"dev"}}'"#,
+        );
+        assert!(ok_upd, "update-service failed: {upd_lines:?}");
+        assert!(upd_lines.iter().any(|l| l.text.contains("0.0.0.0/0")));
+        assert!(upd_lines.iter().any(|l| l.text.contains("sap-dev-org")));
+        assert!(upd_lines.iter().any(|l| l.text.contains("stopped")));
+
+        {
+            let inst = session
+                .topology
+                .active_space()
+                .unwrap()
+                .service_instances
+                .iter()
+                .find(|s| s.name == "my-hana-db")
+                .expect("my-hana-db must exist");
+            assert_eq!(inst.status, "stopped");
+            assert_eq!(inst.mapped_org.as_deref(), Some("sap-dev-org"));
+            assert_eq!(inst.mapped_space.as_deref(), Some("dev"));
+            assert_eq!(inst.parameters["data"]["whitelistIPs"][0], "0.0.0.0/0");
+        }
+
+        // Start instance via -c <file.json> and verify deep merge retains whitelistIPs & mapping
+        let (ok_start, start_lines) =
+            session.exec("cf update-service my-hana-db -c hana-start.json");
+        assert!(ok_start, "start via file failed: {start_lines:?}");
+        assert!(start_lines.iter().any(|l| l.text.contains("running")));
+
+        let (ok_info, info_lines) = session.exec("cf service my-hana-db");
+        assert!(ok_info, "cf service failed: {info_lines:?}");
+        let info_joined = info_lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(info_joined.contains("plan:"));
+        assert!(info_joined.contains("hana"));
+        assert!(info_joined.contains("running"));
+        assert!(info_joined.contains("sap-dev-org / dev"));
+        assert!(info_joined.contains("0.0.0.0/0"));
+
+        // Verify VCAP_SERVICES includes rich hana-cloud and hana HDI credentials
+        let vcap = session.topology.generate_vcap_services(None);
+        let hc_arr = vcap["hana-cloud"].as_array().expect("hana-cloud VCAP array");
+        assert_eq!(hc_arr.len(), 1);
+        assert!(
+            hc_arr[0]["credentials"]["sqlEndpoint"]
+                .as_str()
+                .is_some_and(|s| s.ends_with(":443"))
+        );
+        assert!(hc_arr[0]["credentials"]["database_id"].is_string());
+
+        let hana_arr = vcap["hana"].as_array().expect("hana VCAP array");
+        let my_hdi = hana_arr
+            .iter()
+            .find(|e| e["name"] == "MyHANAApp-db")
+            .expect("MyHANAApp-db in VCAP_SERVICES");
+        assert_eq!(my_hdi["plan"], "hdi-shared");
+        assert_eq!(my_hdi["credentials"]["schema"], "SIM_MYHANAAPP_DB");
+
+        // Missing instance returns clear error
+        let (ok_missing, missing_lines) = session.exec("cf update-service does-not-exist -c '{}'");
+        assert!(!ok_missing);
+        assert!(missing_lines[0].text.contains("not found"));
+    }
+
+    #[test]
+    fn btp_security_role_collections_create_add_role_assign_user_and_list() {
+        let mut session = PlatformCliSession::new(&[], &RuntimeContext::default());
+
+        let (ok_c, c_lines) = session.exec(
+            r#"btp create security/role-collection MyHANAApp --description "MyHANAApp developer access""#,
+        );
+        assert!(ok_c, "create role-collection failed: {c_lines:?}");
+        assert!(c_lines[0].text.contains("MyHANAApp"));
+
+        let (ok_r, r_lines) =
+            session.exec("btp add security/role Admin --to-role-collection MyHANAApp");
+        assert!(ok_r, "add security/role failed: {r_lines:?}");
+
+        let (ok_a, a_lines) = session.exec(
+            "btp assign security/role-collection MyHANAApp --to-user dev@example.com --of-idp sap.default",
+        );
+        assert!(ok_a, "assign role-collection failed: {a_lines:?}");
+        assert!(a_lines[0].text.contains("dev@example.com"));
+
+        // Verify topology state
+        let sub = session.topology.active_subaccount().unwrap();
+        let rc = sub
+            .role_collections
+            .iter()
+            .find(|r| r.name == "MyHANAApp")
+            .expect("MyHANAApp role collection must exist in topology");
+        assert_eq!(rc.description, "MyHANAApp developer access");
+        assert!(rc.roles.contains(&"Admin".to_owned()));
+        assert!(rc.users.contains(&"dev@example.com".to_owned()));
+
+        // Verify table + JSON list output and branding rule
+        let (ok_l, l_lines) = session.exec("btp list security/role-collection");
+        assert!(ok_l);
+        assert!(
+            l_lines
+                .iter()
+                .any(|l| l.text.contains("MyHANAApp") && l.text.contains("dev@example.com"))
+        );
+        for l in &l_lines {
+            assert!(!l.text.contains("BTP"), "forbidden BTP in: {}", l.text);
+        }
+
+        let (ok_lj, lj_lines) = session.exec(
+            "btp --format json list security/role-collection | jq -r '.roleCollections[] | select(.name == \"MyHANAApp\") | .users[0]'",
+        );
+        assert!(ok_lj, "json list failed: {lj_lines:?}");
+        assert_eq!(lj_lines[0].text, "dev@example.com");
+
+        let (ok_u, u_lines) = session.exec("btp list security/user");
+        assert!(ok_u);
+        assert!(
+            u_lines
+                .iter()
+                .any(|l| l.text.contains("dev@example.com") && l.text.contains("MyHANAApp"))
+        );
+    }
+
+    #[test]
+    fn developer_workflow_cds_npm_git_commands() {
+        let srv_cds = WorkspaceFile {
+            name: "srv/interaction_srv.cds".to_owned(),
+            lang: Some("cds".to_owned()),
+            content: r#"
+using app.interactions from '../db/interactions';
+
+service CatalogService @(path: '/odata/v4/catalog') @(requires: ['authenticated-user', 'Admin']) {
+  @(restrict: [
+    { grant: 'READ', to: ['Viewer', 'any'] },
+    { grant: ['READ', 'WRITE'], to: 'Admin' }
+  ])
+  entity Interactions_Header as projection on interactions.Headers;
+  entity Interactions_Items  as projection on interactions.Items;
+}
+"#
+            .to_owned(),
+        };
+        let mut session = PlatformCliSession::new(&[srv_cds], &RuntimeContext::default());
+
+        // cds --version
+        let (ok_ver, ver_lines) = session.exec("cds --version");
+        assert!(ok_ver);
+        assert!(ver_lines.iter().any(|l| l.text.contains("@sap/cds: 10.")));
+        assert!(ver_lines.iter().any(|l| l.text.contains("@sap/cds-dk: 10.")));
+        assert!(ver_lines.iter().any(|l| l.text.contains("Node.js: 22.")));
+
+        // cds init
+        let (ok_init, init_lines) =
+            session.exec("cds init MyHANAApp --add hana,xsuaa,mta,approuter");
+        assert!(ok_init, "cds init failed: {init_lines:?}");
+        assert!(init_lines.iter().any(|l| l.text.contains("db/")));
+        assert!(init_lines.iter().any(|l| l.text.contains("srv/")));
+        assert!(init_lines.iter().any(|l| l.text.contains("router/")));
+        assert!(init_lines.iter().any(|l| l.text.contains("mta.yaml")));
+        assert!(init_lines.iter().any(|l| l.text.contains("package.json")));
+        assert!(session.files.iter().any(|f| f.name == "package.json"));
+
+        // cds build --production
+        let (ok_build, build_lines) = session.exec("cds build --production");
+        assert!(ok_build, "cds build failed: {build_lines:?}");
+        assert!(
+            build_lines
+                .iter()
+                .any(|l| l.text.contains("gen/db/src/gen/") && l.text.contains(".hdbtable"))
+        );
+        assert!(
+            build_lines
+                .iter()
+                .any(|l| l.text.contains("gen/db/src/gen/") && l.text.contains(".hdbview"))
+        );
+
+        // cds compile srv/ --to xsuaa > xs-security.json
+        let (ok_comp, comp_lines) =
+            session.exec("cds compile srv/ --to xsuaa > xs-security.json");
+        assert!(ok_comp, "cds compile --to xsuaa failed: {comp_lines:?}");
+        let xs_file = session
+            .files
+            .iter()
+            .find(|f| f.name == "xs-security.json")
+            .expect("xs-security.json written to VFS");
+        let xs_json: serde_json::Value =
+            serde_json::from_str(&xs_file.content).expect("valid xs-security.json");
+        let scope_names: Vec<&str> = xs_json["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        assert!(scope_names.contains(&"$XSAPPNAME.Admin"));
+        assert!(scope_names.contains(&"$XSAPPNAME.Viewer"));
+        assert!(!scope_names.iter().any(|s| s.contains("authenticated-user")));
+        assert!(!scope_names.iter().any(|s| s.contains(".any")));
+
+        // cds bind -2 + --exec
+        let (ok_b1, b1_lines) = session.exec("cds bind -2 MyHANAApp-dev:SharedDevKey");
+        assert!(ok_b1, "cds bind failed: {b1_lines:?}");
+        let (ok_b2, _) = session.exec("cds bind -2 MyHANAApp-auth:default");
+        assert!(ok_b2);
+        let cdsrc = session
+            .files
+            .iter()
+            .find(|f| f.name == ".cdsrc-private.json")
+            .expect(".cdsrc-private.json written to VFS");
+        assert!(cdsrc.content.contains("MyHANAApp-dev"));
+        assert!(cdsrc.content.contains("SharedDevKey"));
+        assert!(cdsrc.content.contains("MyHANAApp-auth"));
+
+        let (ok_exec, exec_lines) =
+            session.exec("cds bind --exec -- npm start --prefix app/router");
+        assert!(ok_exec, "cds bind --exec failed: {exec_lines:?}");
+        assert!(exec_lines.iter().any(|l| l.text.contains("5000")));
+        assert!(exec_lines.iter().any(|l| l.text.contains("VCAP_SERVICES")));
+
+        // cds watch --profile hybrid
+        let (ok_w, w_lines) = session.exec("cds watch --profile hybrid");
+        assert!(ok_w);
+        assert!(w_lines.iter().any(|l| l.text.contains("/odata/v4/catalog")));
+        assert!(w_lines.iter().any(|l| l.text.contains("$metadata")));
+        assert!(w_lines.iter().any(|l| l.text.contains("Interactions_Header")));
+        assert!(w_lines.iter().any(|l| l.text.contains("hana-cloud")));
+
+        // npm install (including Clean-Core --save diagnostic) & npm start
+        let (ok_ng, ng_lines) = session.exec("npm install -g hana-cli");
+        assert!(ok_ng);
+        assert!(ng_lines.iter().any(|l| l.text.contains("hana-cli")));
+
+        let (ok_ns, ns_lines) = session.exec("npm install @sap/cds-common-content --save");
+        assert!(ok_ns);
+        assert!(ns_lines.iter().any(|l| l.text.contains("npm 5")));
+        assert!(
+            session
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "NPM_DEPRECATED_SAVE" && d.quick_fix.is_some())
+        );
+
+        let (ok_start, start_lines) = session.exec("npm start");
+        assert!(ok_start);
+        assert!(start_lines.iter().any(|l| l.text.contains("4004")));
+
+        // git init / add / commit / status / log
+        let (ok_gi, _) = session.exec("git init");
+        assert!(ok_gi);
+        let (ok_ga, _) = session.exec("git add .");
+        assert!(ok_ga);
+        let (ok_gc, gc_lines) = session.exec(r#"git commit -m "Initial CAP HANA commit""#);
+        assert!(ok_gc, "git commit failed: {gc_lines:?}");
+        assert!(
+            gc_lines
+                .iter()
+                .any(|l| l.text.contains("Initial CAP HANA commit"))
+        );
+        let (ok_gs, gs_lines) = session.exec("git status");
+        assert!(ok_gs);
+        assert!(
+            gs_lines
+                .iter()
+                .any(|l| l.text.contains("nothing to commit, working tree clean"))
+        );
+        let (ok_gl, gl_lines) = session.exec("git log --oneline");
+        assert!(ok_gl);
+        assert!(
+            gl_lines
+                .iter()
+                .any(|l| l.text.contains("Initial CAP HANA commit"))
+        );
+
+        // Branding check across new help outputs
+        for help_cmd in ["cds --help", "npm --help", "git --help", "help"] {
+            let (ok, lines) = session.exec(help_cmd);
+            assert!(ok);
+            for l in &lines {
+                assert!(!l.text.contains("BTP"), "forbidden BTP in {help_cmd}: {}", l.text);
+            }
+        }
+    }
+
+    #[test]
+    fn hana_cli_inspect_view_calcview_and_workspace_csv_query_simple() {
+        let files = vec![
+            WorkspaceFile {
+                name: "db/src/V_INTERACTION.hdbcalculationview".to_owned(),
+                lang: Some("xml".to_owned()),
+                content: r#"<?xml version="1.0" encoding="UTF-8"?>
+<Calculation:scenario id="V_INTERACTION">
+  <logicalModel id="Join_1">
+    <attributes>
+      <attribute id="PARTNER" key="true"/>
+      <attribute id="COUNTRY_CODE"/>
+      <attribute id="TEXT"/>
+      <attribute id="DATE"/>
+      <attribute id="CURRENCY_CODE"/>
+    </attributes>
+    <baseMeasures>
+      <measure id="PRICE"/>
+    </baseMeasures>
+  </logicalModel>
+</Calculation:scenario>"#
+                    .to_owned(),
+            },
+            WorkspaceFile {
+                name: "db/data/app.interactions-Items.csv".to_owned(),
+                lang: Some("csv".to_owned()),
+                content: "ID;INTERACTION_ID;TEXT;PRICE;CURRENCY_CODE\n1;100;Very happy with SAP HANA Cloud;49.50;EUR\n2;100;Needs follow-up call;12.00;EUR\n3;101;Super HAPPY customer;99.00;USD\n"
+                    .to_owned(),
+            },
+            WorkspaceFile {
+                name: "db/src/get_interaction_stats.hdbprocedure".to_owned(),
+                lang: Some("sql".to_owned()),
+                content: "PROCEDURE \"GET_INTERACTION_STATS\" () LANGUAGE SQLSCRIPT AS BEGIN SELECT 1 FROM DUMMY; END;"
+                    .to_owned(),
+            },
+        ];
+
+        let mut session = PlatformCliSession::new(&files, &RuntimeContext::default());
+
+        // 1. inspectView -v V_INTERACTION -o cds from workspace .hdbcalculationview
+        let (ok_iv, iv_lines) = session.exec("hana-cli inspectView -v V_INTERACTION -o cds");
+        assert!(ok_iv, "inspectView failed: {iv_lines:?}");
+        let cds_out = iv_lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(cds_out.contains("@cds.persistence.exists"));
+        assert!(cds_out.contains("@cds.persistence.calcview"));
+        assert!(cds_out.contains("entity V_INTERACTION {"));
+        assert!(cds_out.contains("key PARTNER"));
+        assert!(cds_out.contains("String(10)"));
+        assert!(cds_out.contains("COUNTRY_CODE"));
+        assert!(cds_out.contains("String(3)"));
+        assert!(cds_out.contains("TEXT"));
+        assert!(cds_out.contains("String(1024)"));
+        assert!(cds_out.contains("DATE"));
+        assert!(cds_out.contains("Timestamp"));
+        assert!(cds_out.contains("PRICE"));
+        assert!(cds_out.contains("Decimal(10, 2)"));
+        assert!(cds_out.contains("CURRENCY_CODE"));
+
+        // 2. inspectView fallback when no .hdbcalculationview in VFS
+        let mut empty_session = PlatformCliSession::new(&[], &RuntimeContext::default());
+        let (ok_fb, fb_lines) = empty_session.exec("hana-cli inspectView -v V_INTERACTION -o cds");
+        assert!(ok_fb, "inspectView fallback failed: {fb_lines:?}");
+        assert!(fb_lines.iter().any(|l| l.text.contains("entity V_INTERACTION {")));
+
+        // 3. tables, views, procedures see workspace artifacts
+        let (ok_t, t_lines) = session.exec("hana-cli tables");
+        assert!(ok_t);
+        assert!(t_lines.iter().any(|l| l.text.contains("APP_INTERACTIONS_ITEMS")));
+
+        let (ok_v, v_lines) = session.exec("hana-cli views");
+        assert!(ok_v);
+        assert!(v_lines.iter().any(|l| l.text.contains("V_INTERACTION")));
+
+        let (ok_p, p_lines) = session.exec("hana-cli procedures");
+        assert!(ok_p);
+        assert!(p_lines.iter().any(|l| l.text.contains("GET_INTERACTION_STATS")));
+
+        // 4. querySimple against workspace CSV table with LIKE '%happy%'
+        let (ok_q, q_lines) = session.exec(
+            r#"hana-cli querySimple 'SELECT "TEXT", "PRICE" FROM "APP_INTERACTIONS_ITEMS" WHERE "TEXT" LIKE '\''%happy%'\'' ORDER BY "PRICE" DESC' --format json"#,
+        );
+        assert!(ok_q, "querySimple LIKE failed: {q_lines:?}");
+        let rows: serde_json::Value = serde_json::from_str(
+            &q_lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("JSON rows from querySimple");
+        let arr = rows.as_array().expect("array");
+        assert_eq!(arr.len(), 2, "should match both case-insensitive happy rows: {arr:?}");
+        assert_eq!(arr[0]["TEXT"], "Super HAPPY customer");
+        assert_eq!(arr[1]["TEXT"], "Very happy with SAP HANA Cloud");
+    }
+
+    #[test]
+    fn approuter_logout_and_userapi_route_evaluation() {
+        let topology = default_topology();
+        let xs_app_json = r#"{
+            "welcomeFile": "/index.html",
+            "authenticationMethod": "route",
+            "logout": {
+                "logoutEndpoint": "/app-logout",
+                "logoutPage": "/logout-complete.html"
+            },
+            "routes": [
+                {
+                    "source": "^/user-api(.*)",
+                    "target": "$1",
+                    "service": "sap-approuter-userapi"
+                }
+            ]
+        }"#;
+        let (doc, diags) =
+            parse_and_validate_xs_app("xs-app.json", xs_app_json, &topology.destinations);
+        assert!(diags.is_empty(), "expected clean xs-app.json: {diags:?}");
+        let doc = doc.unwrap();
+
+        let anon = mint_simulated_jwt(None, "anonymous", None, &[], &[]);
+        let admin = mint_simulated_jwt(None, "admin", Some("admin@sap.example"), &[], &[]);
+
+        // Logout endpoint returns 302 redirect to logoutPage
+        let logout_res = evaluate_route(&doc, "GET", "/app-logout", Some(&admin), &topology.destinations);
+        assert_eq!(logout_res.status, 302);
+        assert_eq!(logout_res.rewritten_target.as_deref(), Some("/logout-complete.html"));
+        assert_eq!(logout_res.target_type.as_deref(), Some("logout"));
+
+        // sap-approuter-userapi defaults to xsuaa -> 401 for anonymous, 200 for authenticated
+        let ua_anon = evaluate_route(&doc, "GET", "/user-api/attributes", Some(&anon), &topology.destinations);
+        assert_eq!(ua_anon.status, 401);
+        assert_eq!(ua_anon.service.as_deref(), Some("sap-approuter-userapi"));
+
+        let ua_admin = evaluate_route(&doc, "GET", "/user-api/attributes", Some(&admin), &topology.destinations);
+        assert_eq!(ua_admin.status, 200);
+        assert_eq!(ua_admin.service.as_deref(), Some("sap-approuter-userapi"));
+        assert_eq!(ua_admin.rewritten_target.as_deref(), Some("/attributes"));
     }
 }

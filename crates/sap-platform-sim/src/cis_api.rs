@@ -288,6 +288,7 @@ pub fn handle_cis_request(
                     entitlements: Vec::new(),
                     cf_org: Some(cf_org),
                     kyma_namespaces: Vec::new(),
+                    role_collections: Vec::new(),
                 };
                 let response_json = subaccount_to_cis_json(&created, &ga_guid, &actor);
                 topology.subaccounts.push(created);

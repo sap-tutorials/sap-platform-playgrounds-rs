@@ -11,8 +11,8 @@ use crate::kyma::exec_kubectl_cli;
 use crate::mta::{MtaDocument, MtaGraph, parse_and_analyze_mta, simulate_mta_deploy};
 use crate::topology::{
     AuditLogEntry, CfApp, CfOrg, CfRoute, CfServiceBinding, CfServiceInstance, CfServiceKey,
-    CfSpace, Directory, Entitlement, PlatformTopology, Subaccount, default_topology,
-    deterministic_uuid, service_display_name,
+    CfSpace, Directory, Entitlement, PlatformTopology, RoleCollectionRecord, Subaccount,
+    default_topology, deterministic_uuid, service_display_name,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use regex::RegexBuilder;
@@ -78,6 +78,28 @@ pub struct CliSessionResult {
     pub audit_log: Vec<AuditLogEntry>,
 }
 
+/// One simulated Git commit recorded during an interactive CLI session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimulatedGitCommit {
+    pub sha: String,
+    pub message: String,
+    pub author: String,
+    pub files: Vec<String>,
+}
+
+/// Lightweight in-memory Git repository state for simulated `git` CLI commands.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimulatedGitState {
+    pub initialized: bool,
+    pub branch: String,
+    #[serde(default)]
+    pub staged: Vec<String>,
+    #[serde(default)]
+    pub commits: Vec<SimulatedGitCommit>,
+}
+
 /// Stateful interactive terminal session holding one live [`PlatformTopology`],
 /// [`EventBroker`], virtual workspace files, and persisted shell variables.
 #[derive(Debug, Clone)]
@@ -87,6 +109,7 @@ pub struct PlatformCliSession {
     pub broker: EventBroker,
     pub files: Vec<WorkspaceFile>,
     pub vars: BTreeMap<String, String>,
+    pub git: SimulatedGitState,
     pub steps_executed: usize,
     pub mta_doc: Option<MtaDocument>,
     pub mta_graph: Option<MtaGraph>,
@@ -122,6 +145,7 @@ impl PlatformCliSession {
             broker: EventBroker::default(),
             files: files.to_vec(),
             vars: BTreeMap::new(),
+            git: SimulatedGitState::default(),
             steps_executed: 0,
             mta_doc,
             mta_graph,
@@ -170,6 +194,7 @@ impl PlatformCliSession {
                 let mut shell_ctx = ShellCtx {
                     files: &mut self.files,
                     vars: &mut self.vars,
+                    git: &mut self.git,
                     steps_executed: &mut self.steps_executed,
                     topology: &mut self.topology,
                     broker: &mut self.broker,
@@ -309,9 +334,9 @@ pub fn complete_command(
     topology: &PlatformTopology,
 ) -> Vec<String> {
     let top_level = [
-        "aem", "btp", "cat", "cf", "clear", "curl", "cut", "echo", "env", "export", "grep",
-        "hana-cli", "head", "help", "jq", "jwt", "kubectl", "ls", "mbt", "pwd", "sed", "tail",
-        "tr", "wc",
+        "aem", "btp", "cat", "cds", "cf", "clear", "curl", "cut", "echo", "env", "export", "git",
+        "grep", "hana-cli", "head", "help", "jq", "jwt", "kubectl", "ls", "mbt", "npm", "pwd",
+        "sed", "tail", "tr", "wc",
     ];
 
     // If completing after a pipe `|` or chain `&&`, complete the rightmost segment and re-attach prefix.
@@ -400,6 +425,30 @@ fn complete_single_segment(
         match cmd {
             "btp" => complete_btp_tokens(&prev_tokens, prev, topology),
             "cf" => complete_cf_tokens(&prev_tokens, prev, topology),
+            "cds" => vec![
+                "add".to_owned(),
+                "bind".to_owned(),
+                "build".to_owned(),
+                "compile".to_owned(),
+                "init".to_owned(),
+                "version".to_owned(),
+                "watch".to_owned(),
+            ],
+            "npm" => vec![
+                "add".to_owned(),
+                "ci".to_owned(),
+                "install".to_owned(),
+                "run".to_owned(),
+                "start".to_owned(),
+            ],
+            "git" => vec![
+                "add".to_owned(),
+                "branch".to_owned(),
+                "commit".to_owned(),
+                "init".to_owned(),
+                "log".to_owned(),
+                "status".to_owned(),
+            ],
             "mbt" => vec!["build".to_owned()],
             "kubectl" => complete_kubectl_tokens(&prev_tokens, prev, files, topology),
             "hana-cli" => complete_hana_tokens(&prev_tokens),
@@ -462,6 +511,7 @@ fn complete_btp_tokens(
     match non_flag_sub.as_slice() {
         [] => vec![
             "--format".to_owned(),
+            "add".to_owned(),
             "assign".to_owned(),
             "create".to_owned(),
             "delete".to_owned(),
@@ -495,6 +545,7 @@ fn complete_btp_tokens(
         ["create"] => vec![
             "accounts/directory".to_owned(),
             "accounts/subaccount".to_owned(),
+            "security/role-collection".to_owned(),
             "services/instance".to_owned(),
         ],
         ["delete"] => vec![
@@ -502,7 +553,12 @@ fn complete_btp_tokens(
             "accounts/subaccount".to_owned(),
         ],
         ["enable"] => vec!["autocomplete".to_owned()],
-        ["assign"] => vec!["accounts/entitlement".to_owned()],
+        ["assign"] => vec![
+            "accounts/entitlement".to_owned(),
+            "security/role".to_owned(),
+            "security/role-collection".to_owned(),
+        ],
+        ["add"] => vec!["security/role".to_owned()],
         ["target"] => vec!["--global-account".to_owned(), "--subaccount".to_owned()],
         ["login"] => vec!["--user".to_owned(), "--subdomain".to_owned()],
         _ => vec![
@@ -534,11 +590,13 @@ fn complete_cf_tokens(
             "push".to_owned(),
             "restart".to_owned(),
             "routes".to_owned(),
+            "service".to_owned(),
             "service-key".to_owned(),
             "service-keys".to_owned(),
             "services".to_owned(),
             "target".to_owned(),
             "unbind-service".to_owned(),
+            "update-service".to_owned(),
         ];
     }
     let sub = prev_tokens[1].as_str();
@@ -562,8 +620,10 @@ fn complete_cf_tokens(
 
     match sub {
         "env" | "logs" | "restart" | "push" => app_names(),
-        "delete-service" | "ds" | "create-service-key" | "csk" | "service-key" | "sk"
-        | "service-keys" | "sks" | "delete-service-key" | "dsk" => svc_names(),
+        "service" | "update-service" | "delete-service" | "ds" | "create-service-key" | "csk"
+        | "service-key" | "sk" | "service-keys" | "sks" | "delete-service-key" | "dsk" => {
+            svc_names()
+        }
         "bind-service" | "bs" | "unbind-service" | "us" => {
             if prev_tokens.len() == 2 {
                 app_names()
@@ -576,6 +636,7 @@ fn complete_cf_tokens(
             "destination".to_owned(),
             "event-mesh".to_owned(),
             "hana".to_owned(),
+            "hana-cloud".to_owned(),
             "objectstore".to_owned(),
             "postgresql-db".to_owned(),
             "xsuaa".to_owned(),
@@ -657,6 +718,8 @@ fn complete_hana_tokens(prev_tokens: &[String]) -> Vec<String> {
             "healthCheck".to_owned(),
             "import".to_owned(),
             "inspectTable".to_owned(),
+            "inspectView".to_owned(),
+            "procedures".to_owned(),
             "querySimple".to_owned(),
             "schemas".to_owned(),
             "status".to_owned(),
@@ -676,6 +739,14 @@ fn complete_hana_tokens(prev_tokens: &[String]) -> Vec<String> {
             "Books".to_owned(),
             "Orders".to_owned(),
             "SAP_DOCS_VECTORS".to_owned(),
+        ];
+    }
+    if prev_tokens[1].eq_ignore_ascii_case("inspectView") {
+        return vec![
+            "V_INTERACTION".to_owned(),
+            "ZI_FLIGHT_ANALYTICS".to_owned(),
+            "ZI_TRAVEL_SUMMARY".to_owned(),
+            "V_SEMANTIC_DOCS".to_owned(),
         ];
     }
     Vec::new()
@@ -1427,6 +1498,7 @@ fn write_vfs_file(
 struct ShellCtx<'a> {
     files: &'a mut Vec<WorkspaceFile>,
     vars: &'a mut BTreeMap<String, String>,
+    git: &'a mut SimulatedGitState,
     steps_executed: &'a mut usize,
     topology: &'a mut PlatformTopology,
     broker: &'a mut EventBroker,
@@ -1460,6 +1532,7 @@ pub fn execute_cli_commands(
     let mut broker = EventBroker::default();
     let mut vfs_files = files.to_vec();
     let mut vars = BTreeMap::new();
+    let mut git = SimulatedGitState::default();
     let mut steps_executed = 0usize;
 
     for raw_block in commands {
@@ -1479,6 +1552,7 @@ pub fn execute_cli_commands(
                 let mut shell_ctx = ShellCtx {
                     files: &mut vfs_files,
                     vars: &mut vars,
+                    git: &mut git,
                     steps_executed: &mut steps_executed,
                     topology,
                     broker: &mut broker,
@@ -1746,6 +1820,7 @@ fn execute_single_command(
                 full_cmd,
                 line_no,
                 &args[1..],
+                ctx.files,
                 ctx.topology,
                 ctx.mta_doc,
                 ctx.console,
@@ -1759,6 +1834,9 @@ fn execute_single_command(
                 cleared: false,
             }
         }
+        "cds" => exec_cds(full_cmd, &args[1..], ctx),
+        "npm" => exec_npm(full_cmd, line_no, &args[1..], ctx),
+        "git" => exec_git(&args[1..], ctx),
         "mbt" => {
             let res = exec_mbt(full_cmd, &args[1..], ctx.mta_doc, &mut sink);
             LineExecOutcome {
@@ -1952,13 +2030,16 @@ fn execute_single_command(
             output: vec![
                 "SAP Business AI Platform Interactive CLI Sandbox".to_owned(),
                 "Supported CLIs:".to_owned(),
-                "  btp       SAP Business AI Platform account & entitlement CLI (supports --format json)".to_owned(),
-                "  cf        Cloud Foundry runtime on SAP platform CLI (apps, services, service-key, push, deploy, env)".to_owned(),
+                "  btp       SAP Business AI Platform account, security & entitlement CLI (supports --format json)".to_owned(),
+                "  cf        Cloud Foundry runtime on SAP platform CLI (apps, services, service, update-service, service-key, push, deploy, env)".to_owned(),
+                "  cds       SAP Cloud Application Programming Model CLI (init, build, compile --to xsuaa, bind, watch, version)".to_owned(),
+                "  npm       Node.js package manager simulator (install, start, run)".to_owned(),
+                "  git       Git workflow simulator (init, status, add, commit, log)".to_owned(),
                 "  mbt       Multi-Target Application Build Tool (mbt build)".to_owned(),
                 "  curl      SAP Cloud Management service on SAP platform REST API emulator".to_owned(),
                 "  jq        Pure-Rust JSON filter evaluator (pipeable or file input: jq -r '...' file.json)".to_owned(),
                 "  kubectl   Kyma runtime on SAP platform CLI (get, apply -f, describe, logs, delete)".to_owned(),
-                "  hana-cli  SAP HANA Cloud CLI (connect, schemas, tables, views, inspectTable, querySimple, healthCheck)".to_owned(),
+                "  hana-cli  SAP HANA Cloud CLI (connect, schemas, tables, views, procedures, inspectTable, inspectView, querySimple, healthCheck)".to_owned(),
                 "  aem       SAP Integration Suite, advanced event mesh CLI (queues, subscribe, publish)".to_owned(),
                 "Shell builtins: ls, cat, env, export, echo, pwd, grep, sed, cut, head, tail, wc, jwt, tr, clear, help".to_owned(),
                 "Supports: | pipelines, && chaining, > / >> virtual file redirection, $VAR / ${VAR}, $(...) substitution".to_owned(),
@@ -1970,7 +2051,7 @@ fn execute_single_command(
         other => LineExecOutcome {
             exit_code: 1,
             output: vec![format!(
-                "Unknown command '{other}'. Supported CLIs in SAP Business AI Platform sandbox: btp, cf, mbt, curl, jq, kubectl, hana-cli, aem (run 'help' for details)."
+                "Unknown command '{other}'. Supported CLIs in SAP Business AI Platform sandbox: btp, cf, cds, npm, git, mbt, curl, jq, kubectl, hana-cli, aem (run 'help' for details)."
             )],
             is_json: false,
             is_success: false,
@@ -3116,6 +3197,9 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                 "  btp create accounts/directory --display-name <name> [--parent <id>]".to_owned(),
                 "  btp delete accounts/directory <id-or-guid> | accounts/subaccount <id-or-guid>".to_owned(),
                 "  btp assign accounts/entitlement --to-subaccount <id> --for-service <svc> --plan <plan> --amount <n>".to_owned(),
+                "  btp create security/role-collection <name> [--description \"...\"] [--subaccount <id>]".to_owned(),
+                "  btp assign security/role-collection <name> --to-user <email> [--of-idp <idp>] [--role <role>]".to_owned(),
+                "  btp add security/role <role> --to-role-collection <name> [--subaccount <id>]".to_owned(),
                 "  btp create services/instance --name <name> --offering-name <svc> --plan-name <plan>".to_owned(),
                 "  btp enable autocomplete".to_owned(),
             ],
@@ -3733,32 +3817,19 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                             false,
                         );
                     };
-                    let collections = vec![
-                        json!({
-                            "name": "Subaccount Administrator",
-                            "description": "Administrative access to SAP Business AI Platform subaccount",
-                            "isReadOnly": true,
-                            "roleReferences": ["Subaccount Administrator", "Destination Administrator"]
-                        }),
-                        json!({
-                            "name": "Subaccount Viewer",
-                            "description": "Read-only access to SAP Business AI Platform subaccount",
-                            "isReadOnly": true,
-                            "roleReferences": ["Subaccount Viewer"]
-                        }),
-                        json!({
-                            "name": "Business_Application_Studio_Developer",
-                            "description": "Developer access to SAP Business Application Studio",
-                            "isReadOnly": false,
-                            "roleReferences": ["Business_Application_Studio_Developer"]
-                        }),
-                        json!({
-                            "name": "BookshopAdministrator",
-                            "description": "Administrator role collection for Bookshop CAP service",
-                            "isReadOnly": false,
-                            "roleReferences": ["Bookshop Admin"]
-                        }),
-                    ];
+                    let collections: Vec<Value> = sub
+                        .role_collections
+                        .iter()
+                        .map(|rc| {
+                            json!({
+                                "name": rc.name,
+                                "description": rc.description,
+                                "isReadOnly": rc.is_read_only,
+                                "roleReferences": rc.roles,
+                                "users": rc.users
+                            })
+                        })
+                        .collect();
                     if want_json {
                         let doc = json!({
                             "subaccountGUID": sub.guid(),
@@ -3767,15 +3838,18 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                         return (0, json_lines(&doc), true);
                     }
                     let mut lines = vec![format!(
-                        "{:<38} {:<10} {}",
-                        "ROLE COLLECTION", "READ ONLY", "DESCRIPTION"
+                        "{:<38} {:<10} {:<24} {}",
+                        "ROLE COLLECTION", "READ ONLY", "USERS", "DESCRIPTION"
                     )];
-                    for c in &collections {
+                    for rc in &sub.role_collections {
+                        let users_col = if rc.users.is_empty() {
+                            "-".to_owned()
+                        } else {
+                            rc.users.join(", ")
+                        };
                         lines.push(format!(
-                            "{:<38} {:<10} {}",
-                            c["name"].as_str().unwrap_or(""),
-                            c["isReadOnly"].as_bool().unwrap_or(false),
-                            c["description"].as_str().unwrap_or("")
+                            "{:<38} {:<10} {:<24} {}",
+                            rc.name, rc.is_read_only, users_col, rc.description
                         ));
                     }
                     (0, lines, false)
@@ -3790,26 +3864,33 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                             false,
                         );
                     };
-                    let users = vec![
-                        json!({
-                            "userName": topology.target.user,
-                            "email": topology.target.user,
-                            "origin": "sap.default",
-                            "roleCollections": ["Subaccount Administrator", "Business_Application_Studio_Developer"]
-                        }),
-                        json!({
-                            "userName": "admin@sap.example",
-                            "email": "admin@sap.example",
-                            "origin": "sap.default",
-                            "roleCollections": ["Subaccount Administrator", "BookshopAdministrator"]
-                        }),
-                        json!({
-                            "userName": "viewer@sap.example",
-                            "email": "viewer@sap.example",
-                            "origin": "sap.default",
-                            "roleCollections": ["Subaccount Viewer"]
-                        }),
-                    ];
+                    let mut user_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                    for default_u in [
+                        topology.target.user.as_str(),
+                        "admin@sap.example",
+                        "viewer@sap.example",
+                    ] {
+                        user_map.entry(default_u.to_owned()).or_default();
+                    }
+                    for rc in &sub.role_collections {
+                        for u in &rc.users {
+                            let entry = user_map.entry(u.clone()).or_default();
+                            if !entry.contains(&rc.name) {
+                                entry.push(rc.name.clone());
+                            }
+                        }
+                    }
+                    let users: Vec<Value> = user_map
+                        .iter()
+                        .map(|(email, rcs)| {
+                            json!({
+                                "userName": email,
+                                "email": email,
+                                "origin": "sap.default",
+                                "roleCollections": rcs
+                            })
+                        })
+                        .collect();
                     if want_json {
                         let doc = json!({
                             "subaccountGUID": sub.guid(),
@@ -3821,15 +3902,11 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                         "{:<28} {:<14} {}",
                         "USER NAME", "ORIGIN", "ROLE COLLECTIONS"
                     )];
-                    for u in &users {
-                        let rcs: Vec<&str> = u["roleCollections"]
-                            .as_array()
-                            .map(|a| a.iter().filter_map(Value::as_str).collect())
-                            .unwrap_or_default();
+                    for (email, rcs) in &user_map {
                         lines.push(format!(
                             "{:<28} {:<14} {}",
-                            u["userName"].as_str().unwrap_or(""),
-                            u["origin"].as_str().unwrap_or(""),
+                            email,
+                            "sap.default",
                             rcs.join(", ")
                         ));
                     }
@@ -4181,6 +4258,7 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                         entitlements: Vec::new(),
                         cf_org: Some(cf_org),
                         kyma_namespaces: Vec::new(),
+                        role_collections: Vec::new(),
                     };
                     let cis_json = subaccount_to_cis_json(&created, &ga_guid, &actor);
                     topology.subaccounts.push(created);
@@ -4235,6 +4313,8 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                             bound_apps: Vec::new(),
                             parameters: json!({}),
                             tags: vec![offering.to_owned()],
+                            mapped_org: None,
+                            mapped_space: None,
                         });
                     }
                     topology.record_audit(
@@ -4258,6 +4338,86 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
                         0,
                         vec![format!(
                             "Created service instance '{name}' ({display}, plan: {plan})."
+                        )],
+                        false,
+                    )
+                }
+                "security/role-collection" | "security/role-collections" => {
+                    let target_sa = flag_value(&args[2..], &["--subaccount", "-sa"])
+                        .unwrap_or(&topology.target.subaccount_id)
+                        .to_owned();
+                    let description = flag_value(&args[2..], &["--description", "-d"])
+                        .unwrap_or("Custom role collection on SAP Business AI Platform")
+                        .to_owned();
+                    let pos = positional_args(
+                        &args[2..],
+                        &["--description", "-d", "--subaccount", "-sa", "--name"],
+                    );
+                    let name = flag_value(&args[2..], &["--name"])
+                        .or_else(|| pos.first().copied());
+                    let Some(name) = name else {
+                        return (
+                            1,
+                            vec![
+                                "Usage: btp create security/role-collection <name> [--description \"...\"] [--subaccount <id>]"
+                                    .to_owned(),
+                            ],
+                            false,
+                        );
+                    };
+                    let Some(sub) = resolve_subaccount_mut(topology, &target_sa) else {
+                        return (
+                            1,
+                            vec![format!("Subaccount '{target_sa}' not found.")],
+                            false,
+                        );
+                    };
+                    if sub
+                        .role_collections
+                        .iter()
+                        .any(|rc| rc.name.eq_ignore_ascii_case(name))
+                    {
+                        return (
+                            1,
+                            vec![format!(
+                                "Role collection '{name}' already exists in subaccount '{}'.",
+                                sub.id
+                            )],
+                            false,
+                        );
+                    }
+                    sub.role_collections.push(RoleCollectionRecord {
+                        name: name.to_owned(),
+                        description: description.clone(),
+                        is_read_only: false,
+                        roles: Vec::new(),
+                        users: Vec::new(),
+                    });
+                    let sub_id = sub.id.clone();
+                    let sub_guid = sub.guid();
+                    topology.record_audit(
+                        actor,
+                        "btp.create.role-collection",
+                        name,
+                        "SUCCESS",
+                        format!("Created security role collection '{name}' in subaccount '{sub_id}'"),
+                    );
+                    if want_json {
+                        let doc = json!({
+                            "subaccountGUID": sub_guid,
+                            "subaccountId": sub_id,
+                            "name": name,
+                            "description": description,
+                            "isReadOnly": false,
+                            "roleReferences": [],
+                            "users": []
+                        });
+                        return (0, json_lines(&doc), true);
+                    }
+                    (
+                        0,
+                        vec![format!(
+                            "Created role collection '{name}' in subaccount '{sub_id}' on SAP Business AI Platform."
                         )],
                         false,
                     )
@@ -4406,88 +4566,216 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
         }
         "assign" => {
             let resource = args.get(1).map(String::as_str).unwrap_or("");
-            if resource != "accounts/entitlement" {
-                return (
+            match resource {
+                "accounts/entitlement" => {
+                    let target_sa =
+                        flag_value(&args[2..], &["--to-subaccount", "--subaccount", "-sa"])
+                            .unwrap_or(&topology.target.subaccount_id)
+                            .to_owned();
+                    let Some(service) = flag_value(&args[2..], &["--for-service", "--service"])
+                    else {
+                        return (
+                            1,
+                            vec![
+                                "Missing required flag '--for-service' for 'btp assign accounts/entitlement'."
+                                    .to_owned(),
+                            ],
+                            false,
+                        );
+                    };
+                    let plan = flag_value(&args[2..], &["--plan"]).unwrap_or("standard");
+                    let amount: u32 = flag_value(&args[2..], &["--amount"])
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(1);
+                    let display = service_display_name(service);
+
+                    let Some(sub) = resolve_subaccount_mut(topology, &target_sa) else {
+                        return (
+                            1,
+                            vec![format!("Subaccount '{target_sa}' not found.")],
+                            false,
+                        );
+                    };
+
+                    if let Some(existing) = sub
+                        .entitlements
+                        .iter_mut()
+                        .find(|e| e.service_name == service && e.plan == plan)
+                    {
+                        existing.assigned = amount;
+                        existing.quota = existing.quota.max(amount);
+                    } else {
+                        sub.entitlements.push(Entitlement {
+                            service_name: service.to_owned(),
+                            service_display_name: display.clone(),
+                            plan: plan.to_owned(),
+                            quota: amount,
+                            assigned: amount,
+                            used: 0,
+                        });
+                    }
+                    let sub_guid = sub.guid();
+                    let resolved_id = sub.id.clone();
+
+                    topology.record_audit(
+                        actor,
+                        "btp.assign.entitlement",
+                        resolved_id.clone(),
+                        "SUCCESS",
+                        format!("Assigned {amount} unit(s) of {display} ({plan}) to {resolved_id}"),
+                    );
+                    if want_json {
+                        let doc = json!({
+                            "globalAccountGUID": ga_guid,
+                            "subaccountGUID": sub_guid,
+                            "subaccountId": resolved_id,
+                            "service": service,
+                            "displayName": display,
+                            "plan": plan,
+                            "assigned": amount
+                        });
+                        return (0, json_lines(&doc), true);
+                    }
+                    (
+                        0,
+                        vec![format!(
+                            "Assigned {amount} unit(s) of {display} (offering: {service}, plan: {plan}) to subaccount '{resolved_id}'."
+                        )],
+                        false,
+                    )
+                }
+                "security/role-collection" | "security/role-collections" => {
+                    let target_sa = flag_value(&args[2..], &["--subaccount", "-sa"])
+                        .unwrap_or(&topology.target.subaccount_id)
+                        .to_owned();
+                    let pos = positional_args(
+                        &args[2..],
+                        &[
+                            "--to-user",
+                            "--user",
+                            "--of-idp",
+                            "--idp",
+                            "--subaccount",
+                            "-sa",
+                            "--role",
+                            "--role-collection",
+                            "--name",
+                        ],
+                    );
+                    let rc_name = flag_value(&args[2..], &["--role-collection", "--name"])
+                        .or_else(|| pos.first().copied());
+                    let user_email = flag_value(&args[2..], &["--to-user", "--user"]);
+                    let role_to_add = flag_value(&args[2..], &["--role"]);
+                    let idp = flag_value(&args[2..], &["--of-idp", "--idp"]).unwrap_or("sap.default");
+
+                    let Some(rc_name) = rc_name else {
+                        return (
+                            1,
+                            vec![
+                                "Usage: btp assign security/role-collection <name> --to-user <email> [--of-idp <idp>] [--role <role>]"
+                                    .to_owned(),
+                            ],
+                            false,
+                        );
+                    };
+                    if user_email.is_none() && role_to_add.is_none() {
+                        return (
+                            1,
+                            vec![
+                                "Missing '--to-user <email>' or '--role <role>' for 'btp assign security/role-collection'."
+                                    .to_owned(),
+                            ],
+                            false,
+                        );
+                    }
+                    let Some(sub) = resolve_subaccount_mut(topology, &target_sa) else {
+                        return (
+                            1,
+                            vec![format!("Subaccount '{target_sa}' not found.")],
+                            false,
+                        );
+                    };
+                    let sub_id = sub.id.clone();
+                    let sub_guid = sub.guid();
+                    let Some(rc) = sub
+                        .role_collections
+                        .iter_mut()
+                        .find(|r| r.name.eq_ignore_ascii_case(rc_name))
+                    else {
+                        return (
+                            1,
+                            vec![format!(
+                                "Role collection '{rc_name}' not found in subaccount '{sub_id}'. Run 'btp create security/role-collection {rc_name}' first."
+                            )],
+                            false,
+                        );
+                    };
+                    let canonical_rc = rc.name.clone();
+                    let mut messages = Vec::new();
+                    if let Some(role) = role_to_add {
+                        if !rc.roles.iter().any(|r| r.eq_ignore_ascii_case(role)) {
+                            rc.roles.push(role.to_owned());
+                        }
+                        messages.push(format!(
+                            "Assigned role '{role}' to role collection '{canonical_rc}' in subaccount '{sub_id}'."
+                        ));
+                    }
+                    if let Some(email) = user_email {
+                        if !rc.users.iter().any(|u| u.eq_ignore_ascii_case(email)) {
+                            rc.users.push(email.to_owned());
+                        }
+                        messages.push(format!(
+                            "Assigned role collection '{canonical_rc}' to user '{email}' (IdP: {idp}) in subaccount '{sub_id}'."
+                        ));
+                    }
+                    let roles_snap = rc.roles.clone();
+                    let users_snap = rc.users.clone();
+                    topology.record_audit(
+                        actor,
+                        "btp.assign.role-collection",
+                        canonical_rc.clone(),
+                        "SUCCESS",
+                        messages.join(" "),
+                    );
+                    if want_json {
+                        let doc = json!({
+                            "subaccountGUID": sub_guid,
+                            "subaccountId": sub_id,
+                            "roleCollection": canonical_rc,
+                            "idp": idp,
+                            "roles": roles_snap,
+                            "users": users_snap
+                        });
+                        return (0, json_lines(&doc), true);
+                    }
+                    (0, messages, false)
+                }
+                "security/role" | "security/roles" => {
+                    exec_btp_add_role(&args[2..], topology, &actor, want_json)
+                }
+                other => (
                     1,
                     vec![format!(
-                        "Unsupported 'btp assign' target '{resource}'. Try 'btp assign accounts/entitlement'."
+                        "Unsupported 'btp assign' target '{other}'. Supported: accounts/entitlement, security/role-collection, security/role."
                     )],
                     false,
-                );
+                ),
             }
-            let target_sa = flag_value(&args[2..], &["--to-subaccount", "--subaccount", "-sa"])
-                .unwrap_or(&topology.target.subaccount_id)
-                .to_owned();
-            let Some(service) = flag_value(&args[2..], &["--for-service", "--service"]) else {
-                return (
+        }
+        "add" => {
+            let resource = args.get(1).map(String::as_str).unwrap_or("");
+            match resource {
+                "security/role" | "security/roles" => {
+                    exec_btp_add_role(&args[2..], topology, &actor, want_json)
+                }
+                other => (
                     1,
-                    vec![
-                        "Missing required flag '--for-service' for 'btp assign accounts/entitlement'."
-                            .to_owned(),
-                    ],
+                    vec![format!(
+                        "Unsupported 'btp add' target '{other}'. Try 'btp add security/role <role> --to-role-collection <name>'."
+                    )],
                     false,
-                );
-            };
-            let plan = flag_value(&args[2..], &["--plan"]).unwrap_or("standard");
-            let amount: u32 = flag_value(&args[2..], &["--amount"])
-                .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(1);
-            let display = service_display_name(service);
-
-            let Some(sub) = resolve_subaccount_mut(topology, &target_sa) else {
-                return (
-                    1,
-                    vec![format!("Subaccount '{target_sa}' not found.")],
-                    false,
-                );
-            };
-
-            if let Some(existing) = sub
-                .entitlements
-                .iter_mut()
-                .find(|e| e.service_name == service && e.plan == plan)
-            {
-                existing.assigned = amount;
-                existing.quota = existing.quota.max(amount);
-            } else {
-                sub.entitlements.push(Entitlement {
-                    service_name: service.to_owned(),
-                    service_display_name: display.clone(),
-                    plan: plan.to_owned(),
-                    quota: amount,
-                    assigned: amount,
-                    used: 0,
-                });
+                ),
             }
-            let sub_guid = sub.guid();
-            let resolved_id = sub.id.clone();
-
-            topology.record_audit(
-                actor,
-                "btp.assign.entitlement",
-                resolved_id.clone(),
-                "SUCCESS",
-                format!("Assigned {amount} unit(s) of {display} ({plan}) to {resolved_id}"),
-            );
-            if want_json {
-                let doc = json!({
-                    "globalAccountGUID": ga_guid,
-                    "subaccountGUID": sub_guid,
-                    "subaccountId": resolved_id,
-                    "service": service,
-                    "displayName": display,
-                    "plan": plan,
-                    "assigned": amount
-                });
-                return (0, json_lines(&doc), true);
-            }
-            (
-                0,
-                vec![format!(
-                    "Assigned {amount} unit(s) of {display} (offering: {service}, plan: {plan}) to subaccount '{resolved_id}'."
-                )],
-                false,
-            )
         }
         other => (
             1,
@@ -4499,10 +4787,99 @@ fn exec_btp(raw_args: &[String], topology: &mut PlatformTopology) -> (i32, Vec<S
     }
 }
 
+fn exec_btp_add_role(
+    args: &[String],
+    topology: &mut PlatformTopology,
+    actor: &str,
+    want_json: bool,
+) -> (i32, Vec<String>, bool) {
+    let target_sa = flag_value(args, &["--subaccount", "-sa"])
+        .unwrap_or(&topology.target.subaccount_id)
+        .to_owned();
+    let pos = positional_args(
+        args,
+        &[
+            "--to-role-collection",
+            "--role-collection",
+            "--role",
+            "--role-template",
+            "--app-id",
+            "--subaccount",
+            "-sa",
+        ],
+    );
+    let role_name = flag_value(args, &["--role"]).or_else(|| pos.first().copied());
+    let rc_name = flag_value(args, &["--to-role-collection", "--role-collection"])
+        .or_else(|| pos.get(1).copied());
+    let (Some(role_name), Some(rc_name)) = (role_name, rc_name) else {
+        return (
+            1,
+            vec![
+                "Usage: btp add security/role <role> --to-role-collection <name> [--subaccount <id>]"
+                    .to_owned(),
+            ],
+            false,
+        );
+    };
+    let Some(sub) = resolve_subaccount_mut(topology, &target_sa) else {
+        return (
+            1,
+            vec![format!("Subaccount '{target_sa}' not found.")],
+            false,
+        );
+    };
+    let sub_id = sub.id.clone();
+    let sub_guid = sub.guid();
+    let Some(rc) = sub
+        .role_collections
+        .iter_mut()
+        .find(|r| r.name.eq_ignore_ascii_case(rc_name))
+    else {
+        return (
+            1,
+            vec![format!(
+                "Role collection '{rc_name}' not found in subaccount '{sub_id}'. Run 'btp create security/role-collection {rc_name}' first."
+            )],
+            false,
+        );
+    };
+    let canonical_rc = rc.name.clone();
+    if !rc.roles.iter().any(|r| r.eq_ignore_ascii_case(role_name)) {
+        rc.roles.push(role_name.to_owned());
+    }
+    let roles_snap = rc.roles.clone();
+    topology.record_audit(
+        actor,
+        "btp.add.role",
+        format!("{canonical_rc}/{role_name}"),
+        "SUCCESS",
+        format!("Added role '{role_name}' to role collection '{canonical_rc}'"),
+    );
+    if want_json {
+        let doc = json!({
+            "subaccountGUID": sub_guid,
+            "subaccountId": sub_id,
+            "roleCollection": canonical_rc,
+            "addedRole": role_name,
+            "roles": roles_snap
+        });
+        return (0, json_lines(&doc), true);
+    }
+    (
+        0,
+        vec![format!(
+            "Assigned role '{role_name}' to role collection '{canonical_rc}' in subaccount '{sub_id}'."
+        )],
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn exec_cf(
     full_cmd: &str,
     line_no: usize,
     args: &[String],
+    files: &[WorkspaceFile],
     topology: &mut PlatformTopology,
     mta_doc: Option<&MtaDocument>,
     console: &mut ConsoleBuffer,
@@ -4544,6 +4921,7 @@ fn exec_cf(
         full_cmd,
         line_no,
         args,
+        files,
         topology,
         mta_doc,
         console,
@@ -4552,10 +4930,177 @@ fn exec_cf(
     (res, false)
 }
 
+fn parse_cf_config_param(raw: &str, files: &[WorkspaceFile]) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return serde_json::from_str(trimmed)
+            .map_err(|e| format!("Invalid JSON passed to '-c': {e}"));
+    }
+    if let Some(ws) = find_ws_file(files, trimmed) {
+        return serde_json::from_str(&ws.content)
+            .map_err(|e| format!("Invalid JSON in file '{}': {e}", ws.name));
+    }
+    serde_json::from_str(trimmed)
+        .map_err(|_| format!("Invalid '-c' parameter '{trimmed}': expected inline JSON object or existing workspace JSON file."))
+}
+
+fn merge_json_values(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(t_map), Value::Object(p_map)) => {
+            for (k, v) in p_map {
+                if let Some(existing) = t_map.get_mut(k) {
+                    merge_json_values(existing, v);
+                } else {
+                    t_map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        (t, p) => {
+            *t = p.clone();
+        }
+    }
+}
+
+fn apply_service_instance_config(
+    inst: &mut CfServiceInstance,
+    params: &Value,
+    default_org: &str,
+    default_space: &str,
+) {
+    merge_json_values(&mut inst.parameters, params);
+
+    // 1. Handle data.allowAllIPs / allowAllIPs -> ensure data.whitelistIPs reflects 0.0.0.0/0
+    let allow_all = params
+        .pointer("/data/allowAllIPs")
+        .or_else(|| params.get("allowAllIPs"))
+        .and_then(Value::as_bool);
+    if allow_all == Some(true)
+        && let Some(obj) = inst.parameters.as_object_mut()
+    {
+        let data = obj
+            .entry("data".to_owned())
+            .or_insert_with(|| json!({}));
+        if let Some(d_obj) = data.as_object_mut() {
+            d_obj
+                .entry("whitelistIPs".to_owned())
+                .or_insert_with(|| json!(["0.0.0.0/0"]));
+        }
+    }
+
+    // 2. Handle data.serviceStopped / serviceStopped -> update status to stopped / running
+    let stopped = params
+        .pointer("/data/serviceStopped")
+        .or_else(|| params.get("serviceStopped"))
+        .and_then(Value::as_bool);
+    if let Some(is_stopped) = stopped {
+        inst.status = if is_stopped {
+            "stopped".to_owned()
+        } else {
+            "running".to_owned()
+        };
+    }
+
+    // 3. Handle instanceMapping / mappedOrg / mappedSpace (top-level or under data)
+    let mapping_val = params
+        .get("instanceMapping")
+        .or_else(|| params.pointer("/data/instanceMapping"));
+    if let Some(mv) = mapping_val {
+        match mv {
+            Value::Bool(true) => {
+                inst.mapped_org = Some(default_org.to_owned());
+                inst.mapped_space = Some(default_space.to_owned());
+            }
+            Value::Bool(false) => {
+                inst.mapped_org = None;
+                inst.mapped_space = None;
+            }
+            Value::String(s) => {
+                let s_trim = s.trim();
+                if let Some((o, sp)) = s_trim.split_once('/') {
+                    inst.mapped_org = Some(o.trim().to_owned());
+                    inst.mapped_space = Some(sp.trim().to_owned());
+                } else if !s_trim.is_empty() {
+                    inst.mapped_org = Some(s_trim.to_owned());
+                    inst.mapped_space = Some(default_space.to_owned());
+                }
+            }
+            Value::Object(map) => {
+                let org = map
+                    .get("org")
+                    .or_else(|| map.get("organization"))
+                    .or_else(|| map.get("orgName"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(default_org);
+                let space = map
+                    .get("space")
+                    .or_else(|| map.get("spaceName"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(default_space);
+                inst.mapped_org = Some(org.to_owned());
+                inst.mapped_space = Some(space.to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(org) = params
+        .get("mappedOrg")
+        .or_else(|| params.pointer("/data/mappedOrg"))
+        .and_then(Value::as_str)
+    {
+        inst.mapped_org = Some(org.to_owned());
+        if inst.mapped_space.is_none() {
+            inst.mapped_space = Some(default_space.to_owned());
+        }
+    }
+    if let Some(sp) = params
+        .get("mappedSpace")
+        .or_else(|| params.pointer("/data/mappedSpace"))
+        .and_then(Value::as_str)
+    {
+        inst.mapped_space = Some(sp.to_owned());
+        if inst.mapped_org.is_none() {
+            inst.mapped_org = Some(default_org.to_owned());
+        }
+    }
+}
+
+fn format_ip_allowlist(params: &Value) -> Option<String> {
+    let allow_all = params
+        .pointer("/data/allowAllIPs")
+        .or_else(|| params.get("allowAllIPs"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ips = params
+        .pointer("/data/whitelistIPs")
+        .or_else(|| params.get("whitelistIPs"));
+    match ips {
+        Some(Value::Array(arr)) => {
+            let list: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            if list.is_empty() && allow_all {
+                Some("0.0.0.0/0 (allowAllIPs)".to_owned())
+            } else if !list.is_empty() {
+                if allow_all || list.contains(&"0.0.0.0/0") {
+                    Some(format!("{} (all IPs allowed)", list.join(", ")))
+                } else {
+                    Some(list.join(", "))
+                }
+            } else {
+                None
+            }
+        }
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        _ if allow_all => Some("0.0.0.0/0 (all IPs allowed)".to_owned()),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn exec_cf_inner(
     full_cmd: &str,
     line_no: usize,
     args: &[String],
+    files: &[WorkspaceFile],
     topology: &mut PlatformTopology,
     mta_doc: Option<&MtaDocument>,
     console: &mut ConsoleBuffer,
@@ -4570,8 +5115,9 @@ fn exec_cf_inner(
                 "Supported commands:".to_owned(),
                 "  cf login [-a <api>] [-o <org>] [-s <space>] [-u <user>]".to_owned(),
                 "  cf target [-o <org>] [-s <space>]".to_owned(),
-                "  cf apps | cf services | cf routes".to_owned(),
-                "  cf create-service <service> <plan> <instance> [-c <json>]".to_owned(),
+                "  cf apps | cf services | cf service <instance> | cf routes".to_owned(),
+                "  cf create-service <service> <plan> <instance> [-c <json|file.json>]".to_owned(),
+                "  cf update-service <instance> [-c <json|file.json>]".to_owned(),
                 "  cf delete-service <instance> [-f]".to_owned(),
                 "  cf create-service-key <instance> <key-name> | cf service-key <instance> <key-name>".to_owned(),
                 "  cf service-keys <instance> | cf delete-service-key <instance> <key-name>".to_owned(),
@@ -4692,19 +5238,101 @@ fn exec_cf_inner(
             }
             ok_res(full_cmd, lines)
         }
+        "service" => {
+            let pos = positional_args(&args[1..], &[]);
+            let Some(&instance) = pos.first() else {
+                return err_res(full_cmd, "Usage: cf service <service-instance>".to_owned());
+            };
+            let guid_only = args[1..].iter().any(|a| a == "--guid");
+            let Some(svc) = topology
+                .active_space()
+                .and_then(|sp| sp.service_instances.iter().find(|s| s.name == instance))
+            else {
+                return err_res(
+                    full_cmd,
+                    format!(
+                        "Service instance '{instance}' not found in space '{}'.",
+                        topology.target.cf_space
+                    ),
+                );
+            };
+            let guid = deterministic_uuid(&format!("cf-service:{}:{}", svc.service, svc.name));
+            if guid_only {
+                return ok_res(full_cmd, vec![guid]);
+            }
+            let status_display = match svc.status.as_str() {
+                "stopped" => "stopped".to_owned(),
+                "running" => "running".to_owned(),
+                other => format!("running ({other})"),
+            };
+            let bound_str = if svc.bound_apps.is_empty() {
+                "(none)".to_owned()
+            } else {
+                svc.bound_apps.join(", ")
+            };
+            let mapping_str = match (&svc.mapped_org, &svc.mapped_space) {
+                (Some(o), Some(s)) => format!("{o} / {s}"),
+                (Some(o), None) => o.clone(),
+                _ => "(not mapped)".to_owned(),
+            };
+            let params_str =
+                serde_json::to_string_pretty(&svc.parameters).unwrap_or_else(|_| "{}".to_owned());
+            let mut lines = vec![
+                format!(
+                    "Showing info of service '{}' in org {} / space {} as {}...",
+                    svc.name, topology.target.cf_org, topology.target.cf_space, actor
+                ),
+                format!("name:             {}", svc.name),
+                format!("guid:             {guid}"),
+                "type:             managed".to_owned(),
+                format!("offering:         {} ({})", svc.service, svc.display_name),
+                format!("plan:             {}", svc.plan),
+                format!("status:           {status_display}"),
+                format!("bound apps:       {bound_str}"),
+                format!("mapped org/space: {mapping_str}"),
+            ];
+            if let Some(ip_list) = format_ip_allowlist(&svc.parameters) {
+                lines.push(format!("ip allowlist:     {ip_list}"));
+            }
+            lines.push(format!("parameters:       {params_str}"));
+            ok_res(full_cmd, lines)
+        }
         "create-service" | "cs" => {
             let pos = positional_args(&args[1..], &["-c", "-t"]);
             if pos.len() < 3 {
                 return err_res(
                     full_cmd,
-                    "Usage: cf create-service <service> <plan> <instance> [-c <json>]".to_owned(),
+                    "Usage: cf create-service <service> <plan> <instance> [-c <json|file.json>]"
+                        .to_owned(),
                 );
             }
             let (service, plan, instance) = (pos[0], pos[1], pos[2]);
-            let params: Value = flag_value(&args[1..], &["-c"])
-                .and_then(|raw| serde_json::from_str(raw).ok())
-                .unwrap_or_else(|| json!({}));
+            let params: Value = match flag_value(&args[1..], &["-c"]) {
+                Some(raw) => match parse_cf_config_param(raw, files) {
+                    Ok(v) => v,
+                    Err(err) => return err_res(full_cmd, err),
+                },
+                None => json!({}),
+            };
             let display = service_display_name(service);
+            let default_org = topology.target.cf_org.clone();
+            let default_space = topology.target.cf_space.clone();
+
+            let mut inst = CfServiceInstance {
+                name: instance.to_owned(),
+                service: service.to_owned(),
+                display_name: display.clone(),
+                plan: plan.to_owned(),
+                status: "create succeeded".to_owned(),
+                bound_apps: Vec::new(),
+                parameters: json!({}),
+                tags: vec![service.to_owned()],
+                mapped_org: None,
+                mapped_space: None,
+            };
+            if params != json!({}) {
+                apply_service_instance_config(&mut inst, &params, &default_org, &default_space);
+            }
 
             if let Some(space) = topology.active_space_mut() {
                 if space.service_instances.iter().any(|s| s.name == instance) {
@@ -4716,16 +5344,7 @@ fn exec_cf_inner(
                         ),
                     );
                 }
-                space.service_instances.push(CfServiceInstance {
-                    name: instance.to_owned(),
-                    service: service.to_owned(),
-                    display_name: display.clone(),
-                    plan: plan.to_owned(),
-                    status: "create succeeded".to_owned(),
-                    bound_apps: Vec::new(),
-                    parameters: params,
-                    tags: vec![service.to_owned()],
-                });
+                space.service_instances.push(inst);
             }
             topology.record_audit(
                 actor,
@@ -4741,6 +5360,80 @@ fn exec_cf_inner(
                     topology.target.cf_space
                 )],
             )
+        }
+        "update-service" => {
+            let pos = positional_args(&args[1..], &["-c", "-p", "-t"]);
+            let Some(&instance) = pos.first() else {
+                return err_res(
+                    full_cmd,
+                    "Usage: cf update-service <instance> [-c '<json>' | -c <file.json>]".to_owned(),
+                );
+            };
+            let new_plan = flag_value(&args[1..], &["-p"]).map(str::to_owned);
+            let params: Value = match flag_value(&args[1..], &["-c"]) {
+                Some(raw) => match parse_cf_config_param(raw, files) {
+                    Ok(v) => v,
+                    Err(err) => return err_res(full_cmd, err),
+                },
+                None => json!({}),
+            };
+            let default_org = topology.target.cf_org.clone();
+            let default_space = topology.target.cf_space.clone();
+
+            let updated_summary = if let Some(space) = topology.active_space_mut() {
+                let Some(inst) = space
+                    .service_instances
+                    .iter_mut()
+                    .find(|s| s.name == instance)
+                else {
+                    return err_res(
+                        full_cmd,
+                        format!(
+                            "Service instance '{instance}' not found in space '{}'.",
+                            space.name
+                        ),
+                    );
+                };
+                if let Some(ref p) = new_plan {
+                    inst.plan = p.clone();
+                }
+                apply_service_instance_config(inst, &params, &default_org, &default_space);
+                if inst.status == "create succeeded" {
+                    inst.status = "running".to_owned();
+                }
+                (
+                    inst.display_name.clone(),
+                    inst.plan.clone(),
+                    inst.status.clone(),
+                    format_ip_allowlist(&inst.parameters),
+                    inst.mapped_org.clone(),
+                    inst.mapped_space.clone(),
+                )
+            } else {
+                return err_res(full_cmd, "No active Cloud Foundry space.".to_owned());
+            };
+
+            let (display, plan, status, ip_allowlist, mapped_org, mapped_space) = updated_summary;
+            topology.record_audit(
+                actor,
+                "cf.update-service",
+                instance,
+                "SUCCESS",
+                format!("Updated {display} '{instance}' (plan: {plan}, status: {status})"),
+            );
+            let mut lines = vec![
+                format!(
+                    "Updating service instance '{instance}' ({display}, plan '{plan}') in org {default_org} / space {default_space} ... OK"
+                ),
+                format!("  Status:           {status}"),
+            ];
+            if let Some(ips) = ip_allowlist {
+                lines.push(format!("  IP Allowlist:     {ips}"));
+            }
+            if let (Some(o), Some(sp)) = (mapped_org, mapped_space) {
+                lines.push(format!("  Instance Mapping: org={o}, space={sp}"));
+            }
+            ok_res(full_cmd, lines)
         }
         "delete-service" | "ds" => {
             let pos = positional_args(&args[1..], &[]);
@@ -4805,6 +5498,8 @@ fn exec_cf_inner(
                     bound_apps: Vec::new(),
                     parameters: json!({}),
                     tags: vec![offering.to_owned()],
+                    mapped_org: None,
+                    mapped_space: None,
                 });
             }
             let creds = topology.generate_service_key_credentials(instance);
@@ -5393,5 +6088,1501 @@ fn parse_cf_memory_mb(raw: &str) -> Option<u32> {
         n.trim().parse::<u32>().ok()
     } else {
         upper.parse::<u32>().ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Simulated Developer Workflow CLIs: `cds`, `npm`, `git`
+// ---------------------------------------------------------------------------
+
+fn upsert_vfs_if_absent(files: &mut Vec<WorkspaceFile>, path: &str, content: &str) {
+    if find_ws_file(files, path).is_some() {
+        return;
+    }
+    let lines: Vec<String> = content.lines().map(str::to_owned).collect();
+    let _ = write_vfs_file(files, path, &lines, RedirectMode::Truncate);
+}
+
+fn collect_cds_add_features(args: &[String]) -> Vec<String> {
+    let mut features = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--add" {
+            if let Some(val) = args.get(i + 1) {
+                for item in val.split(',') {
+                    let t = item.trim().to_ascii_lowercase();
+                    if !t.is_empty() && !features.contains(&t) {
+                        features.push(t);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = a.strip_prefix("--add=") {
+            for item in val.split(',') {
+                let t = item.trim().to_ascii_lowercase();
+                if !t.is_empty() && !features.contains(&t) {
+                    features.push(t);
+                }
+            }
+        }
+        i += 1;
+    }
+    features
+}
+
+fn discover_cds_build_artifacts(files: &[WorkspaceFile]) -> (Vec<String>, Vec<String>) {
+    let mut tables = Vec::new();
+    let mut views = Vec::new();
+
+    for f in files {
+        if !f.name.to_ascii_lowercase().ends_with(".cds") {
+            continue;
+        }
+        let mut namespace = String::new();
+        let mut current_service: Option<String> = None;
+        let mut prev_exists_ann = false;
+
+        for raw_line in f.content.lines() {
+            let line = raw_line.split("//").next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.contains("@cds.persistence.exists") || line.contains("@cds.persistence.calcview")
+            {
+                prev_exists_ann = true;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("namespace ") {
+                namespace = rest.trim_end_matches(';').trim().to_owned();
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("service ") {
+                let svc_name = rest
+                    .split(|c: char| c.is_whitespace() || c == '{' || c == '@')
+                    .next()
+                    .unwrap_or("CatalogService")
+                    .trim();
+                if !svc_name.is_empty() {
+                    current_service = Some(svc_name.replace('.', "_").to_ascii_uppercase());
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("entity ") {
+                let ent_name = rest
+                    .split(|c: char| c.is_whitespace() || c == '{' || c == ':' || c == ';')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if ent_name.is_empty() {
+                    prev_exists_ann = false;
+                    continue;
+                }
+                if prev_exists_ann {
+                    prev_exists_ann = false;
+                    continue;
+                }
+                let is_proj = rest.contains(" as projection on ") || rest.contains(" as select from ");
+                if is_proj || current_service.is_some() {
+                    let prefix = current_service
+                        .as_deref()
+                        .unwrap_or("CATALOGSERVICE");
+                    let vname = format!("{prefix}_{}.hdbview", ent_name.to_ascii_uppercase());
+                    if !views.contains(&vname) {
+                        views.push(vname);
+                    }
+                } else {
+                    let tname = if namespace.is_empty() {
+                        format!("{}.hdbtable", ent_name.replace('.', "_").to_ascii_uppercase())
+                    } else {
+                        format!(
+                            "{}_{}.hdbtable",
+                            namespace.replace('.', "_").to_ascii_uppercase(),
+                            ent_name.replace('.', "_").to_ascii_uppercase()
+                        )
+                    };
+                    if !tables.contains(&tname) {
+                        tables.push(tname);
+                    }
+                }
+            } else if !line.starts_with('@') {
+                prev_exists_ann = false;
+            }
+        }
+    }
+
+    if tables.is_empty() && views.is_empty() {
+        tables = vec![
+            "APP_INTERACTIONS_HEADERS.hdbtable".to_owned(),
+            "APP_INTERACTIONS_ITEMS.hdbtable".to_owned(),
+        ];
+        views = vec![
+            "CATALOGSERVICE_INTERACTIONS_HEADER.hdbview".to_owned(),
+            "CATALOGSERVICE_INTERACTIONS_ITEMS.hdbview".to_owned(),
+            "CATALOGSERVICE_LANGUAGES.hdbview".to_owned(),
+        ];
+    }
+
+    (tables, views)
+}
+
+fn is_builtin_cap_role(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "authenticated-user"
+            | "any"
+            | "system-user"
+            | "internal-user"
+            | "identified-user"
+            | ""
+    )
+}
+
+fn extract_quoted_strings(fragment: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = fragment.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\'' || chars[i] == '"' {
+            let quote = chars[i];
+            i += 1;
+            let mut val = String::new();
+            while i < chars.len() && chars[i] != quote {
+                val.push(chars[i]);
+                i += 1;
+            }
+            if !val.trim().is_empty() {
+                out.push(val.trim().to_owned());
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn extract_custom_cds_roles(files: &[WorkspaceFile], path_filter: Option<&str>) -> Vec<String> {
+    let mut roles: Vec<String> = Vec::new();
+    let norm_filter = path_filter
+        .map(|p| {
+            p.trim()
+                .trim_start_matches("./")
+                .trim_matches('/')
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty() && s != ".");
+
+    let matching_files: Vec<&WorkspaceFile> = files
+        .iter()
+        .filter(|f| {
+            let lower = f.name.to_ascii_lowercase();
+            if !lower.ends_with(".cds") {
+                return false;
+            }
+            match &norm_filter {
+                Some(prefix) => {
+                    lower == *prefix
+                        || lower.starts_with(&format!("{prefix}/"))
+                        || lower.contains(prefix)
+                }
+                None => true,
+            }
+        })
+        .collect();
+
+    let scan_files: Vec<&WorkspaceFile> = if matching_files.is_empty() {
+        files
+            .iter()
+            .filter(|f| f.name.to_ascii_lowercase().ends_with(".cds"))
+            .collect()
+    } else {
+        matching_files
+    };
+
+    for f in scan_files {
+        let content = &f.content;
+        // 1. Scan `@requires` / `requires:` annotations
+        for marker in ["@requires", "requires:"] {
+            let mut cursor = 0usize;
+            while let Some(rel) = content[cursor..].find(marker) {
+                let start = cursor + rel + marker.len();
+                let rest = &content[start..];
+                let end = rest
+                    .find(['\n', ';', ')'])
+                    .map(|p| p + 1)
+                    .unwrap_or(rest.len())
+                    .min(200);
+                let snippet = &rest[..end];
+                for r in extract_quoted_strings(snippet) {
+                    if !is_builtin_cap_role(&r) && !roles.contains(&r) {
+                        roles.push(r);
+                    }
+                }
+                cursor = start;
+            }
+        }
+        // 2. Scan `@restrict` `to:` role clauses
+        let mut cursor = 0usize;
+        while let Some(rel) = content[cursor..].find("to:") {
+            let start = cursor + rel + 3;
+            let rest = &content[start..];
+            let trimmed_start = rest.trim_start();
+            let snippet = if let Some(after_br) = trimmed_start.strip_prefix('[') {
+                let end = after_br.find(']').unwrap_or(after_br.len().min(160));
+                &after_br[..end]
+            } else {
+                let end = trimmed_start
+                    .find([',', '}', '\n', ']'])
+                    .unwrap_or(trimmed_start.len().min(80));
+                &trimmed_start[..end]
+            };
+            for r in extract_quoted_strings(snippet) {
+                if !is_builtin_cap_role(&r) && !roles.contains(&r) {
+                    roles.push(r);
+                }
+            }
+            cursor = start;
+        }
+    }
+
+    roles
+}
+
+fn infer_project_name(files: &[WorkspaceFile]) -> String {
+    if let Some(pkg) = find_ws_file(files, "package.json")
+        && let Ok(parsed) = serde_json::from_str::<Value>(&pkg.content)
+        && let Some(name) = parsed.get("name").and_then(Value::as_str)
+        && !name.trim().is_empty()
+    {
+        return name.trim().to_owned();
+    }
+    "MyHANAApp".to_owned()
+}
+
+fn discover_cds_watch_services(files: &[WorkspaceFile]) -> Vec<(String, String, Vec<String>)> {
+    let mut services = Vec::new();
+    for f in files {
+        if !f.name.to_ascii_lowercase().ends_with(".cds") {
+            continue;
+        }
+        let mut cur_name: Option<String> = None;
+        let mut cur_path = String::new();
+        let mut cur_entities: Vec<String> = Vec::new();
+        let mut depth = 0i32;
+
+        for raw_line in f.content.lines() {
+            let line = raw_line.split("//").next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if cur_name.is_none()
+                && let Some(rest) = line.strip_prefix("service ")
+            {
+                let svc_name = rest
+                    .split(|c: char| c.is_whitespace() || c == '{' || c == '@')
+                    .next()
+                    .unwrap_or("CatalogService")
+                    .trim()
+                    .to_owned();
+                let short = svc_name
+                    .strip_suffix("Service")
+                    .unwrap_or(&svc_name)
+                    .to_ascii_lowercase();
+                let explicit_path = if let Some(p_idx) = rest.find("path:") {
+                    extract_quoted_strings(&rest[p_idx..]).into_iter().next()
+                } else {
+                    None
+                };
+                cur_path = explicit_path.unwrap_or_else(|| format!("/odata/v4/{short}"));
+                cur_name = Some(svc_name);
+                cur_entities.clear();
+                depth = line.matches('{').count() as i32 - line.matches('}').count() as i32;
+                continue;
+            }
+            if let Some(ref name) = cur_name {
+                if let Some(rest) = line.strip_prefix("entity ") {
+                    let ent = rest
+                        .split(|c: char| c.is_whitespace() || c == '{' || c == ':')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if !ent.is_empty() && !cur_entities.iter().any(|e| e == ent) {
+                        cur_entities.push(ent.to_owned());
+                    }
+                }
+                depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+                if depth <= 0 {
+                    services.push((name.clone(), cur_path.clone(), cur_entities.clone()));
+                    cur_name = None;
+                }
+            }
+        }
+        if let Some(name) = cur_name {
+            services.push((name, cur_path, cur_entities));
+        }
+    }
+
+    if services.is_empty() {
+        services.push((
+            "CatalogService".to_owned(),
+            "/odata/v4/catalog".to_owned(),
+            vec![
+                "Interactions_Header".to_owned(),
+                "Interactions_Items".to_owned(),
+                "Languages".to_owned(),
+                "V_Interaction".to_owned(),
+            ],
+        ));
+    }
+
+    services
+}
+
+fn exec_cds(_full_cmd: &str, args: &[String], ctx: &mut ShellCtx<'_>) -> LineExecOutcome {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+        return LineExecOutcome {
+            exit_code: 0,
+            output: vec![
+                "SAP Cloud Application Programming Model CLI (`cds`) — SAP Business AI Platform Sandbox"
+                    .to_owned(),
+                "Supported commands:".to_owned(),
+                "  cds init <project> [--add hana,xsuaa,mta,approuter,samples]".to_owned(),
+                "  cds add <hana|xsuaa|mta|approuter|samples>".to_owned(),
+                "  cds build [--production]".to_owned(),
+                "  cds compile <path> --to xsuaa|sql|csn".to_owned(),
+                "  cds bind -2 <service>[:<key>] | cds bind --exec -- <cmd>".to_owned(),
+                "  cds watch [--profile hybrid]".to_owned(),
+                "  cds version | cds --version".to_owned(),
+            ],
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        };
+    }
+
+    match args[0].as_str() {
+        "version" | "--version" | "-v" => LineExecOutcome {
+            exit_code: 0,
+            output: vec![
+                "@sap/cds: 10.0.0".to_owned(),
+                "@sap/cds-compiler: 6.0.0".to_owned(),
+                "@sap/cds-dk: 10.0.0".to_owned(),
+                "@sap/cds-dk (global): 10.0.0".to_owned(),
+                "Node.js: 22.14.0 (WASM Sandbox)".to_owned(),
+                format!("home: {}", ctx.cwd),
+            ],
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        },
+        "init" => {
+            let features = collect_cds_add_features(&args[1..]);
+            let pos = positional_args(&args[1..], &["--add"]);
+            let project = pos.first().copied().unwrap_or("MyHANAApp");
+            let has_hana = features.is_empty() || features.iter().any(|f| f == "hana");
+            let has_xsuaa = features.is_empty() || features.iter().any(|f| f == "xsuaa");
+            let has_mta = features.is_empty() || features.iter().any(|f| f == "mta");
+            let has_approuter = features.is_empty() || features.iter().any(|f| f == "approuter");
+
+            let pkg_json = json!({
+                "name": project,
+                "version": "1.0.0",
+                "dependencies": {
+                    "@sap/cds": "^10",
+                    "express": "^4"
+                },
+                "scripts": {
+                    "start": "cds-serve"
+                },
+                "cds": {
+                    "requires": {
+                        "db": if has_hana { json!({ "kind": "hana-cloud" }) } else { json!({ "kind": "sqlite" }) },
+                        "auth": if has_xsuaa { json!({ "kind": "xsuaa" }) } else { json!({ "kind": "mocked" }) }
+                    }
+                }
+            });
+            upsert_vfs_if_absent(
+                ctx.files,
+                "package.json",
+                &serde_json::to_string_pretty(&pkg_json).unwrap_or_default(),
+            );
+            upsert_vfs_if_absent(
+                ctx.files,
+                "db/schema.cds",
+                "namespace app.interactions;\nusing { Country, Currency } from '@sap/cds/common';\nentity Headers {\n  key ID : Integer;\n  partner : String(10);\n  country : Country;\n}\nentity Items {\n  key ID : Integer;\n  interaction : Association to Headers;\n  text : String(1024);\n  date : Timestamp;\n  price : Decimal(10, 2);\n  currency : Currency;\n}\n",
+            );
+            upsert_vfs_if_absent(
+                ctx.files,
+                "srv/cat-service.cds",
+                "using app.interactions from '../db/schema';\nservice CatalogService @(path: '/odata/v4/catalog') {\n  entity Interactions_Header as projection on interactions.Headers;\n  entity Interactions_Items as projection on interactions.Items;\n}\n",
+            );
+            if has_xsuaa {
+                let xs_sec = json!({
+                    "xsappname": project,
+                    "tenant-mode": "dedicated",
+                    "scopes": [],
+                    "attributes": [],
+                    "role-templates": [],
+                    "oauth2-configuration": {
+                        "redirect-uris": ["https://*.cfapps.eu10.hana.ondemand.com/**"]
+                    }
+                });
+                upsert_vfs_if_absent(
+                    ctx.files,
+                    "xs-security.json",
+                    &serde_json::to_string_pretty(&xs_sec).unwrap_or_default(),
+                );
+            }
+            if has_mta {
+                let mta = format!(
+                    "_schema-version: \"3.3.0\"\nID: {project}\nversion: 1.0.0\nmodules:\n  - name: {project}-srv\n    type: nodejs\n    path: gen/srv\n"
+                );
+                upsert_vfs_if_absent(ctx.files, "mta.yaml", &mta);
+            }
+            if has_approuter {
+                let xs_app = json!({
+                    "welcomeFile": "/index.html",
+                    "authenticationMethod": "route",
+                    "routes": [
+                        {
+                            "source": "^/user-api(.*)",
+                            "target": "$1",
+                            "service": "sap-approuter-userapi"
+                        },
+                        {
+                            "source": "^/(.*)$",
+                            "target": "$1",
+                            "destination": "srv-api",
+                            "csrfProtection": true
+                        }
+                    ]
+                });
+                upsert_vfs_if_absent(
+                    ctx.files,
+                    "app/router/xs-app.json",
+                    &serde_json::to_string_pretty(&xs_app).unwrap_or_default(),
+                );
+            }
+
+            let feat_note = if features.is_empty() {
+                "default CAP full-stack facets".to_owned()
+            } else {
+                features.join(", ")
+            };
+            let mut lines = vec![
+                format!("Creating new CAP project in ./{project} (features: {feat_note})..."),
+                format!("  {project}/"),
+                "  ├── db/".to_owned(),
+                "  │   └── schema.cds".to_owned(),
+                "  ├── srv/".to_owned(),
+                "  │   └── cat-service.cds".to_owned(),
+                "  ├── app/".to_owned(),
+                "  │   └── router/".to_owned(),
+                "  │       └── xs-app.json".to_owned(),
+                "  ├── mta.yaml".to_owned(),
+                "  ├── xs-security.json".to_owned(),
+                "  └── package.json".to_owned(),
+                format!("Successfully created CAP project '{project}' ... OK"),
+            ];
+            if !has_approuter {
+                lines.retain(|l| !l.contains("router") && !l.contains("xs-app.json"));
+            }
+            if !has_mta {
+                lines.retain(|l| !l.contains("mta.yaml"));
+            }
+            if !has_xsuaa {
+                lines.retain(|l| !l.contains("xs-security.json"));
+            }
+
+            LineExecOutcome {
+                exit_code: 0,
+                output: lines,
+                is_json: false,
+                is_success: true,
+                cleared: false,
+            }
+        }
+        "add" => {
+            let features: Vec<String> = args[1..]
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .flat_map(|a| a.split(','))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if features.is_empty() {
+                return LineExecOutcome {
+                    exit_code: 1,
+                    output: vec!["Usage: cds add <hana|xsuaa|mta|approuter|samples>".to_owned()],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+            let project = infer_project_name(ctx.files);
+            let mut lines = Vec::new();
+            for feat in &features {
+                match feat.as_str() {
+                    "xsuaa" => {
+                        let xs_sec = json!({
+                            "xsappname": project,
+                            "tenant-mode": "dedicated",
+                            "scopes": [],
+                            "role-templates": [],
+                            "oauth2-configuration": {
+                                "redirect-uris": ["https://*.cfapps.eu10.hana.ondemand.com/**"]
+                            }
+                        });
+                        upsert_vfs_if_absent(
+                            ctx.files,
+                            "xs-security.json",
+                            &serde_json::to_string_pretty(&xs_sec).unwrap_or_default(),
+                        );
+                    }
+                    "mta" => {
+                        let mta = format!(
+                            "_schema-version: \"3.3.0\"\nID: {project}\nversion: 1.0.0\nmodules:\n  - name: {project}-srv\n    type: nodejs\n    path: gen/srv\n"
+                        );
+                        upsert_vfs_if_absent(ctx.files, "mta.yaml", &mta);
+                    }
+                    "approuter" => {
+                        let xs_app = json!({
+                            "welcomeFile": "/index.html",
+                            "authenticationMethod": "route",
+                            "routes": [{
+                                "source": "^/(.*)$",
+                                "target": "$1",
+                                "destination": "srv-api"
+                            }]
+                        });
+                        upsert_vfs_if_absent(
+                            ctx.files,
+                            "app/router/xs-app.json",
+                            &serde_json::to_string_pretty(&xs_app).unwrap_or_default(),
+                        );
+                    }
+                    _ => {}
+                }
+                lines.push(format!("Adding feature '{feat}' to CAP project '{project}' ... OK"));
+            }
+            LineExecOutcome {
+                exit_code: 0,
+                output: lines,
+                is_json: false,
+                is_success: true,
+                cleared: false,
+            }
+        }
+        "build" => {
+            let is_prod = args[1..]
+                .iter()
+                .any(|a| a == "--production" || a == "--for" || a == "production");
+            let (tables, views) = discover_cds_build_artifacts(ctx.files);
+            let calcviews: Vec<String> = ctx
+                .files
+                .iter()
+                .filter(|f| f.name.to_ascii_lowercase().ends_with(".hdbcalculationview"))
+                .map(|f| f.name.clone())
+                .collect();
+            let mut lines = vec![format!(
+                "[cds] - building project [{}] ({})",
+                ctx.cwd,
+                if is_prod { "production" } else { "development" }
+            )];
+            lines.push("  build task: nodejs -> gen/srv".to_owned());
+            lines.push("    gen/srv/srv/csn.json".to_owned());
+            lines.push("  build task: hana -> gen/db".to_owned());
+            for t in &tables {
+                lines.push(format!("    gen/db/src/gen/{t}"));
+            }
+            for v in &views {
+                lines.push(format!("    gen/db/src/gen/{v}"));
+            }
+            for cv in &calcviews {
+                lines.push(format!("    gen/db/src/{cv}"));
+            }
+            lines.push(format!(
+                "[cds] - build completed in 42 ms ({} table(s), {} view(s)) ... OK",
+                tables.len(),
+                views.len()
+            ));
+            LineExecOutcome {
+                exit_code: 0,
+                output: lines,
+                is_json: false,
+                is_success: true,
+                cleared: false,
+            }
+        }
+        "compile" => {
+            let target_fmt = flag_value(&args[1..], &["--to", "-2"])
+                .unwrap_or("csn")
+                .to_ascii_lowercase();
+            let pos = positional_args(&args[1..], &["--to", "-2", "--service", "-s"]);
+            let path_filter = pos.first().copied();
+
+            if target_fmt == "xsuaa" {
+                let xsappname = infer_project_name(ctx.files);
+                let custom_roles = extract_custom_cds_roles(ctx.files, path_filter);
+                let scopes: Vec<Value> = custom_roles
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "name": format!("$XSAPPNAME.{r}"),
+                            "description": r
+                        })
+                    })
+                    .collect();
+                let role_templates: Vec<Value> = custom_roles
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "name": r,
+                            "description": "generated",
+                            "scope-references": [format!("$XSAPPNAME.{r}")],
+                            "attribute-references": []
+                        })
+                    })
+                    .collect();
+                let doc = json!({
+                    "xsappname": xsappname,
+                    "tenant-mode": "dedicated",
+                    "scopes": scopes,
+                    "attributes": [],
+                    "role-templates": role_templates,
+                    "oauth2-configuration": {
+                        "redirect-uris": ["https://*.cfapps.eu10.hana.ondemand.com/**"]
+                    }
+                });
+                return LineExecOutcome {
+                    exit_code: 0,
+                    output: json_lines(&doc),
+                    is_json: true,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+
+            let (tables, views) = discover_cds_build_artifacts(ctx.files);
+            if target_fmt == "sql" || target_fmt == "hana" || target_fmt == "hdbtable" {
+                let mut lines = Vec::new();
+                for t in &tables {
+                    let clean = t.trim_end_matches(".hdbtable");
+                    lines.push(format!("CREATE COLUMN TABLE {clean} (ID INTEGER PRIMARY KEY);"));
+                }
+                for v in &views {
+                    let clean = v.trim_end_matches(".hdbview");
+                    lines.push(format!("CREATE VIEW {clean} AS SELECT * FROM {};", tables.first().map(|s| s.trim_end_matches(".hdbtable")).unwrap_or("DUAL")));
+                }
+                return LineExecOutcome {
+                    exit_code: 0,
+                    output: lines,
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+
+            let doc = json!({
+                "csnInteropEffective": "1.0",
+                "definitions": tables.iter().chain(views.iter()).map(|n| (n.clone(), json!({ "kind": "entity" }))).collect::<serde_json::Map<String, Value>>()
+            });
+            LineExecOutcome {
+                exit_code: 0,
+                output: json_lines(&doc),
+                is_json: true,
+                is_success: false,
+                cleared: false,
+            }
+        }
+        "bind" => {
+            let is_exec = args[1..].iter().any(|a| a == "--exec");
+            if is_exec {
+                let exec_cmd = if let Some(sep_idx) = args[1..].iter().position(|a| a == "--") {
+                    args[1 + sep_idx + 1..].join(" ")
+                } else {
+                    args[1..]
+                        .iter()
+                        .filter(|a| a.as_str() != "--exec")
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let bound_summary = read_cdsrc_private_bindings(ctx.files);
+                let mut lines = vec![
+                    "[cds] - binding services from .cdsrc-private.json (profile: hybrid)..."
+                        .to_owned(),
+                ];
+                if bound_summary.is_empty() {
+                    lines.push(format!(
+                        "  VCAP_SERVICES bound from Cloud Foundry space '{}/{}'",
+                        ctx.topology.target.cf_org, ctx.topology.target.cf_space
+                    ));
+                } else {
+                    for (kind, inst, key) in &bound_summary {
+                        lines.push(format!(
+                            "  bound {kind:<6} -> {inst}:{key} (VCAP_SERVICES injected)"
+                        ));
+                    }
+                }
+                let cmd_lower = exec_cmd.to_ascii_lowercase();
+                if cmd_lower.contains("approuter")
+                    || cmd_lower.contains("npm start")
+                    || cmd_lower.contains("router")
+                    || exec_cmd.is_empty()
+                {
+                    lines.push(format!(
+                        "[cds] - executing '{}' with bound VCAP_SERVICES...",
+                        if exec_cmd.is_empty() {
+                            "npm start --prefix app/router"
+                        } else {
+                            exec_cmd.as_str()
+                        }
+                    ));
+                    lines.push(
+                        "Application Router listening on http://localhost:5000 (VCAP_SERVICES bound) ... OK"
+                            .to_owned(),
+                    );
+                } else {
+                    lines.push(format!(
+                        "[cds] - executing '{exec_cmd}' with bound VCAP_SERVICES ... OK"
+                    ));
+                }
+                return LineExecOutcome {
+                    exit_code: 0,
+                    output: lines,
+                    is_json: false,
+                    is_success: true,
+                    cleared: false,
+                };
+            }
+
+            // Collect `-2 <svc>[:<key>]` / `--to <svc>[:<key>]` specs
+            let mut specs: Vec<String> = Vec::new();
+            let mut i = 1usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "-2" || a == "--to" {
+                    if let Some(val) = args.get(i + 1) {
+                        for part in val.split(',') {
+                            if !part.trim().is_empty() {
+                                specs.push(part.trim().to_owned());
+                            }
+                        }
+                        i += 2;
+                        continue;
+                    }
+                } else if let Some(val) = a
+                    .strip_prefix("-2=")
+                    .or_else(|| a.strip_prefix("--to="))
+                {
+                    for part in val.split(',') {
+                        if !part.trim().is_empty() {
+                            specs.push(part.trim().to_owned());
+                        }
+                    }
+                } else if !a.starts_with('-') {
+                    specs.push(a.to_owned());
+                }
+                i += 1;
+            }
+
+            if specs.is_empty() {
+                return LineExecOutcome {
+                    exit_code: 1,
+                    output: vec![
+                        "Usage: cds bind -2 <service>[:<key>] | cds bind --exec -- <command>"
+                            .to_owned(),
+                    ],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+
+            let mut cdsrc: Value = find_ws_file(ctx.files, ".cdsrc-private.json")
+                .and_then(|f| serde_json::from_str(&f.content).ok())
+                .unwrap_or_else(|| json!({ "requires": { "[hybrid]": {} } }));
+
+            let api = ctx
+                .topology
+                .active_subaccount()
+                .and_then(|s| s.cf_org.as_ref())
+                .map(|o| o.api_endpoint.clone())
+                .unwrap_or_else(|| "https://api.cf.eu10.hana.ondemand.com".to_owned());
+            let org = ctx.topology.target.cf_org.clone();
+            let space = ctx.topology.target.cf_space.clone();
+
+            let mut out_lines = Vec::new();
+            for spec in &specs {
+                let (svc_name, key_name) = match spec.split_once(':') {
+                    Some((s, k)) => (s.trim(), k.trim()),
+                    None => (spec.trim(), "default"),
+                };
+                let lower = svc_name.to_ascii_lowercase();
+                let (bind_key, kind) = if lower.contains("auth")
+                    || lower.contains("xsuaa")
+                    || lower.contains("uaa")
+                {
+                    ("auth", "xsuaa")
+                } else if lower.contains("hana")
+                    || lower.contains("hdi")
+                    || lower.contains("db")
+                    || lower.contains("dev")
+                {
+                    ("db", "hana-cloud")
+                } else if lower.contains("dest") {
+                    ("destination", "destination")
+                } else {
+                    (svc_name, "managed")
+                };
+
+                let binding_entry = json!({
+                    "binding": {
+                        "type": "cf",
+                        "apiEndpoint": api,
+                        "org": org,
+                        "space": space,
+                        "instance": svc_name,
+                        "key": key_name
+                    },
+                    "kind": kind,
+                    "vcap": { "name": svc_name }
+                });
+                if let Some(root) = cdsrc.as_object_mut() {
+                    let reqs = root
+                        .entry("requires".to_owned())
+                        .or_insert_with(|| json!({}));
+                    if let Some(req_obj) = reqs.as_object_mut() {
+                        let hybrid = req_obj
+                            .entry("[hybrid]".to_owned())
+                            .or_insert_with(|| json!({}));
+                        if let Some(hyb_obj) = hybrid.as_object_mut() {
+                            hyb_obj.insert(bind_key.to_owned(), binding_entry);
+                        }
+                    }
+                }
+                out_lines.push(format!(
+                    "Binding '{bind_key}' ({kind}) to Cloud Foundry service '{svc_name}' (key: '{key_name}') in {org}/{space} ... OK"
+                ));
+            }
+
+            let pretty_lines = json_lines(&cdsrc);
+            let _ = write_vfs_file(
+                ctx.files,
+                ".cdsrc-private.json",
+                &pretty_lines,
+                RedirectMode::Truncate,
+            );
+            out_lines.push("Saved hybrid binding to .cdsrc-private.json".to_owned());
+
+            LineExecOutcome {
+                exit_code: 0,
+                output: out_lines,
+                is_json: false,
+                is_success: true,
+                cleared: false,
+            }
+        }
+        "watch" | "serve" | "run" => {
+            let profile = flag_value(&args[1..], &["--profile", "-p"]).unwrap_or("development");
+            let bindings = read_cdsrc_private_bindings(ctx.files);
+            let services = discover_cds_watch_services(ctx.files);
+            let has_xsuaa = profile.eq_ignore_ascii_case("hybrid")
+                || bindings.iter().any(|(k, _, _)| k == "auth")
+                || find_ws_file(ctx.files, "xs-security.json").is_some();
+            let db_desc = if let Some((_, inst, key)) = bindings.iter().find(|(k, _, _)| k == "db")
+            {
+                format!("hana-cloud (hybrid binding: {inst}:{key})")
+            } else if profile.eq_ignore_ascii_case("hybrid") {
+                "hana-cloud (hybrid profile)".to_owned()
+            } else {
+                "sqlite (:memory:)".to_owned()
+            };
+
+            let mut lines = vec![
+                format!("[cds] - cds watch --profile {profile} (SAP Business AI Platform Sandbox)"),
+                format!(
+                    "[cds] - loaded model from {} file(s)",
+                    ctx.files
+                        .iter()
+                        .filter(|f| f.name.to_ascii_lowercase().ends_with(".cds"))
+                        .count()
+                        .max(2)
+                ),
+                format!("[cds] - connect to db > {db_desc}"),
+                format!(
+                    "[cds] - using authentication > {}",
+                    if has_xsuaa {
+                        "xsuaa (OAuth 2.0 service on SAP platform)"
+                    } else {
+                        "mocked"
+                    }
+                ),
+            ];
+            for (svc_name, path, entities) in &services {
+                lines.push(format!("[cds] - serving {svc_name} {{ path: '{path}' }}"));
+                lines.push(format!("  - {path}/$metadata"));
+                for ent in entities {
+                    lines.push(format!("  - {path}/{ent}"));
+                }
+            }
+            lines.push("[cds] - server listening on { url: 'http://localhost:4004' } ... OK".to_owned());
+
+            LineExecOutcome {
+                exit_code: 0,
+                output: lines,
+                is_json: false,
+                is_success: true,
+                cleared: false,
+            }
+        }
+        other => LineExecOutcome {
+            exit_code: 1,
+            output: vec![format!(
+                "Unsupported 'cds' subcommand '{other}'. Run 'cds --help' to list supported commands."
+            )],
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        },
+    }
+}
+
+fn read_cdsrc_private_bindings(files: &[WorkspaceFile]) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let Some(ws) = find_ws_file(files, ".cdsrc-private.json") else {
+        return out;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&ws.content) else {
+        return out;
+    };
+    if let Some(hybrid) = val.pointer("/requires/[hybrid]").and_then(Value::as_object) {
+        for (kind, entry) in hybrid {
+            let inst = entry
+                .pointer("/binding/instance")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let key = entry
+                .pointer("/binding/key")
+                .and_then(Value::as_str)
+                .unwrap_or("default");
+            out.push((kind.clone(), inst.to_owned(), key.to_owned()));
+        }
+    }
+    out
+}
+
+fn exec_npm(
+    full_cmd: &str,
+    line_no: usize,
+    args: &[String],
+    ctx: &mut ShellCtx<'_>,
+) -> LineExecOutcome {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+        return LineExecOutcome {
+            exit_code: 0,
+            output: vec![
+                "Node.js Package Manager (`npm`) — SAP Business AI Platform Sandbox".to_owned(),
+                "Supported commands:".to_owned(),
+                "  npm install [-g] [<package>...]".to_owned(),
+                "  npm i [<package>...] | npm add <package> | npm ci".to_owned(),
+                "  npm start | npm run <script> | npm --version".to_owned(),
+            ],
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        };
+    }
+
+    match args[0].as_str() {
+        "--version" | "-v" | "version" => LineExecOutcome {
+            exit_code: 0,
+            output: vec!["10.9.2".to_owned()],
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        },
+        "install" | "i" | "add" | "ci" => {
+            let mut lines = Vec::new();
+            let is_global = args[1..].iter().any(|a| a == "-g" || a == "--global");
+            if let Some(save_flag) = args[1..].iter().find(|a| a.as_str() == "--save" || a.as_str() == "-S") {
+                let msg = "Flag '--save' is unnecessary since npm 5 (dependencies are saved to package.json automatically).";
+                let col = full_cmd.find(save_flag.as_str()).map(|i| i + 1).unwrap_or(1);
+                ctx.console
+                    .push(ConsoleLevel::Warn, format!("[NPM_DEPRECATED_SAVE] {msg}"));
+                ctx.diagnostics.push(PlaygroundDiagnostic {
+                    code: "NPM_DEPRECATED_SAVE".to_owned(),
+                    severity: DiagnosticSeverity::Warning,
+                    message: msg.to_owned(),
+                    file: "cli".to_owned(),
+                    line: line_no,
+                    column: col,
+                    end_line: Some(line_no),
+                    end_column: Some(col + save_flag.len()),
+                    quick_fix: Some(QuickFix {
+                        title: "Remove unnecessary '--save' flag".to_owned(),
+                        edits: vec![TextEdit {
+                            file: "cli".to_owned(),
+                            start_line: line_no,
+                            start_col: col,
+                            end_line: line_no,
+                            end_col: col + save_flag.len(),
+                            replacement: String::new(),
+                        }],
+                    }),
+                });
+                lines.push(format!("warning: {msg}"));
+            }
+
+            let pkgs: Vec<&str> = args[1..]
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .map(String::as_str)
+                .collect();
+
+            if is_global {
+                let pkg_list = if pkgs.is_empty() {
+                    "(global tools)".to_owned()
+                } else {
+                    pkgs.join(", ")
+                };
+                let count = (pkgs.len().max(1)) * 12;
+                lines.push(format!("Installing global package(s): {pkg_list}"));
+                lines.push(format!("added {count} packages globally in 1.2s ... OK"));
+            } else if pkgs.is_empty() {
+                lines.push("added 84 packages, and audited 85 packages in 1.4s".to_owned());
+                lines.push("found 0 vulnerabilities ... OK".to_owned());
+            } else {
+                let count = pkgs.len() * 6;
+                lines.push(format!("Installed package(s): {}", pkgs.join(", ")));
+                lines.push(format!(
+                    "added {count} packages, and audited {} packages in 1.1s",
+                    85 + count
+                ));
+                lines.push("found 0 vulnerabilities ... OK".to_owned());
+            }
+
+            LineExecOutcome {
+                exit_code: 0,
+                output: lines,
+                is_json: false,
+                is_success: true,
+                cleared: false,
+            }
+        }
+        "start" => {
+            let prefix = flag_value(&args[1..], &["--prefix"]);
+            let is_approuter = prefix.is_some_and(|p| p.contains("router"))
+                || (find_ws_file(ctx.files, "xs-app.json").is_some()
+                    && !ctx
+                        .files
+                        .iter()
+                        .any(|f| f.name.to_ascii_lowercase().ends_with(".cds")));
+            let lines = if is_approuter {
+                vec![
+                    "> approuter@1.0.0 start".to_owned(),
+                    "> node node_modules/@sap/approuter/approuter.js".to_owned(),
+                    "Application Router listening on http://localhost:5000 ... OK".to_owned(),
+                ]
+            } else {
+                let proj = infer_project_name(ctx.files);
+                vec![
+                    format!("> {proj}@1.0.0 start"),
+                    "> cds-serve".to_owned(),
+                    "[cds] - serving CatalogService { path: '/odata/v4/catalog' }".to_owned(),
+                    "[cds] - server listening on { url: 'http://localhost:4004' } ... OK"
+                        .to_owned(),
+                ]
+            };
+            LineExecOutcome {
+                exit_code: 0,
+                output: lines,
+                is_json: false,
+                is_success: true,
+                cleared: false,
+            }
+        }
+        "run" => {
+            let script = args.get(1).map(String::as_str).unwrap_or("");
+            if script.is_empty() {
+                return LineExecOutcome {
+                    exit_code: 1,
+                    output: vec!["Usage: npm run <script>".to_owned()],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+            let proj = infer_project_name(ctx.files);
+            LineExecOutcome {
+                exit_code: 0,
+                output: vec![
+                    format!("> {proj}@1.0.0 {script}"),
+                    format!("Completed npm script '{script}' ... OK"),
+                ],
+                is_json: false,
+                is_success: true,
+                cleared: false,
+            }
+        }
+        other => LineExecOutcome {
+            exit_code: 1,
+            output: vec![format!(
+                "Unsupported 'npm' subcommand '{other}'. Supported: install, i, add, ci, start, run, --version."
+            )],
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        },
+    }
+}
+
+fn exec_git(args: &[String], ctx: &mut ShellCtx<'_>) -> LineExecOutcome {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+        return LineExecOutcome {
+            exit_code: 0,
+            output: vec![
+                "Git CLI Simulator — SAP Business AI Platform Sandbox".to_owned(),
+                "Supported commands:".to_owned(),
+                "  git init [-b <branch>]".to_owned(),
+                "  git status".to_owned(),
+                "  git add <path|.|-A>".to_owned(),
+                "  git commit -m \"<message>\"".to_owned(),
+                "  git log [--oneline] [-n <count>]".to_owned(),
+                "  git branch".to_owned(),
+            ],
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        };
+    }
+
+    match args[0].as_str() {
+        "--version" | "-v" | "version" => LineExecOutcome {
+            exit_code: 0,
+            output: vec!["git version 2.47.0 (sandbox)".to_owned()],
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        },
+        "init" => {
+            let branch = flag_value(&args[1..], &["-b", "--initial-branch"])
+                .unwrap_or("main")
+                .to_owned();
+            let already = ctx.git.initialized;
+            ctx.git.initialized = true;
+            if ctx.git.branch.is_empty() || !already {
+                ctx.git.branch = branch;
+            }
+            let msg = if already {
+                format!(
+                    "Reinitialized existing Git repository in {}/.git/",
+                    ctx.cwd
+                )
+            } else {
+                format!("Initialized empty Git repository in {}/.git/", ctx.cwd)
+            };
+            LineExecOutcome {
+                exit_code: 0,
+                output: vec![msg],
+                is_json: false,
+                is_success: true,
+                cleared: false,
+            }
+        }
+        "status" => {
+            if !ctx.git.initialized {
+                return LineExecOutcome {
+                    exit_code: 1,
+                    output: vec![
+                        "fatal: not a git repository (or any of the parent directories): .git"
+                            .to_owned(),
+                    ],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+            let branch = if ctx.git.branch.is_empty() {
+                "main"
+            } else {
+                ctx.git.branch.as_str()
+            };
+            let mut lines = vec![format!("On branch {branch}")];
+            if ctx.git.commits.is_empty() {
+                lines.push("No commits yet".to_owned());
+            }
+            if !ctx.git.staged.is_empty() {
+                lines.push("Changes to be committed:".to_owned());
+                for f in &ctx.git.staged {
+                    lines.push(format!("  new file:   {f}"));
+                }
+            }
+            let committed_files: Vec<&str> = ctx
+                .git
+                .commits
+                .iter()
+                .flat_map(|c| c.files.iter().map(String::as_str))
+                .collect();
+            let untracked: Vec<&str> = ctx
+                .files
+                .iter()
+                .map(|f| f.name.as_str())
+                .filter(|n| {
+                    !ctx.git.staged.iter().any(|s| s == n || s == ".")
+                        && !committed_files.contains(n)
+                })
+                .collect();
+            if !untracked.is_empty() {
+                lines.push("Untracked files:".to_owned());
+                for u in &untracked {
+                    lines.push(format!("  {u}"));
+                }
+            }
+            if ctx.git.staged.is_empty() && untracked.is_empty() {
+                lines.push("nothing to commit, working tree clean".to_owned());
+            }
+            LineExecOutcome {
+                exit_code: 0,
+                output: lines,
+                is_json: false,
+                is_success: false,
+                cleared: false,
+            }
+        }
+        "add" => {
+            if !ctx.git.initialized {
+                return LineExecOutcome {
+                    exit_code: 1,
+                    output: vec![
+                        "fatal: not a git repository (or any of the parent directories): .git"
+                            .to_owned(),
+                    ],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+            if args.len() < 2 {
+                return LineExecOutcome {
+                    exit_code: 1,
+                    output: vec!["Nothing specified, nothing added. Try 'git add .'.".to_owned()],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+            let stage_all = args[1..]
+                .iter()
+                .any(|a| a == "." || a == "-A" || a == "--all");
+            if stage_all {
+                if ctx.files.is_empty() {
+                    if !ctx.git.staged.iter().any(|s| s == ".") {
+                        ctx.git.staged.push(".".to_owned());
+                    }
+                } else {
+                    for f in ctx.files.iter() {
+                        if !ctx.git.staged.contains(&f.name) {
+                            ctx.git.staged.push(f.name.clone());
+                        }
+                    }
+                }
+            } else {
+                for target in &args[1..] {
+                    if target.starts_with('-') {
+                        continue;
+                    }
+                    let clean = target.trim_start_matches("./");
+                    if !ctx.git.staged.iter().any(|s| s == clean) {
+                        ctx.git.staged.push(clean.to_owned());
+                    }
+                }
+            }
+            LineExecOutcome {
+                exit_code: 0,
+                output: vec![format!(
+                    "Staged {} file(s) for commit ... OK",
+                    ctx.git.staged.len()
+                )],
+                is_json: false,
+                is_success: true,
+                cleared: false,
+            }
+        }
+        "commit" => {
+            if !ctx.git.initialized {
+                return LineExecOutcome {
+                    exit_code: 1,
+                    output: vec![
+                        "fatal: not a git repository (or any of the parent directories): .git"
+                            .to_owned(),
+                    ],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+            let auto_stage = args[1..]
+                .iter()
+                .any(|a| a == "-a" || a == "--all" || a == "-am");
+            if auto_stage && ctx.git.staged.is_empty() {
+                if ctx.files.is_empty() {
+                    ctx.git.staged.push(".".to_owned());
+                } else {
+                    for f in ctx.files.iter() {
+                        ctx.git.staged.push(f.name.clone());
+                    }
+                }
+            }
+            let message = flag_value(&args[1..], &["-m", "--message", "-am"]);
+            let Some(msg) = message else {
+                return LineExecOutcome {
+                    exit_code: 1,
+                    output: vec!["Usage: git commit -m \"<commit message>\"".to_owned()],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            };
+            if ctx.git.staged.is_empty() {
+                return LineExecOutcome {
+                    exit_code: 1,
+                    output: vec![
+                        "nothing to commit (use 'git add .' to stage files before committing)"
+                            .to_owned(),
+                    ],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+            let commit_num = ctx.git.commits.len() + 1;
+            let full_uuid = deterministic_uuid(&format!("git-commit:{commit_num}:{msg}"));
+            let short_sha: String = full_uuid.chars().filter(|&c| c != '-').take(7).collect();
+            let staged_files = std::mem::take(&mut ctx.git.staged);
+            let file_count = staged_files.len();
+            let line_count: usize = ctx
+                .files
+                .iter()
+                .filter(|f| staged_files.contains(&f.name))
+                .map(|f| f.content.lines().count())
+                .sum::<usize>()
+                .max(file_count);
+            let is_root = ctx.git.commits.is_empty();
+            let branch = if ctx.git.branch.is_empty() {
+                "main"
+            } else {
+                ctx.git.branch.as_str()
+            };
+            ctx.git.commits.push(SimulatedGitCommit {
+                sha: short_sha.clone(),
+                message: msg.to_owned(),
+                author: ctx.topology.target.user.clone(),
+                files: staged_files,
+            });
+            let header = if is_root {
+                format!("[{branch} (root-commit) {short_sha}] {msg}")
+            } else {
+                format!("[{branch} {short_sha}] {msg}")
+            };
+            LineExecOutcome {
+                exit_code: 0,
+                output: vec![
+                    header,
+                    format!(" {file_count} file(s) changed, {line_count} insertions(+)"),
+                ],
+                is_json: false,
+                is_success: true,
+                cleared: false,
+            }
+        }
+        "log" => {
+            if !ctx.git.initialized {
+                return LineExecOutcome {
+                    exit_code: 1,
+                    output: vec![
+                        "fatal: not a git repository (or any of the parent directories): .git"
+                            .to_owned(),
+                    ],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+            if ctx.git.commits.is_empty() {
+                let branch = if ctx.git.branch.is_empty() {
+                    "main"
+                } else {
+                    ctx.git.branch.as_str()
+                };
+                return LineExecOutcome {
+                    exit_code: 1,
+                    output: vec![format!(
+                        "fatal: your current branch '{branch}' does not have any commits yet"
+                    )],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+            let oneline = args[1..].iter().any(|a| a == "--oneline");
+            let max_n = flag_value(&args[1..], &["-n"])
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(ctx.git.commits.len());
+            let mut lines = Vec::new();
+            for commit in ctx.git.commits.iter().rev().take(max_n) {
+                if oneline {
+                    lines.push(format!("{} {}", commit.sha, commit.message));
+                } else {
+                    lines.push(format!("commit {}", commit.sha));
+                    lines.push(format!("Author: {}", commit.author));
+                    lines.push("Date:   2027-01-02T00:00:00Z".to_owned());
+                    lines.push(format!("    {}", commit.message));
+                }
+            }
+            LineExecOutcome {
+                exit_code: 0,
+                output: lines,
+                is_json: false,
+                is_success: false,
+                cleared: false,
+            }
+        }
+        "branch" => {
+            if !ctx.git.initialized {
+                return LineExecOutcome {
+                    exit_code: 1,
+                    output: vec![
+                        "fatal: not a git repository (or any of the parent directories): .git"
+                            .to_owned(),
+                    ],
+                    is_json: false,
+                    is_success: false,
+                    cleared: false,
+                };
+            }
+            let branch = if ctx.git.branch.is_empty() {
+                "main"
+            } else {
+                ctx.git.branch.as_str()
+            };
+            LineExecOutcome {
+                exit_code: 0,
+                output: vec![format!("* {branch}")],
+                is_json: false,
+                is_success: false,
+                cleared: false,
+            }
+        }
+        other => LineExecOutcome {
+            exit_code: 1,
+            output: vec![format!(
+                "Unsupported 'git' subcommand '{other}'. Supported: init, status, add, commit, log, branch."
+            )],
+            is_json: false,
+            is_success: false,
+            cleared: false,
+        },
     }
 }

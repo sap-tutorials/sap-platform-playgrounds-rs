@@ -4533,6 +4533,18 @@ impl<'a, 'm> CapJsSession<'a, 'm> {
                 if let Some(JsValue::Cql(b)) = args.first() {
                     return self.execute_cql(&b.borrow());
                 }
+                if let Some(JsValue::String(sql)) = args.first() {
+                    let params = args.get(1).map(js_to_json).unwrap_or(Value::Null);
+                    match self.db.execute_raw_sql(sql, &params) {
+                        Ok((val, logs)) => {
+                            for line in logs {
+                                self.console.push(ConsoleLevel::Info, line);
+                            }
+                            return Ok(json_to_js(&val));
+                        }
+                        Err(err) => return Err(JsError::Runtime(err)),
+                    }
+                }
                 Ok(JsValue::Undefined)
             }
             NativeFn::CdsLog => {

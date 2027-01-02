@@ -107,6 +107,10 @@ pub struct CfServiceInstance {
     pub parameters: serde_json::Value,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapped_org: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapped_space: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +285,20 @@ impl Subaccount {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleCollectionRecord {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub is_read_only: bool,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub users: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Subaccount {
@@ -297,6 +315,8 @@ pub struct Subaccount {
     pub cf_org: Option<CfOrg>,
     #[serde(default)]
     pub kyma_namespaces: Vec<KymaNamespace>,
+    #[serde(default)]
+    pub role_collections: Vec<RoleCollectionRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,6 +449,14 @@ pub fn default_topology() -> PlatformTopology {
             used: 1,
         },
         Entitlement {
+            service_name: "hana-cloud".to_owned(),
+            service_display_name: service_display_name("hana-cloud"),
+            plan: "hana".to_owned(),
+            quota: 2,
+            assigned: 2,
+            used: 0,
+        },
+        Entitlement {
             service_name: "xsuaa".to_owned(),
             service_display_name: service_display_name("xsuaa"),
             plan: "application".to_owned(),
@@ -520,6 +548,8 @@ pub fn default_topology() -> PlatformTopology {
             bound_apps: vec!["bookshop-srv".to_owned()],
             parameters: serde_json::json!({}),
             tags: vec!["hana".to_owned(), "database".to_owned()],
+            mapped_org: None,
+            mapped_space: None,
         },
         CfServiceInstance {
             name: "bookshop-xsuaa".to_owned(),
@@ -530,6 +560,8 @@ pub fn default_topology() -> PlatformTopology {
             bound_apps: vec!["bookshop-srv".to_owned(), "bookshop-approuter".to_owned()],
             parameters: serde_json::json!({ "xsappname": "bookshop-app", "tenant-mode": "dedicated" }),
             tags: vec!["xsuaa".to_owned(), "oauth2".to_owned()],
+            mapped_org: None,
+            mapped_space: None,
         },
         CfServiceInstance {
             name: "bookshop-destination".to_owned(),
@@ -540,6 +572,8 @@ pub fn default_topology() -> PlatformTopology {
             bound_apps: vec!["bookshop-srv".to_owned(), "bookshop-approuter".to_owned()],
             parameters: serde_json::json!({}),
             tags: vec!["destination".to_owned()],
+            mapped_org: None,
+            mapped_space: None,
         },
         CfServiceInstance {
             name: "bookshop-credstore".to_owned(),
@@ -550,6 +584,8 @@ pub fn default_topology() -> PlatformTopology {
             bound_apps: vec!["bookshop-srv".to_owned()],
             parameters: serde_json::json!({}),
             tags: vec!["credstore".to_owned(), "security".to_owned()],
+            mapped_org: None,
+            mapped_space: None,
         },
         CfServiceInstance {
             name: "bookshop-event-mesh".to_owned(),
@@ -560,6 +596,8 @@ pub fn default_topology() -> PlatformTopology {
             bound_apps: vec!["bookshop-srv".to_owned()],
             parameters: serde_json::json!({ "emname": "bookshop-mesh", "namespace": "sap/bookshop/v1" }),
             tags: vec!["event-mesh".to_owned(), "messaging".to_owned()],
+            mapped_org: None,
+            mapped_space: None,
         },
     ];
 
@@ -713,6 +751,22 @@ pub fn default_topology() -> PlatformTopology {
 
     let destinations = vec![
         DestinationEntry {
+            name: "srv-api".to_owned(),
+            url: "https://dev-sandbox-srv.cfapps.eu10.hana.ondemand.com".to_owned(),
+            destination_type: "HTTP".to_owned(),
+            proxy_type: "Internet".to_owned(),
+            authentication: "OAuth2UserTokenExchange".to_owned(),
+            description: Some(
+                "CAP backend OData V4 service destination (srv-api) on Cloud Foundry runtime on SAP platform"
+                    .to_owned(),
+            ),
+            cloud_connector_location_id: None,
+            properties: BTreeMap::from([(
+                "forwardAuthToken".to_owned(),
+                "true".to_owned(),
+            )]),
+        },
+        DestinationEntry {
             name: "cap-bookshop".to_owned(),
             url: "https://dev-sandbox-bookshop-srv.cfapps.eu10.hana.ondemand.com".to_owned(),
             destination_type: "HTTP".to_owned(),
@@ -840,6 +894,45 @@ pub fn default_topology() -> PlatformTopology {
             entitlements,
             cf_org: Some(cf_org),
             kyma_namespaces,
+            role_collections: vec![
+                RoleCollectionRecord {
+                    name: "Subaccount Administrator".to_owned(),
+                    description: "Administrative access to SAP Business AI Platform subaccount"
+                        .to_owned(),
+                    is_read_only: true,
+                    roles: vec![
+                        "Subaccount Administrator".to_owned(),
+                        "Destination Administrator".to_owned(),
+                    ],
+                    users: vec![
+                        "developer@sap.example".to_owned(),
+                        "admin@sap.example".to_owned(),
+                    ],
+                },
+                RoleCollectionRecord {
+                    name: "Subaccount Viewer".to_owned(),
+                    description: "Read-only access to SAP Business AI Platform subaccount"
+                        .to_owned(),
+                    is_read_only: true,
+                    roles: vec!["Subaccount Viewer".to_owned()],
+                    users: vec!["viewer@sap.example".to_owned()],
+                },
+                RoleCollectionRecord {
+                    name: "Business_Application_Studio_Developer".to_owned(),
+                    description: "Developer access to SAP Business Application Studio".to_owned(),
+                    is_read_only: false,
+                    roles: vec!["Business_Application_Studio_Developer".to_owned()],
+                    users: vec!["developer@sap.example".to_owned()],
+                },
+                RoleCollectionRecord {
+                    name: "BookshopAdministrator".to_owned(),
+                    description: "Administrator role collection for Bookshop CAP service"
+                        .to_owned(),
+                    is_read_only: false,
+                    roles: vec!["Bookshop Admin".to_owned()],
+                    users: vec!["admin@sap.example".to_owned()],
+                },
+            ],
         }],
         destinations,
         cloud_connector_mappings,
@@ -1100,16 +1193,48 @@ fn synthetic_credentials(
                 "serviceDisplayName": "OAuth 2.0 service on SAP platform"
             })
         }
-        "hana" | "hana-cloud" => serde_json::json!({
-            "host": format!("simulated-sandbox-hana.{region}.hanacloud.ondemand.com"),
-            "port": "443",
-            "schema": format!("SIM_{}", id.to_ascii_uppercase().replace('-', "_")),
-            "user": format!("simulated-sandbox-hdi-user-{id}"),
-            "password": format!("simulated-sandbox-hdi-pass-{id}"),
-            "hdi_user": format!("simulated-sandbox-hdi-dt-{id}"),
-            "hdi_password": format!("simulated-sandbox-hdi-dt-pass-{id}"),
-            "driver": "com.sap.db.jdbc.Driver"
-        }),
+        "hana-cloud" => {
+            let host = format!("simulated-sandbox-{id}.{region}.hanacloud.ondemand.com");
+            let db_id = deterministic_uuid(&format!("hana-cloud:{id}:{region}"));
+            let memory_gb = inst
+                .parameters
+                .pointer("/data/memory")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(32);
+            serde_json::json!({
+                "host": host,
+                "port": "443",
+                "sqlEndpoint": format!("{host}:443"),
+                "database_id": db_id,
+                "user": format!("simulated-sandbox-dbadmin-{id}"),
+                "password": format!("simulated-sandbox-hana-pass-{id}"),
+                "certificate": "-----BEGIN CERTIFICATE-----\nSIMULATED-SANDBOX-HANA-CLOUD\n-----END CERTIFICATE-----",
+                "driver": "com.sap.db.jdbc.Driver",
+                "url": format!("jdbc:sap://{host}:443?encrypt=true"),
+                "encrypt": true,
+                "memoryGB": memory_gb,
+                "status": inst.status,
+                "serviceDisplayName": "SAP HANA Cloud"
+            })
+        }
+        "hana" => {
+            let host = format!("simulated-sandbox-hana.{region}.hanacloud.ondemand.com");
+            let schema = format!("SIM_{}", id.to_ascii_uppercase().replace('-', "_"));
+            serde_json::json!({
+                "host": host,
+                "port": "443",
+                "schema": schema,
+                "user": format!("simulated-sandbox-hdi-user-{id}"),
+                "password": format!("simulated-sandbox-hdi-pass-{id}"),
+                "hdi_user": format!("simulated-sandbox-hdi-dt-{id}"),
+                "hdi_password": format!("simulated-sandbox-hdi-dt-pass-{id}"),
+                "certificate": "-----BEGIN CERTIFICATE-----\nSIMULATED-SANDBOX-HDI\n-----END CERTIFICATE-----",
+                "driver": "com.sap.db.jdbc.Driver",
+                "url": format!("jdbc:sap://{host}:443?encrypt=true&currentschema={schema}"),
+                "encrypt": true,
+                "serviceDisplayName": "SAP HANA Cloud"
+            })
+        }
         "postgresql-db" | "postgresql" => serde_json::json!({
             "hostname": format!("simulated-sandbox-pg.{region}.postgres.ondemand.com"),
             "port": 5432,

@@ -248,7 +248,34 @@ impl CdsField {
     }
 
     pub fn is_common_code_list(&self) -> bool {
-        matches!(self.type_name.as_str(), "Currency" | "Country" | "Language")
+        let short = self
+            .type_name
+            .rsplit('.')
+            .next()
+            .unwrap_or(&self.type_name);
+        matches!(short, "Currency" | "Country" | "Language")
+    }
+
+    /// Resolve the navigation target entity name, including implicit targets for
+    /// `@sap/cds/common` code-list types (`Country`, `Currency`, `Language`).
+    pub fn effective_target(&self) -> Option<&str> {
+        if let Some(r) = self.redirected_to.as_deref() {
+            return Some(r);
+        }
+        if let Some(t) = self.target.as_deref() {
+            return Some(t);
+        }
+        let short = self
+            .type_name
+            .rsplit('.')
+            .next()
+            .unwrap_or(&self.type_name);
+        match short {
+            "Country" => Some("sap.common.Countries"),
+            "Currency" => Some("sap.common.Currencies"),
+            "Language" => Some("sap.common.Languages"),
+            _ => None,
+        }
     }
 
     /// Column name materialized in SQL tables for single associations or common code lists.
@@ -775,6 +802,91 @@ impl CdsModel {
         xml.push_str("  </edmx:DataServices>\n");
         xml.push_str("</edmx:Edmx>\n");
         xml
+    }
+
+    /// Collect all non-builtin custom role names referenced in `@requires` and `@restrict` (`to`)
+    /// annotations across services, entities, and actions.
+    pub fn collect_custom_roles(&self) -> Vec<String> {
+        let mut seen_lower = std::collections::BTreeSet::new();
+        let mut roles = Vec::new();
+        let mut collect_from = |anns: &BTreeMap<String, Value>| {
+            if let Some(req) = annotation_get(anns, "requires") {
+                push_custom_roles_from_value(req, &mut seen_lower, &mut roles);
+            }
+            if let Some(rest) = annotation_get(anns, "restrict") {
+                let rules: Vec<&Value> = match rest {
+                    Value::Array(arr) => arr.iter().collect(),
+                    Value::Object(_) => vec![rest],
+                    _ => Vec::new(),
+                };
+                for rule in rules {
+                    if let Some(to_val) = rule.get("to") {
+                        push_custom_roles_from_value(to_val, &mut seen_lower, &mut roles);
+                    }
+                }
+            }
+        };
+
+        for ent in self.entities.values() {
+            collect_from(&ent.annotations);
+            for act in &ent.actions {
+                collect_from(&act.annotations);
+            }
+        }
+        for svc in self.services.values() {
+            collect_from(&svc.annotations);
+            for ent in &svc.entities {
+                collect_from(&ent.annotations);
+                for act in &ent.actions {
+                    collect_from(&act.annotations);
+                }
+            }
+            for act in &svc.actions {
+                collect_from(&act.annotations);
+            }
+        }
+        roles.sort_by_key(|a| a.to_ascii_lowercase());
+        roles
+    }
+
+    /// Compile CDS `@requires` / `@restrict` role references into an SAP XSUAA `xs-security.json`
+    /// descriptor (`cds compile --to xsuaa`).
+    pub fn to_xsuaa_json(&self, app_name: &str) -> String {
+        let clean_app = app_name.trim();
+        let xsappname = if clean_app.is_empty() {
+            "cap-app"
+        } else {
+            clean_app
+        };
+        let roles = self.collect_custom_roles();
+        let scopes: Vec<Value> = roles
+            .iter()
+            .map(|r| {
+                json!({
+                    "name": format!("$XSAPPNAME.{r}"),
+                    "description": r,
+                })
+            })
+            .collect();
+        let role_templates: Vec<Value> = roles
+            .iter()
+            .map(|r| {
+                json!({
+                    "name": r,
+                    "description": "generated",
+                    "scope-references": [format!("$XSAPPNAME.{r}")],
+                    "attribute-references": [],
+                })
+            })
+            .collect();
+        let doc = json!({
+            "xsappname": xsappname,
+            "tenant-mode": "dedicated",
+            "scopes": scopes,
+            "attributes": [],
+            "role-templates": role_templates,
+        });
+        serde_json::to_string_pretty(&doc).unwrap_or_else(|_| doc.to_string())
     }
 
     fn concrete_entities(&self) -> Vec<&CdsEntity> {
@@ -3286,10 +3398,15 @@ pub fn parse_cds_workspace(files: &[WorkspaceFile]) -> (CdsModel, Vec<Playground
         }
     });
 
-    for file in cds_files {
+    for file in &cds_files {
         let mut parser = FileParser::new(&file.name, &file.content);
         parser.parse_file(&mut model, &mut extends, &mut annotates);
         diagnostics.extend(parser.diagnostics);
+    }
+
+    // Auto-register built-in `@sap/cds/common` & `@sap/cds-common-content` entities when referenced
+    if workspace_references_sap_common(&cds_files, &model) {
+        register_common_entities(&mut model);
     }
 
     // Apply `extend` directives
@@ -3574,7 +3691,220 @@ fn resolve_view_entity_fields(ent: &mut CdsEntity, base_entities: &BTreeMap<Stri
     }
 }
 
+fn push_custom_roles_from_value(
+    val: &Value,
+    seen_lower: &mut std::collections::BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    let mut push_one = |s: &str| {
+        let trimmed = s.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty()
+            || trimmed == "*"
+            || matches!(
+                lower.as_str(),
+                "authenticated-user"
+                    | "any"
+                    | "system-user"
+                    | "internal-user"
+                    | "identified-user"
+            )
+        {
+            return;
+        }
+        if seen_lower.insert(lower) {
+            out.push(trimmed.to_owned());
+        }
+    };
+    match val {
+        Value::String(s) => push_one(s),
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push_one(s);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn workspace_references_sap_common(cds_files: &[&WorkspaceFile], model: &CdsModel) -> bool {
+    const COMMON_MARKERS: &[&str] = &[
+        "@sap/cds-common-content",
+        "sap.common.countries",
+        "sap.common.currencies",
+        "sap.common.languages",
+    ];
+    for file in cds_files {
+        let lower = file.content.to_ascii_lowercase();
+        if COMMON_MARKERS.iter().any(|m| lower.contains(m)) {
+            return true;
+        }
+    }
+    let has_code_list_field = |fields: &[CdsField]| -> bool {
+        fields.iter().any(|f| {
+            f.is_common_code_list()
+                || f.target.as_deref().is_some_and(|t| {
+                    let tl = t.to_ascii_lowercase();
+                    tl.starts_with("sap.common.")
+                })
+        })
+    };
+    for ent in model.entities.values() {
+        if has_code_list_field(&ent.fields) {
+            return true;
+        }
+        if ent
+            .projection_on
+            .as_deref()
+            .is_some_and(|p| p.to_ascii_lowercase().starts_with("sap.common."))
+        {
+            return true;
+        }
+    }
+    for svc in model.services.values() {
+        for ent in &svc.entities {
+            if has_code_list_field(&ent.fields) {
+                return true;
+            }
+            if ent
+                .projection_on
+                .as_deref()
+                .is_some_and(|p| p.to_ascii_lowercase().starts_with("sap.common."))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn register_common_entities(model: &mut CdsModel) {
+    let common_defs = [
+        (
+            "sap.common.Countries",
+            "Countries",
+            vec![
+                CdsField {
+                    name: "code".to_owned(),
+                    is_key: true,
+                    type_name: "String".to_owned(),
+                    type_args: vec!["3".to_owned()],
+                    not_null: true,
+                    ..CdsField::default()
+                },
+                CdsField {
+                    name: "name".to_owned(),
+                    type_name: "String".to_owned(),
+                    type_args: vec!["255".to_owned()],
+                    ..CdsField::default()
+                },
+                CdsField {
+                    name: "descr".to_owned(),
+                    type_name: "String".to_owned(),
+                    type_args: vec!["1000".to_owned()],
+                    ..CdsField::default()
+                },
+            ],
+        ),
+        (
+            "sap.common.Currencies",
+            "Currencies",
+            vec![
+                CdsField {
+                    name: "code".to_owned(),
+                    is_key: true,
+                    type_name: "String".to_owned(),
+                    type_args: vec!["3".to_owned()],
+                    not_null: true,
+                    ..CdsField::default()
+                },
+                CdsField {
+                    name: "name".to_owned(),
+                    type_name: "String".to_owned(),
+                    type_args: vec!["255".to_owned()],
+                    ..CdsField::default()
+                },
+                CdsField {
+                    name: "descr".to_owned(),
+                    type_name: "String".to_owned(),
+                    type_args: vec!["1000".to_owned()],
+                    ..CdsField::default()
+                },
+                CdsField {
+                    name: "symbol".to_owned(),
+                    type_name: "String".to_owned(),
+                    type_args: vec!["5".to_owned()],
+                    ..CdsField::default()
+                },
+            ],
+        ),
+        (
+            "sap.common.Languages",
+            "Languages",
+            vec![
+                CdsField {
+                    name: "code".to_owned(),
+                    is_key: true,
+                    type_name: "String".to_owned(),
+                    type_args: vec!["14".to_owned()],
+                    not_null: true,
+                    ..CdsField::default()
+                },
+                CdsField {
+                    name: "name".to_owned(),
+                    type_name: "String".to_owned(),
+                    type_args: vec!["255".to_owned()],
+                    ..CdsField::default()
+                },
+                CdsField {
+                    name: "descr".to_owned(),
+                    type_name: "String".to_owned(),
+                    type_args: vec!["1000".to_owned()],
+                    ..CdsField::default()
+                },
+            ],
+        ),
+    ];
+
+    for (full_name, short_name, fields) in common_defs {
+        model
+            .entities
+            .entry(full_name.to_owned())
+            .or_insert_with(|| CdsEntity {
+                name: full_name.to_owned(),
+                short_name: short_name.to_owned(),
+                namespace: Some("sap.common".to_owned()),
+                fields,
+                source_file: "@sap/cds/common".to_owned(),
+                ..CdsEntity::default()
+            });
+    }
+}
+
 fn register_common_aspects(model: &mut CdsModel) {
+    model.aspects.insert(
+        "sap.common.CodeList".to_owned(),
+        CdsAspect {
+            name: "sap.common.CodeList".to_owned(),
+            fields: vec![
+                CdsField {
+                    name: "name".to_owned(),
+                    type_name: "String".to_owned(),
+                    type_args: vec!["255".to_owned()],
+                    ..CdsField::default()
+                },
+                CdsField {
+                    name: "descr".to_owned(),
+                    type_name: "String".to_owned(),
+                    type_args: vec!["1000".to_owned()],
+                    ..CdsField::default()
+                },
+            ],
+            annotations: BTreeMap::new(),
+        },
+    );
     model.aspects.insert(
         "cuid".to_owned(),
         CdsAspect {

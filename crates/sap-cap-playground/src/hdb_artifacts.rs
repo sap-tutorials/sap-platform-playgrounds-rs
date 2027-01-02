@@ -30,6 +30,38 @@ pub struct HdbColumn {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HdbJoinMapping {
+    pub source_table_hint: String,
+    pub source_col: String,
+    pub target_col: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HdbJoinSpec {
+    pub left_table: String,
+    pub right_table: String,
+    pub left_col: String,
+    pub right_col: String,
+    pub join_type: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mappings: Vec<HdbJoinMapping>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HdbProcedure {
+    pub name: String,
+    pub source_file: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select_sql: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HdbArtifact {
     pub name: String,
     pub kind: HdbArtifactKind,
@@ -42,6 +74,8 @@ pub struct HdbArtifact {
     pub where_expr: Option<CdsExpr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<HdbJoinSpec>,
 }
 
 impl HdbArtifact {
@@ -230,6 +264,7 @@ pub fn parse_hdbview(file_name: &str, sql: &str) -> Option<HdbArtifact> {
         select_all,
         where_expr,
         group_by,
+        join: None,
     })
 }
 
@@ -378,20 +413,13 @@ pub fn parse_hdbcalculationview(file_name: &str, xml: &str) -> Option<HdbArtifac
     // Extract inner text elements like `<resourceUri>...</resourceUri>` and `<formula>...</formula>`
     let resource_uris = extract_xml_element_texts(xml, "resourceUri");
     let filter_texts = extract_xml_element_texts(xml, "filter");
+    let ds_uri_map = extract_datasource_uri_map(xml);
 
     let mut cur_col: Option<PendingCalcCol> = None;
     let mut saw_resource_uri_for_ds = false;
 
     for uri in &resource_uris {
-        let cleaned = uri
-            .trim()
-            .rsplit('/')
-            .next()
-            .unwrap_or(uri.trim())
-            .rsplit('.')
-            .next()
-            .unwrap_or(uri.trim());
-        let ident = clean_sql_ident(cleaned);
+        let ident = clean_resource_uri(uri);
         if !ident.is_empty() && !source_tables.contains(&ident) {
             source_tables.push(ident);
             saw_resource_uri_for_ds = true;
@@ -401,15 +429,45 @@ pub fn parse_hdbcalculationview(file_name: &str, xml: &str) -> Option<HdbArtifac
     // Also inspect formulas scoped to each attribute/measure tag in XML text order
     let formula_map = extract_scoped_formulas(xml);
 
+    // JoinView parsing state
+    let mut in_calc_view = false;
+    let mut cur_cv_is_join = false;
+    let mut cur_cv_join_type = "inner".to_owned();
+    let mut cur_cv_inputs: Vec<PendingJoinInput> = Vec::new();
+    let mut cur_input_idx: Option<usize> = None;
+    let mut cur_cv_join_attrs: Vec<String> = Vec::new();
+    let mut cur_cv_view_attrs: Vec<String> = Vec::new();
+    let mut join_spec: Option<HdbJoinSpec> = None;
+
     for tag in &tags {
         let local = xml_local_name(&tag.name);
         if tag.is_closing {
-            if matches!(
-                local.to_ascii_lowercase().as_str(),
-                "attribute" | "measure" | "calculatedattribute" | "calculatedmeasure"
-            ) && let Some(p) = cur_col.take()
-            {
-                push_calc_column(&mut columns, p);
+            match local.to_ascii_lowercase().as_str() {
+                "attribute" | "measure" | "calculatedattribute" | "calculatedmeasure" => {
+                    if let Some(p) = cur_col.take() {
+                        push_calc_column(&mut columns, p);
+                    }
+                }
+                "input" => {
+                    cur_input_idx = None;
+                }
+                "calculationview" => {
+                    if in_calc_view
+                        && join_spec.is_none()
+                        && cur_cv_inputs.len() >= 2
+                        && (cur_cv_is_join || !cur_cv_join_attrs.is_empty())
+                    {
+                        join_spec = build_join_spec(
+                            &cur_cv_inputs,
+                            &cur_cv_join_attrs,
+                            &cur_cv_join_type,
+                        );
+                    }
+                    in_calc_view = false;
+                    cur_cv_is_join = false;
+                    cur_input_idx = None;
+                }
+                _ => {}
             }
             continue;
         }
@@ -424,10 +482,77 @@ pub fn parse_hdbcalculationview(file_name: &str, xml: &str) -> Option<HdbArtifac
                 }
             }
             "datasource" => {
-                if !saw_resource_uri_for_ds && let Some(id) = tag.attr("id") {
+                if !saw_resource_uri_for_ds
+                    && let Some(id) = tag.attr("id")
+                {
                     let clean = clean_sql_ident(id.rsplit('.').next().unwrap_or(id));
                     if !clean.is_empty() && !source_tables.contains(&clean) {
                         source_tables.push(clean);
+                    }
+                }
+            }
+            "calculationview" => {
+                in_calc_view = !tag.is_self_closing;
+                cur_cv_is_join = tag
+                    .attr("xsi:type")
+                    .or_else(|| tag.attr("type"))
+                    .is_some_and(|t| t.to_ascii_lowercase().contains("joinview"));
+                let jt = tag
+                    .attr("joinType")
+                    .unwrap_or("inner")
+                    .to_ascii_lowercase();
+                cur_cv_join_type = if jt.contains("left") {
+                    "left".to_owned()
+                } else {
+                    "inner".to_owned()
+                };
+                cur_cv_inputs.clear();
+                cur_input_idx = None;
+                cur_cv_join_attrs.clear();
+            }
+            "viewattribute" if in_calc_view => {
+                if let Some(id) = tag.attr("id") {
+                    let clean = clean_sql_ident(id);
+                    if !clean.is_empty() && !cur_cv_view_attrs.contains(&clean) {
+                        cur_cv_view_attrs.push(clean);
+                    }
+                }
+            }
+            "input" if in_calc_view => {
+                if let Some(node_raw) = tag.attr("node") {
+                    let node_id = node_raw.trim().trim_start_matches('#');
+                    let resolved_table = ds_uri_map
+                        .get(&node_id.to_ascii_lowercase())
+                        .cloned()
+                        .unwrap_or_else(|| clean_resource_uri(node_id));
+                    if !resolved_table.is_empty() && !source_tables.contains(&resolved_table) {
+                        source_tables.push(resolved_table.clone());
+                    }
+                    cur_cv_inputs.push(PendingJoinInput {
+                        table: resolved_table,
+                        mappings: Vec::new(),
+                    });
+                    if !tag.is_self_closing {
+                        cur_input_idx = Some(cur_cv_inputs.len() - 1);
+                    }
+                }
+            }
+            "mapping" if in_calc_view => {
+                if let Some(idx) = cur_input_idx
+                    && let (Some(src), Some(tgt)) = (tag.attr("source"), tag.attr("target"))
+                {
+                    let src_clean = clean_sql_ident(src);
+                    let tgt_clean = clean_sql_ident(tgt);
+                    if !src_clean.is_empty() && !tgt_clean.is_empty() {
+                        cur_cv_inputs[idx].mappings.push((src_clean, tgt_clean));
+                    }
+                }
+            }
+            "joinattribute" if in_calc_view => {
+                if let Some(jname) = tag.attr("name") {
+                    let clean = clean_sql_ident(jname);
+                    if !clean.is_empty() {
+                        cur_cv_join_attrs.push(clean);
                     }
                 }
             }
@@ -438,6 +563,7 @@ pub fn parse_hdbcalculationview(file_name: &str, xml: &str) -> Option<HdbArtifac
                         id: id_str.clone(),
                         source_col: tag
                             .attr("columnName")
+                            .or_else(|| tag.attr("keyMapping"))
                             .or_else(|| tag.attr("source"))
                             .map(ToOwned::to_owned),
                         aggregation: None,
@@ -462,6 +588,7 @@ pub fn parse_hdbcalculationview(file_name: &str, xml: &str) -> Option<HdbArtifac
                         id: id_str.clone(),
                         source_col: tag
                             .attr("columnName")
+                            .or_else(|| tag.attr("measureMapping"))
                             .or_else(|| tag.attr("source"))
                             .map(ToOwned::to_owned),
                         aggregation: agg,
@@ -490,6 +617,21 @@ pub fn parse_hdbcalculationview(file_name: &str, xml: &str) -> Option<HdbArtifac
         push_calc_column(&mut columns, p);
     }
 
+    if columns.is_empty() && !cur_cv_view_attrs.is_empty() {
+        for va in cur_cv_view_attrs {
+            push_calc_column(
+                &mut columns,
+                PendingCalcCol {
+                    id: va.clone(),
+                    source_col: Some(va),
+                    aggregation: None,
+                    is_measure: false,
+                    formula: None,
+                },
+            );
+        }
+    }
+
     let where_expr = filter_texts
         .first()
         .and_then(|f| parse_cds_expr_str(&unquote_sql_idents(f)));
@@ -505,7 +647,270 @@ pub fn parse_hdbcalculationview(file_name: &str, xml: &str) -> Option<HdbArtifac
         select_all,
         where_expr,
         group_by: Vec::new(),
+        join: join_spec,
     })
+}
+
+struct PendingJoinInput {
+    table: String,
+    mappings: Vec<(String, String)>, // (source_col, target_col)
+}
+
+fn build_join_spec(
+    inputs: &[PendingJoinInput],
+    join_attrs: &[String],
+    join_type: &str,
+) -> Option<HdbJoinSpec> {
+    if inputs.len() < 2 {
+        return None;
+    }
+    let left = &inputs[0];
+    let right = &inputs[1];
+    let join_target = join_attrs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "ID".to_owned());
+
+    let left_col = left
+        .mappings
+        .iter()
+        .find(|(_, tgt)| tgt.eq_ignore_ascii_case(&join_target))
+        .map(|(src, _)| src.clone())
+        .unwrap_or_else(|| join_target.clone());
+    let right_col = right
+        .mappings
+        .iter()
+        .find(|(_, tgt)| tgt.eq_ignore_ascii_case(&join_target))
+        .map(|(src, _)| src.clone())
+        .unwrap_or_else(|| join_target.clone());
+
+    let mut mappings = Vec::new();
+    for (src, tgt) in &left.mappings {
+        mappings.push(HdbJoinMapping {
+            source_table_hint: "left".to_owned(),
+            source_col: src.clone(),
+            target_col: tgt.clone(),
+        });
+    }
+    for (src, tgt) in &right.mappings {
+        mappings.push(HdbJoinMapping {
+            source_table_hint: "right".to_owned(),
+            source_col: src.clone(),
+            target_col: tgt.clone(),
+        });
+    }
+
+    Some(HdbJoinSpec {
+        left_table: left.table.clone(),
+        right_table: right.table.clone(),
+        left_col,
+        right_col,
+        join_type: join_type.to_owned(),
+        mappings,
+    })
+}
+
+fn clean_resource_uri(uri: &str) -> String {
+    let cleaned = uri
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or(uri.trim())
+        .rsplit('.')
+        .next()
+        .unwrap_or(uri.trim());
+    clean_sql_ident(cleaned)
+}
+
+fn extract_datasource_uri_map(xml: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    let lower = xml.to_ascii_lowercase();
+    let open_pat = "<datasource";
+    let close_pat = "</datasource>";
+    let mut offset = 0;
+
+    while let Some(rel) = lower[offset..].find(open_pat) {
+        let start = offset + rel;
+        let Some(gt_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let header = &xml[start..start + gt_rel + 1];
+        let parsed = scan_xml_tags(header);
+        let ds_id = parsed.first().and_then(|t| t.attr("id")).map(ToOwned::to_owned);
+        if header.ends_with("/>") {
+            if let Some(id) = ds_id {
+                map.insert(id.to_ascii_lowercase(), clean_resource_uri(&id));
+            }
+            offset = start + gt_rel + 1;
+            continue;
+        }
+        let body_start = start + gt_rel + 1;
+        let Some(end_rel) = lower[body_start..].find(close_pat) else {
+            break;
+        };
+        let body = &xml[body_start..body_start + end_rel];
+        if let Some(id) = ds_id {
+            let uri = extract_xml_element_texts(body, "resourceUri")
+                .into_iter()
+                .next()
+                .map(|u| clean_resource_uri(&u))
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| clean_resource_uri(&id));
+            map.insert(id.to_ascii_lowercase(), uri);
+        }
+        offset = body_start + end_rel + close_pat.len();
+    }
+    map
+}
+
+// ---------------------------------------------------------------------------
+// `.hdbprocedure` SQLScript Parser
+// ---------------------------------------------------------------------------
+
+/// Parse all `.hdbprocedure` files in the workspace.
+pub fn parse_hdb_procedures(files: &[WorkspaceFile]) -> Vec<HdbProcedure> {
+    let mut out = Vec::new();
+    for file in files {
+        if file.name.to_ascii_lowercase().ends_with(".hdbprocedure")
+            && let Some(proc) = parse_hdbprocedure(&file.name, &file.content)
+        {
+            out.push(proc);
+        }
+    }
+    out
+}
+
+pub fn parse_hdbprocedure(file_name: &str, sql: &str) -> Option<HdbProcedure> {
+    let cleaned = strip_sql_comments(sql);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let upper = trimmed.to_ascii_uppercase();
+    let proc_name = extract_procedure_name(trimmed, &upper).unwrap_or_else(|| file_stem(file_name));
+
+    // Extract body between BEGIN and the last END
+    let body = if let Some(begin_pos) = find_keyword_ci(&upper, "BEGIN") {
+        let after_begin = &trimmed[begin_pos + "BEGIN".len()..];
+        let after_upper = after_begin.to_ascii_uppercase();
+        if let Some(end_pos) = find_last_keyword_ci(&after_upper, "END") {
+            after_begin[..end_pos].trim().to_owned()
+        } else {
+            after_begin.trim().to_owned()
+        }
+    } else {
+        trimmed.to_owned()
+    };
+
+    let body_upper = body.to_ascii_uppercase();
+    let sleep_seconds = extract_sleep_seconds(&body_upper);
+    let select_sql = extract_procedure_select(&body, &body_upper);
+
+    Some(HdbProcedure {
+        name: proc_name,
+        source_file: file_name.to_owned(),
+        body,
+        sleep_seconds,
+        select_sql,
+    })
+}
+
+fn strip_sql_comments(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < n {
+        let b = bytes[i];
+        if !in_single && !in_double && b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if !in_single && !in_double && b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            out.push(' ');
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        }
+        let ch = sql[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn extract_procedure_name(sql: &str, upper: &str) -> Option<String> {
+    let pos = find_keyword_ci(upper, "PROCEDURE")?;
+    let after = sql[pos + "PROCEDURE".len()..].trim_start();
+    let end = after
+        .find(|c: char| c == '(' || c.is_whitespace())
+        .unwrap_or(after.len());
+    let raw = &after[..end];
+    let last_part = raw.rsplit('.').next().unwrap_or(raw);
+    let clean = clean_sql_ident(last_part);
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+fn find_last_keyword_ci(upper: &str, kw: &str) -> Option<usize> {
+    let bytes = upper.as_bytes();
+    let mut offset = 0;
+    let mut last = None;
+    while let Some(rel) = upper[offset..].find(kw) {
+        let pos = offset + rel;
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let end = pos + kw.len();
+        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            last = Some(pos);
+        }
+        offset = pos + 1;
+    }
+    last
+}
+
+fn extract_sleep_seconds(body_upper: &str) -> Option<u64> {
+    let idx = body_upper.find("SLEEP_SECONDS")?;
+    let after = &body_upper[idx + "SLEEP_SECONDS".len()..];
+    let open = after.find('(')?;
+    let rest = &after[open + 1..];
+    let close = rest.find(')')?;
+    rest[..close].trim().parse::<u64>().ok()
+}
+
+fn extract_procedure_select(body: &str, body_upper: &str) -> Option<String> {
+    let pos = find_keyword_ci(body_upper, "SELECT")?;
+    let rest = &body[pos..];
+    // Take up to the first top-level semicolon
+    let mut in_single = false;
+    let mut end = rest.len();
+    for (i, ch) in rest.char_indices() {
+        if ch == '\'' {
+            in_single = !in_single;
+        } else if ch == ';' && !in_single {
+            end = i;
+            break;
+        }
+    }
+    let stmt = rest[..end].trim();
+    if stmt.is_empty() {
+        None
+    } else {
+        Some(stmt.to_owned())
+    }
 }
 
 #[derive(Clone)]

@@ -4,7 +4,9 @@ use crate::cds_parser::{
     CdsBinOp, CdsEntity, CdsExpr, CdsModel, CdsUnaryOp, CdsViewDef, annotation_get,
     parse_cds_expr_str,
 };
-use crate::hdb_artifacts::{HdbArtifact, parse_hdb_artifacts};
+use crate::hdb_artifacts::{
+    HdbArtifact, HdbJoinSpec, HdbProcedure, parse_hdb_artifacts, parse_hdb_procedures,
+};
 use sap_playground_core::{
     MAX_DB_TABLE_ROWS, SandboxError, WorkspaceFile, bookshop_seed_tables, cosine_similarity,
     l2_distance,
@@ -43,6 +45,8 @@ pub enum FilterExpr {
     Contains(String, String),
     StartsWith(String, String),
     EndsWith(String, String),
+    Like(String, String),
+    In(String, Vec<Value>),
     Search(String),
     And(Box<FilterExpr>, Box<FilterExpr>),
     Or(Box<FilterExpr>, Box<FilterExpr>),
@@ -82,6 +86,8 @@ pub struct CapDatabase {
     aliases: BTreeMap<String, String>,
     /// Native SAP HANA Cloud `.hdbview` and `.hdbcalculationview` artifacts keyed by lowercase name.
     hdb_artifacts: BTreeMap<String, HdbArtifact>,
+    /// Native SAP HANA Cloud `.hdbprocedure` SQLScript artifacts keyed by lowercase name.
+    hdb_procedures: BTreeMap<String, HdbProcedure>,
     /// All workspace files normalized with forward slashes (for multi-file JS imports & TextLoader).
     workspace_files: BTreeMap<String, String>,
     /// Deterministic counter for auto-generated IDs on INSERT.
@@ -103,14 +109,19 @@ impl CapDatabase {
             tables: BTreeMap::new(),
             aliases: BTreeMap::new(),
             hdb_artifacts: BTreeMap::new(),
+            hdb_procedures: BTreeMap::new(),
             workspace_files,
             next_id_seq: 1,
         };
 
-        // 0. Parse native SAP HANA Cloud `.hdbview` & `.hdbcalculationview` artifacts
+        // 0. Parse native SAP HANA Cloud `.hdbview`, `.hdbcalculationview` & `.hdbprocedure` artifacts
         for art in parse_hdb_artifacts(files) {
             let key = art.name.to_ascii_lowercase();
             db.hdb_artifacts.insert(key, art);
+        }
+        for proc in parse_hdb_procedures(files) {
+            let key = proc.name.to_ascii_lowercase();
+            db.hdb_procedures.insert(key, proc);
         }
 
         // 1. Register empty tables for all concrete entities in the CDS model
@@ -207,7 +218,119 @@ impl CapDatabase {
                 .or_insert(key);
         }
 
+        // 4. Seed built-in `@sap/cds/common` code-list tables whenever registered & not overridden by CSV
+        db.seed_sap_common_tables(&csv_loaded_keys);
+
         Ok(db)
+    }
+
+    fn seed_sap_common_tables(&mut self, csv_loaded_keys: &BTreeSet<String>) {
+        type CommonSeed<'a> = (&'a str, &'a [&'a str], Vec<BTreeMap<String, Value>>);
+        let seeds: Vec<CommonSeed<'_>> = vec![
+            (
+                "sap.common.Countries",
+                &["code", "name", "descr"],
+                vec![
+                    BTreeMap::from([
+                        ("code".into(), json!("CA")),
+                        ("name".into(), json!("Canada")),
+                        ("descr".into(), json!("Canada")),
+                    ]),
+                    BTreeMap::from([
+                        ("code".into(), json!("US")),
+                        ("name".into(), json!("United States")),
+                        ("descr".into(), json!("United States")),
+                    ]),
+                    BTreeMap::from([
+                        ("code".into(), json!("DE")),
+                        ("name".into(), json!("Germany")),
+                        ("descr".into(), json!("Germany")),
+                    ]),
+                    BTreeMap::from([
+                        ("code".into(), json!("FR")),
+                        ("name".into(), json!("France")),
+                        ("descr".into(), json!("France")),
+                    ]),
+                    BTreeMap::from([
+                        ("code".into(), json!("GB")),
+                        ("name".into(), json!("United Kingdom")),
+                        ("descr".into(), json!("United Kingdom")),
+                    ]),
+                ],
+            ),
+            (
+                "sap.common.Currencies",
+                &["code", "name", "descr", "symbol"],
+                vec![
+                    BTreeMap::from([
+                        ("code".into(), json!("USD")),
+                        ("name".into(), json!("US Dollar")),
+                        ("descr".into(), json!("US Dollar")),
+                        ("symbol".into(), json!("$")),
+                    ]),
+                    BTreeMap::from([
+                        ("code".into(), json!("EUR")),
+                        ("name".into(), json!("Euro")),
+                        ("descr".into(), json!("Euro")),
+                        ("symbol".into(), json!("€")),
+                    ]),
+                    BTreeMap::from([
+                        ("code".into(), json!("GBP")),
+                        ("name".into(), json!("British Pound")),
+                        ("descr".into(), json!("British Pound")),
+                        ("symbol".into(), json!("£")),
+                    ]),
+                    BTreeMap::from([
+                        ("code".into(), json!("CAD")),
+                        ("name".into(), json!("Canadian Dollar")),
+                        ("descr".into(), json!("Canadian Dollar")),
+                        ("symbol".into(), json!("$")),
+                    ]),
+                ],
+            ),
+            (
+                "sap.common.Languages",
+                &["code", "name", "descr"],
+                vec![
+                    BTreeMap::from([
+                        ("code".into(), json!("en")),
+                        ("name".into(), json!("English")),
+                        ("descr".into(), json!("English")),
+                    ]),
+                    BTreeMap::from([
+                        ("code".into(), json!("de")),
+                        ("name".into(), json!("German")),
+                        ("descr".into(), json!("German")),
+                    ]),
+                    BTreeMap::from([
+                        ("code".into(), json!("fr")),
+                        ("name".into(), json!("French")),
+                        ("descr".into(), json!("French")),
+                    ]),
+                    BTreeMap::from([
+                        ("code".into(), json!("es")),
+                        ("name".into(), json!("Spanish")),
+                        ("descr".into(), json!("Spanish")),
+                    ]),
+                ],
+            ),
+        ];
+
+        for (qual_name, cols, rows) in seeds {
+            if let Some(key) = self.resolve_key(qual_name) {
+                if csv_loaded_keys.contains(&key) {
+                    continue;
+                }
+                if let Some(entry) = self.tables.get_mut(&key)
+                    && entry.rows.is_empty()
+                {
+                    if entry.columns.is_empty() {
+                        entry.columns = cols.iter().map(|c| (*c).to_owned()).collect();
+                    }
+                    entry.rows = rows;
+                }
+            }
+        }
     }
 
     pub fn workspace_files(&self) -> &BTreeMap<String, String> {
@@ -230,7 +353,12 @@ impl CapDatabase {
     }
 
     fn register_model_entity(&mut self, ent: &CdsEntity) -> String {
-        let canon = ent.short_name.to_ascii_lowercase();
+        let is_sap_common = ent.name.to_ascii_lowercase().starts_with("sap.common.");
+        let canon = if is_sap_common {
+            ent.name.to_ascii_lowercase()
+        } else {
+            ent.short_name.to_ascii_lowercase()
+        };
         let cols: Vec<String> = ent
             .fields
             .iter()
@@ -248,8 +376,14 @@ impl CapDatabase {
         let sql_name = ent.name.replace('.', "_").to_ascii_lowercase();
         self.aliases
             .insert(ent.name.to_ascii_lowercase(), canon.clone());
-        self.aliases
-            .insert(ent.short_name.to_ascii_lowercase(), canon.clone());
+        if is_sap_common {
+            self.aliases
+                .entry(ent.short_name.to_ascii_lowercase())
+                .or_insert_with(|| canon.clone());
+        } else {
+            self.aliases
+                .insert(ent.short_name.to_ascii_lowercase(), canon.clone());
+        }
         self.aliases.insert(sql_name.clone(), canon.clone());
 
         if ent.has_localized_fields() {
@@ -291,6 +425,10 @@ impl CapDatabase {
 
     pub fn hdb_artifacts(&self) -> &BTreeMap<String, HdbArtifact> {
         &self.hdb_artifacts
+    }
+
+    pub fn hdb_procedures(&self) -> &BTreeMap<String, HdbProcedure> {
+        &self.hdb_procedures
     }
 
     pub fn resolve_key(&self, entity_name: &str) -> Option<String> {
@@ -393,8 +531,7 @@ impl CapDatabase {
         {
             (self.evaluate_view_def(vd, model, 0)?, Some(ent))
         } else if let Some(art) = self.resolve_hdb_artifact(entity_name, cds_entity) {
-            let vd = art.to_cds_view_def();
-            (self.evaluate_view_def(&vd, model, 0)?, cds_entity)
+            (self.evaluate_hdb_artifact(art, model, 0)?, cds_entity)
         } else {
             let key = self
                 .resolve_key(entity_name)
@@ -600,6 +737,79 @@ impl CapDatabase {
         }
     }
 
+    fn evaluate_hdb_artifact(
+        &self,
+        art: &HdbArtifact,
+        model: &CdsModel,
+        depth: usize,
+    ) -> Result<Vec<BTreeMap<String, Value>>, DbError> {
+        if depth > 8 {
+            return Ok(Vec::new());
+        }
+        let vd = art.to_cds_view_def();
+        let Some(join) = &art.join else {
+            return self.evaluate_view_def(&vd, model, depth);
+        };
+        let joined_rows = self.evaluate_hdb_join(join, model, depth + 1)?;
+        Ok(project_view_rows(joined_rows, &vd))
+    }
+
+    fn load_rows_for_join_source(
+        &self,
+        table_name: &str,
+        model: &CdsModel,
+        depth: usize,
+    ) -> Result<Vec<BTreeMap<String, Value>>, DbError> {
+        if depth > 8 {
+            return Ok(Vec::new());
+        }
+        let src_ent = model.find_entity(table_name);
+        if let Some(se) = src_ent
+            && let Some(svd) = &se.view_def
+        {
+            return self.evaluate_view_def(svd, model, depth + 1);
+        }
+        if let Some(art) = self.resolve_hdb_artifact(table_name, src_ent) {
+            return self.evaluate_hdb_artifact(art, model, depth + 1);
+        }
+        let key = self
+            .resolve_key(table_name)
+            .ok_or_else(|| DbError::TableNotFound(table_name.to_owned()))?;
+        Ok(self.tables[&key].rows.clone())
+    }
+
+    fn evaluate_hdb_join(
+        &self,
+        join: &HdbJoinSpec,
+        model: &CdsModel,
+        depth: usize,
+    ) -> Result<Vec<BTreeMap<String, Value>>, DbError> {
+        let left_rows = self.load_rows_for_join_source(&join.left_table, model, depth)?;
+        let right_rows = self.load_rows_for_join_source(&join.right_table, model, depth)?;
+        let is_left_join = join.join_type.to_ascii_lowercase().starts_with("left");
+        let mut out = Vec::new();
+
+        for lrow in &left_rows {
+            let lval = get_field_ci(lrow, &join.left_col);
+            let mut matched_any = false;
+            for rrow in &right_rows {
+                let rval = get_field_ci(rrow, &join.right_col);
+                let is_match = match (lval, rval) {
+                    (Some(a), Some(b)) if !a.is_null() && !b.is_null() => values_equal(a, b),
+                    _ => false,
+                };
+                if is_match {
+                    matched_any = true;
+                    out.push(merge_joined_row(lrow, Some(rrow), join));
+                }
+            }
+            if !matched_any && is_left_join {
+                out.push(merge_joined_row(lrow, None, join));
+            }
+        }
+        Ok(out)
+    }
+
     fn evaluate_view_def(
         &self,
         vd: &CdsViewDef,
@@ -615,7 +825,7 @@ impl CapDatabase {
         {
             self.evaluate_view_def(svd, model, depth + 1)?
         } else if let Some(art) = self.resolve_hdb_artifact(&vd.source, src_ent) {
-            self.evaluate_view_def(&art.to_cds_view_def(), model, depth + 1)?
+            self.evaluate_hdb_artifact(art, model, depth + 1)?
         } else {
             let key = self
                 .resolve_key(&vd.source)
@@ -626,93 +836,19 @@ impl CapDatabase {
         let src_alias = vd.source_alias.as_deref();
         let needs_assoc_expand = view_needs_assoc_expand(vd, src_alias);
 
-        // 1. Pre-expand associations if view references association path expressions (e.g. author.name)
-        //    and apply `WHERE` filter.
-        let mut filtered: Vec<BTreeMap<String, Value>> = Vec::new();
-        for mut row in raw_source_rows {
-            if needs_assoc_expand {
-                self.expand_all_single_associations(&mut row, src_ent, model);
-            }
-            if let Some(w) = &vd.where_expr
-                && !cds_val_truthy(&evaluate_cds_expr_with_alias(w, &row, src_alias))
-            {
-                continue;
-            }
-            filtered.push(row);
-        }
+        let prepared_rows: Vec<BTreeMap<String, Value>> = if needs_assoc_expand {
+            raw_source_rows
+                .into_iter()
+                .map(|mut row| {
+                    self.expand_all_single_associations(&mut row, src_ent, model);
+                    row
+                })
+                .collect()
+        } else {
+            raw_source_rows
+        };
 
-        // 2. Check if grouped / aggregated
-        let has_agg =
-            !vd.group_by.is_empty() || vd.columns.iter().any(|c| expr_has_aggregate(&c.expr));
-
-        if has_agg {
-            let mut groups: Vec<(String, Vec<BTreeMap<String, Value>>)> = Vec::new();
-            let mut group_idx: BTreeMap<String, usize> = BTreeMap::new();
-
-            if vd.group_by.is_empty() {
-                groups.push(("__all__".to_owned(), filtered));
-            } else {
-                for row in filtered {
-                    let gkey = vd
-                        .group_by
-                        .iter()
-                        .map(|gb| {
-                            let path = strip_source_alias_str(gb, src_alias);
-                            value_to_string(get_field_ci(&row, path))
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\u{1f}");
-                    if let Some(&idx) = group_idx.get(&gkey) {
-                        groups[idx].1.push(row);
-                    } else {
-                        let idx = groups.len();
-                        group_idx.insert(gkey.clone(), idx);
-                        groups.push((gkey, vec![row]));
-                    }
-                }
-            }
-
-            let mut result_rows = Vec::with_capacity(groups.len());
-            for (_gkey, grows) in groups {
-                if grows.is_empty() && !vd.group_by.is_empty() {
-                    continue;
-                }
-                let mut out_row = BTreeMap::new();
-                for col in &vd.columns {
-                    let val = evaluate_cds_expr_on_group(&col.expr, &grows, src_alias);
-                    out_row.insert(col.alias.clone(), val);
-                }
-                if let Some(having) = &vd.having_expr {
-                    // Evaluate HAVING against both aggregated output aliases and group expressions
-                    let hv = evaluate_having_expr(having, &out_row, &grows, src_alias);
-                    if !cds_val_truthy(&hv) {
-                        continue;
-                    }
-                }
-                result_rows.push(out_row);
-            }
-            return Ok(result_rows);
-        }
-
-        // 3. Non-aggregated row projection
-        let mut out_rows = Vec::with_capacity(filtered.len());
-        for row in filtered {
-            let mut out_row = if vd.select_all {
-                let mut base = row.clone();
-                for ex in &vd.excluding {
-                    base.retain(|k, _| !k.eq_ignore_ascii_case(ex));
-                }
-                base
-            } else {
-                BTreeMap::new()
-            };
-            for col in &vd.columns {
-                let val = evaluate_cds_expr_with_alias(&col.expr, &row, src_alias);
-                out_row.insert(col.alias.clone(), val);
-            }
-            out_rows.push(out_row);
-        }
-        Ok(out_rows)
+        Ok(project_view_rows(prepared_rows, vd))
     }
 
     /// Insert one or more rows into `entity_name`, enforcing `MAX_DB_TABLE_ROWS` and applying CDS defaults.
@@ -890,6 +1026,291 @@ impl CapDatabase {
         Ok(before - table.rows.len())
     }
 
+    /// Execute raw SQL (`CALL "proc"(...)` or `SELECT <cols|*|COUNT(*)> FROM <table> [WHERE ...] [ORDER BY ...] [LIMIT ...]`)
+    /// against the in-memory `CapDatabase` and parsed `.hdbprocedure` / `.hdbcalculationview` artifacts.
+    pub fn execute_raw_sql(
+        &mut self,
+        sql: &str,
+        params: &Value,
+    ) -> Result<(Value, Vec<String>), String> {
+        let substituted = substitute_sql_params(sql, params);
+        let trimmed = substituted.trim().trim_end_matches(';').trim();
+        if trimmed.is_empty() {
+            return Ok((Value::Null, Vec::new()));
+        }
+        let upper = trimmed.to_ascii_uppercase();
+
+        // 1. SQLScript `CALL "proc_name"(...)`
+        if upper.starts_with("CALL ")
+            || upper.starts_with("CALL\t")
+            || upper.starts_with("CALL\n")
+        {
+            let rest = trimmed[4..].trim();
+            let name_end = rest
+                .find(|c: char| c == '(' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            let raw_name = &rest[..name_end];
+            let short_name = raw_name.rsplit('.').next().unwrap_or(raw_name);
+            let clean_name = short_name
+                .trim()
+                .trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'));
+            let key = clean_name.to_ascii_lowercase();
+
+            if let Some(proc) = self.hdb_procedures.get(&key).cloned() {
+                if let Some(secs) = proc.sleep_seconds {
+                    let log = format!(
+                        "Simulated SQLSCRIPT_SYNC:SLEEP_SECONDS({secs}) completed in sandbox"
+                    );
+                    let res = json!({
+                        "procedure": proc.name,
+                        "status": "OK",
+                        "simulatedSleepSeconds": secs
+                    });
+                    return Ok((res, vec![log]));
+                }
+                if let Some(sel_sql) = &proc.select_sql {
+                    return self.execute_raw_sql(sel_sql, params);
+                }
+                return Ok((
+                    json!({ "procedure": proc.name, "status": "OK" }),
+                    vec![format!("Executed SQLScript procedure '{}'", proc.name)],
+                ));
+            }
+            return Err(format!(
+                "SQLScript procedure '{clean_name}' not found in workspace"
+            ));
+        }
+
+        // 2. Raw SQL `SELECT <cols|*|COUNT(*)> FROM <table> [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`
+        if upper.starts_with("SELECT ")
+            || upper.starts_with("SELECT\t")
+            || upper.starts_with("SELECT\n")
+        {
+            let after_select = trimmed[6..].trim();
+            let after_select_upper = after_select.to_ascii_uppercase();
+            let from_pos = find_sql_keyword_outside_quotes(&after_select_upper, "FROM")
+                .ok_or_else(|| "Invalid SQL SELECT statement: missing FROM clause".to_owned())?;
+
+            let select_list = after_select[..from_pos].trim();
+            let after_from = after_select[from_pos + 4..].trim();
+            let after_from_upper = after_from.to_ascii_uppercase();
+
+            let where_pos = find_sql_keyword_outside_quotes(&after_from_upper, "WHERE");
+            let order_pos = find_sql_keyword_outside_quotes(&after_from_upper, "ORDER BY");
+            let limit_pos = find_sql_keyword_outside_quotes(&after_from_upper, "LIMIT");
+            let offset_pos = find_sql_keyword_outside_quotes(&after_from_upper, "OFFSET");
+
+            let from_end = [where_pos, order_pos, limit_pos, offset_pos]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(after_from.len());
+            let from_part = after_from[..from_end].trim();
+            let raw_table = from_part
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c| matches!(c, '"' | '`' | '[' | ']' | ';'));
+            if raw_table.is_empty() {
+                return Err("Invalid SQL SELECT statement: missing table name".to_owned());
+            }
+
+            let mut rows = self.load_raw_sql_table_rows(raw_table)?;
+
+            // WHERE clause
+            if let Some(wp) = where_pos {
+                let wstart = wp + 5;
+                let wend = [order_pos, limit_pos, offset_pos]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&p| p > wstart)
+                    .min()
+                    .unwrap_or(after_from.len());
+                let wclause = after_from[wstart..wend].trim();
+                if !wclause.is_empty() {
+                    let filter = parse_sql_where_filter(wclause, None)?;
+                    rows.retain(|r| eval_filter(&filter, r));
+                }
+            }
+
+            // ORDER BY clause
+            if let Some(op) = order_pos {
+                let ostart = op + 8;
+                let oend = [limit_pos, offset_pos]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&p| p > ostart)
+                    .min()
+                    .unwrap_or(after_from.len());
+                let oclause = after_from[ostart..oend].trim();
+                let mut orders = Vec::new();
+                for part in oclause.split(',') {
+                    let mut ws = part.split_whitespace();
+                    if let Some(col_raw) = ws.next() {
+                        let col = col_raw
+                            .trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'))
+                            .to_owned();
+                        let desc = ws.next().is_some_and(|d| d.eq_ignore_ascii_case("DESC"));
+                        if !col.is_empty() {
+                            orders.push(OrderBy {
+                                field: col,
+                                descending: desc,
+                            });
+                        }
+                    }
+                }
+                if !orders.is_empty() {
+                    rows.sort_by(|a, b| {
+                        for ob in &orders {
+                            let ord = compare_values(
+                                get_field_ci(a, &ob.field),
+                                get_field_ci(b, &ob.field),
+                            );
+                            if ord != Ordering::Equal {
+                                return if ob.descending { ord.reverse() } else { ord };
+                            }
+                        }
+                        Ordering::Equal
+                    });
+                }
+            }
+
+            // OFFSET / LIMIT
+            let offset = offset_pos.and_then(|pos| {
+                let start = pos + 6;
+                let end = limit_pos
+                    .filter(|&p| p > start)
+                    .unwrap_or(after_from.len());
+                after_from[start..end]
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+            });
+            let limit = limit_pos.and_then(|pos| {
+                let start = pos + 5;
+                let end = offset_pos
+                    .filter(|&p| p > start)
+                    .unwrap_or(after_from.len());
+                after_from[start..end]
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+            });
+
+            // Check COUNT(*) / COUNT(col)
+            let sel_upper = select_list.to_ascii_uppercase();
+            if sel_upper.starts_with("COUNT(") {
+                let (expr_part, alias_opt) = split_raw_sql_alias(select_list);
+                let col_key = alias_opt.unwrap_or_else(|| expr_part.to_owned());
+                let inner = expr_part
+                    .find('(')
+                    .and_then(|o| expr_part.rfind(')').map(|c| expr_part[o + 1..c].trim()))
+                    .unwrap_or("*");
+                let cnt = if inner == "*" {
+                    rows.len()
+                } else {
+                    let clean_col = inner.trim_matches(|c| matches!(c, '"' | '`'));
+                    rows.iter()
+                        .filter(|r| get_field_ci(r, clean_col).is_some_and(|v| !v.is_null()))
+                        .count()
+                };
+                let mut obj = serde_json::Map::new();
+                obj.insert(col_key, json!(cnt as i64));
+                return Ok((Value::Array(vec![Value::Object(obj)]), Vec::new()));
+            }
+
+            if let Some(off) = offset {
+                if off >= rows.len() {
+                    rows.clear();
+                } else {
+                    rows = rows.split_off(off);
+                }
+            }
+            if let Some(lim) = limit {
+                rows.truncate(lim);
+            }
+
+            // Column projection
+            let out_rows: Vec<Value> = if select_list == "*" {
+                rows.into_iter()
+                    .map(|r| Value::Object(r.into_iter().collect()))
+                    .collect()
+            } else {
+                let col_specs: Vec<(String, String)> = split_sql_commas_top_level(select_list)
+                    .into_iter()
+                    .filter_map(|item| {
+                        let t = item.trim();
+                        if t.is_empty() {
+                            return None;
+                        }
+                        if t == "*" {
+                            return Some(("*".to_owned(), "*".to_owned()));
+                        }
+                        let (expr_part, alias_opt) = split_raw_sql_alias(t);
+                        let src_col = expr_part
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(expr_part)
+                            .trim()
+                            .trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'))
+                            .to_owned();
+                        let out_name = alias_opt.unwrap_or_else(|| src_col.clone());
+                        Some((src_col, out_name))
+                    })
+                    .collect();
+
+                rows.into_iter()
+                    .map(|r| {
+                        let mut obj = serde_json::Map::new();
+                        for (src_col, out_name) in &col_specs {
+                            if src_col == "*" {
+                                for (k, v) in &r {
+                                    obj.insert(k.clone(), v.clone());
+                                }
+                            } else {
+                                let val = get_field_ci(&r, src_col).cloned().unwrap_or(Value::Null);
+                                obj.insert(out_name.clone(), val);
+                            }
+                        }
+                        Value::Object(obj)
+                    })
+                    .collect()
+            };
+
+            return Ok((Value::Array(out_rows), Vec::new()));
+        }
+
+        Err(format!(
+            "Unsupported raw SQL statement in sandbox: '{trimmed}'"
+        ))
+    }
+
+    fn load_raw_sql_table_rows(
+        &self,
+        table_name: &str,
+    ) -> Result<Vec<BTreeMap<String, Value>>, String> {
+        if let Some(key) = self.resolve_key(table_name) {
+            return Ok(self.tables[&key].rows.clone());
+        }
+        let lower = table_name.trim().trim_matches('"').to_ascii_lowercase();
+        let underscored = lower.replace('.', "_");
+        let short = lower.rsplit('.').next().unwrap_or(&lower);
+        let art = self
+            .hdb_artifacts
+            .get(&lower)
+            .or_else(|| self.hdb_artifacts.get(&underscored))
+            .or_else(|| self.hdb_artifacts.get(short));
+        if let Some(art) = art {
+            let empty_model = CdsModel::default();
+            return self
+                .evaluate_hdb_artifact(art, &empty_model, 0)
+                .map_err(|e| e.to_string());
+        }
+        Err(format!(
+            "Table or view '{table_name}' not found in CAP database"
+        ))
+    }
+
     fn expand_all_single_associations(
         &self,
         row: &mut BTreeMap<String, Value>,
@@ -898,7 +1319,9 @@ impl CapDatabase {
     ) {
         if let Some(ent) = cds_entity {
             for field in &ent.fields {
-                if field.is_association_or_composition() && !field.is_many {
+                if (field.is_association_or_composition() || field.is_common_code_list())
+                    && !field.is_many
+                {
                     self.expand_nav(row, &field.name, Some(ent), model);
                 }
             }
@@ -919,13 +1342,13 @@ impl CapDatabase {
             None => (clean_nav, None),
         };
 
-        // Check CDS field definition first
+        // Check CDS field definition first (including implicit Country/Currency/Language targets)
         if let Some(ent) = cds_entity
             && let Some(field) = ent
                 .fields
                 .iter()
                 .find(|f| f.name.eq_ignore_ascii_case(head))
-            && let Some(target_name) = &field.target
+            && let Some(target_name) = field.effective_target()
             && let Some(target_key) = self.resolve_key(target_name)
             && let Some(target_table) = self.tables.get(&target_key)
         {
@@ -984,6 +1407,34 @@ impl CapDatabase {
             }
         }
 
+        // Heuristic fallback for code-list `{head}_code` (e.g. `country_code` -> `sap.common.Countries`)
+        let code_fk = format!("{head}_code");
+        if let Some(fk_val) = get_field_ci(row, &code_fk).cloned() {
+            let common_target = match head.to_ascii_lowercase().as_str() {
+                "country" => Some("sap.common.Countries"),
+                "currency" => Some("sap.common.Currencies"),
+                "language" => Some("sap.common.Languages"),
+                _ => None,
+            };
+            if let Some(tgt) = common_target
+                && let Some(tkey) = self.resolve_key(tgt)
+                && let Some(target_table) = self.tables.get(&tkey)
+            {
+                let matched = target_table.rows.iter().find(|trow| {
+                    get_field_ci(trow, "code").is_some_and(|tv| values_equal(tv, &fk_val))
+                });
+                if let Some(m) = matched {
+                    row.insert(
+                        head.to_owned(),
+                        Value::Object(m.clone().into_iter().collect()),
+                    );
+                } else {
+                    row.insert(head.to_owned(), Value::Null);
+                }
+                return;
+            }
+        }
+
         // Heuristic fallback when entity doesn't declare association explicitly:
         // e.g. `author` -> look up `author_ID` in `Authors` or `Author`
         let fk_col = format!("{head}_ID");
@@ -1009,6 +1460,125 @@ impl CapDatabase {
             }
         }
     }
+}
+
+fn merge_joined_row(
+    lrow: &BTreeMap<String, Value>,
+    rrow: Option<&BTreeMap<String, Value>>,
+    join: &HdbJoinSpec,
+) -> BTreeMap<String, Value> {
+    let mut merged = BTreeMap::new();
+    if !join.mappings.is_empty() {
+        for m in &join.mappings {
+            let is_left = m.source_table_hint.eq_ignore_ascii_case("left")
+                || m.source_table_hint.eq_ignore_ascii_case(&join.left_table);
+            let val = if is_left {
+                get_field_ci(lrow, &m.source_col)
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            } else {
+                rrow.and_then(|rr| get_field_ci(rr, &m.source_col).cloned())
+                    .unwrap_or(Value::Null)
+            };
+            merged.insert(m.target_col.clone(), val);
+        }
+    } else {
+        for (k, v) in lrow {
+            merged.insert(k.clone(), v.clone());
+        }
+        if let Some(rr) = rrow {
+            for (k, v) in rr {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    merged
+}
+
+fn project_view_rows(
+    raw_rows: Vec<BTreeMap<String, Value>>,
+    vd: &CdsViewDef,
+) -> Vec<BTreeMap<String, Value>> {
+    let src_alias = vd.source_alias.as_deref();
+    let mut filtered: Vec<BTreeMap<String, Value>> = Vec::new();
+    for row in raw_rows {
+        if let Some(w) = &vd.where_expr
+            && !cds_val_truthy(&evaluate_cds_expr_with_alias(w, &row, src_alias))
+        {
+            continue;
+        }
+        filtered.push(row);
+    }
+
+    let has_agg =
+        !vd.group_by.is_empty() || vd.columns.iter().any(|c| expr_has_aggregate(&c.expr));
+
+    if has_agg {
+        let mut groups: Vec<(String, Vec<BTreeMap<String, Value>>)> = Vec::new();
+        let mut group_idx: BTreeMap<String, usize> = BTreeMap::new();
+
+        if vd.group_by.is_empty() {
+            groups.push(("__all__".to_owned(), filtered));
+        } else {
+            for row in filtered {
+                let gkey = vd
+                    .group_by
+                    .iter()
+                    .map(|gb| {
+                        let path = strip_source_alias_str(gb, src_alias);
+                        value_to_string(get_field_ci(&row, path))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\u{1f}");
+                if let Some(&idx) = group_idx.get(&gkey) {
+                    groups[idx].1.push(row);
+                } else {
+                    let idx = groups.len();
+                    group_idx.insert(gkey.clone(), idx);
+                    groups.push((gkey, vec![row]));
+                }
+            }
+        }
+
+        let mut result_rows = Vec::with_capacity(groups.len());
+        for (_gkey, grows) in groups {
+            if grows.is_empty() && !vd.group_by.is_empty() {
+                continue;
+            }
+            let mut out_row = BTreeMap::new();
+            for col in &vd.columns {
+                let val = evaluate_cds_expr_on_group(&col.expr, &grows, src_alias);
+                out_row.insert(col.alias.clone(), val);
+            }
+            if let Some(having) = &vd.having_expr {
+                let hv = evaluate_having_expr(having, &out_row, &grows, src_alias);
+                if !cds_val_truthy(&hv) {
+                    continue;
+                }
+            }
+            result_rows.push(out_row);
+        }
+        return result_rows;
+    }
+
+    let mut out_rows = Vec::with_capacity(filtered.len());
+    for row in filtered {
+        let mut out_row = if vd.select_all {
+            let mut base = row.clone();
+            for ex in &vd.excluding {
+                base.retain(|k, _| !k.eq_ignore_ascii_case(ex));
+            }
+            base
+        } else {
+            BTreeMap::new()
+        };
+        for col in &vd.columns {
+            let val = evaluate_cds_expr_with_alias(&col.expr, &row, src_alias);
+            out_row.insert(col.alias.clone(), val);
+        }
+        out_rows.push(out_row);
+    }
+    out_rows
 }
 
 fn infer_many_child_fk(on_cond: Option<&str>, parent_short_name: &str) -> String {
@@ -1088,7 +1658,7 @@ fn parse_csv_file(
         let mut row = BTreeMap::new();
         for (i, col) in headers.iter().enumerate() {
             let raw = cells.get(i).map(|s| s.trim()).unwrap_or("");
-            let val = parse_csv_cell(raw, col, cds_entity);
+            let val = parse_csv_cell(raw, col, cds_entity, model);
             row.insert(col.clone(), val);
         }
         rows.push(row);
@@ -1132,7 +1702,7 @@ fn split_csv_line(line: &str, delimiter: char) -> Vec<String> {
     fields
 }
 
-fn parse_csv_cell(raw: &str, col: &str, entity: Option<&CdsEntity>) -> Value {
+fn parse_csv_cell(raw: &str, col: &str, entity: Option<&CdsEntity>, model: &CdsModel) -> Value {
     if raw.is_empty() {
         return Value::Null;
     }
@@ -1144,7 +1714,12 @@ fn parse_csv_cell(raw: &str, col: &str, entity: Option<&CdsEntity>) -> Value {
                     .is_some_and(|fk| fk.eq_ignore_ascii_case(col))
         })
     {
-        match field.type_name.to_ascii_lowercase().as_str() {
+        let resolved_type = model
+            .find_type(&field.type_name)
+            .filter(|td| !td.base_type.is_empty())
+            .map(|td| td.base_type.as_str())
+            .unwrap_or(&field.type_name);
+        match resolved_type.to_ascii_lowercase().as_str() {
             "string" | "largestring" | "uuid" | "date" | "time" | "datetime" | "timestamp"
             | "currency" | "country" | "language" | "vector" => {
                 return Value::String(raw.to_owned());
@@ -1201,7 +1776,9 @@ fn filter_has_nav_path(expr: &FilterExpr) -> bool {
         | FilterExpr::Le(f, _)
         | FilterExpr::Contains(f, _)
         | FilterExpr::StartsWith(f, _)
-        | FilterExpr::EndsWith(f, _) => f.contains('/') || f.contains('.'),
+        | FilterExpr::EndsWith(f, _)
+        | FilterExpr::Like(f, _)
+        | FilterExpr::In(f, _) => f.contains('/') || f.contains('.'),
         FilterExpr::And(a, b) | FilterExpr::Or(a, b) => {
             filter_has_nav_path(a) || filter_has_nav_path(b)
         }
@@ -1252,6 +1829,20 @@ pub fn eval_filter(expr: &FilterExpr, row: &BTreeMap<String, Value>) -> bool {
             let hay = value_to_string(get_field_ci(row, field));
             hay.to_ascii_lowercase()
                 .ends_with(&suffix.to_ascii_lowercase())
+        }
+        FilterExpr::Like(field, pattern) => {
+            let Some(val) = get_field_ci(row, field) else {
+                return false;
+            };
+            if val.is_null() {
+                return false;
+            }
+            let hay = value_to_string(Some(val));
+            sql_like_match(&hay, pattern)
+        }
+        FilterExpr::In(field, vals) => {
+            let rv = get_field_ci(row, field).unwrap_or(&Value::Null);
+            vals.iter().any(|v| values_equal(rv, v))
         }
         FilterExpr::Search(term) => {
             let needle = term.trim().trim_matches('"').to_ascii_lowercase();
@@ -1918,4 +2509,561 @@ fn cds_val_truthy(v: &Value) -> bool {
         Value::String(s) => !s.is_empty(),
         _ => true,
     }
+}
+
+// ---------------------------------------------------------------------------
+// SQL / CDS WHERE Predicate Parser & LIKE Matcher (shared by raw SQL & @restrict)
+// ---------------------------------------------------------------------------
+
+/// Case-insensitive SQL `LIKE` wildcard matcher (`%` = 0+ chars, `_` = any 1 char).
+pub fn sql_like_match(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
+            ti += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '%' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '%' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum SqlWTok {
+    Ident(String),
+    Str(String),
+    Num(f64),
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    LParen,
+    RParen,
+    Comma,
+    Eof,
+}
+
+/// Parse a SQL or CDS `@restrict` `where` predicate into a `FilterExpr`.
+///
+/// Supports `=`, `!=`, `<>`, `>`, `<`, `>=`, `<=`, `LIKE`, `NOT LIKE`, `IN (...)`, `NOT IN (...)`,
+/// `IS NULL`, `IS NOT NULL`, `AND`, `OR`, `NOT`, parentheses, double-quoted SQL identifiers,
+/// single-quoted strings (`''` escaped), numbers, booleans, `NULL`, and `$user` / `$user.id`.
+pub fn parse_sql_where_filter(
+    where_clause: &str,
+    current_user: Option<&str>,
+) -> Result<FilterExpr, String> {
+    let mut parser = SqlWhereParser {
+        tokens: tokenize_sql_where(where_clause),
+        pos: 0,
+        current_user: current_user.map(ToOwned::to_owned),
+    };
+    parser.parse_or()
+}
+
+fn tokenize_sql_where(src: &str) -> Vec<SqlWTok> {
+    let chars: Vec<char> = src.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    let mut out = Vec::new();
+
+    while i < n {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        match c {
+            '(' => {
+                out.push(SqlWTok::LParen);
+                i += 1;
+            }
+            ')' => {
+                out.push(SqlWTok::RParen);
+                i += 1;
+            }
+            ',' => {
+                out.push(SqlWTok::Comma);
+                i += 1;
+            }
+            '=' => {
+                if chars.get(i + 1) == Some(&'=') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                out.push(SqlWTok::Eq);
+            }
+            '!' if chars.get(i + 1) == Some(&'=') => {
+                out.push(SqlWTok::Ne);
+                i += 2;
+            }
+            '<' => {
+                if chars.get(i + 1) == Some(&'=') {
+                    out.push(SqlWTok::Le);
+                    i += 2;
+                } else if chars.get(i + 1) == Some(&'>') {
+                    out.push(SqlWTok::Ne);
+                    i += 2;
+                } else {
+                    out.push(SqlWTok::Lt);
+                    i += 1;
+                }
+            }
+            '>' => {
+                if chars.get(i + 1) == Some(&'=') {
+                    out.push(SqlWTok::Ge);
+                    i += 2;
+                } else {
+                    out.push(SqlWTok::Gt);
+                    i += 1;
+                }
+            }
+            '\'' => {
+                i += 1;
+                let mut s = String::new();
+                while i < n {
+                    if chars[i] == '\'' {
+                        if chars.get(i + 1) == Some(&'\'') {
+                            s.push('\'');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else if chars[i] == '\\' && i + 1 < n {
+                        i += 1;
+                        s.push(chars[i]);
+                        i += 1;
+                    } else {
+                        s.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                out.push(SqlWTok::Str(s));
+            }
+            '"' | '`' => {
+                let q = c;
+                i += 1;
+                let mut id = String::new();
+                while i < n {
+                    if chars[i] == q {
+                        if chars.get(i + 1) == Some(&q) {
+                            id.push(q);
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        id.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                out.push(SqlWTok::Ident(id));
+            }
+            '-' if chars.get(i + 1).is_some_and(|d| d.is_ascii_digit()) => {
+                let start = i;
+                i += 1;
+                while i < n && (chars[i].is_ascii_digit() || chars[i] == '.') {
+                    i += 1;
+                }
+                let s: String = chars[start..i].iter().collect();
+                out.push(SqlWTok::Num(s.parse::<f64>().unwrap_or(0.0)));
+            }
+            d if d.is_ascii_digit() => {
+                let start = i;
+                while i < n && (chars[i].is_ascii_digit() || chars[i] == '.') {
+                    i += 1;
+                }
+                let s: String = chars[start..i].iter().collect();
+                out.push(SqlWTok::Num(s.parse::<f64>().unwrap_or(0.0)));
+            }
+            a if a.is_ascii_alphabetic() || a == '_' || a == '$' => {
+                let start = i;
+                while i < n
+                    && (chars[i].is_ascii_alphanumeric()
+                        || chars[i] == '_'
+                        || chars[i] == '.'
+                        || chars[i] == '$'
+                        || chars[i] == '/')
+                {
+                    i += 1;
+                }
+                let s: String = chars[start..i].iter().collect();
+                out.push(SqlWTok::Ident(s));
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    out.push(SqlWTok::Eof);
+    out
+}
+
+enum SqlOperand {
+    Field(String),
+    Literal(Value),
+}
+
+struct SqlWhereParser {
+    tokens: Vec<SqlWTok>,
+    pos: usize,
+    current_user: Option<String>,
+}
+
+impl SqlWhereParser {
+    fn peek(&self) -> &SqlWTok {
+        self.tokens
+            .get(self.pos)
+            .unwrap_or_else(|| self.tokens.last().unwrap())
+    }
+
+    fn advance(&mut self) -> SqlWTok {
+        let t = self.peek().clone();
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if matches!(self.peek(), SqlWTok::Ident(s) if s.eq_ignore_ascii_case(kw)) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_or(&mut self) -> Result<FilterExpr, String> {
+        let mut left = self.parse_and()?;
+        while self.eat_kw("or") {
+            let right = self.parse_and()?;
+            left = FilterExpr::Or(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<FilterExpr, String> {
+        let mut left = self.parse_not()?;
+        while self.eat_kw("and") {
+            let right = self.parse_not()?;
+            left = FilterExpr::And(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_not(&mut self) -> Result<FilterExpr, String> {
+        if self.eat_kw("not") {
+            let inner = self.parse_not()?;
+            return Ok(FilterExpr::Not(Box::new(inner)));
+        }
+        self.parse_atom()
+    }
+
+    fn parse_operand(&mut self) -> Result<SqlOperand, String> {
+        match self.advance() {
+            SqlWTok::Str(s) => Ok(SqlOperand::Literal(Value::String(s))),
+            SqlWTok::Num(n) => Ok(SqlOperand::Literal(number_value(n))),
+            SqlWTok::Ident(s) => {
+                let lower = s.to_ascii_lowercase();
+                match lower.as_str() {
+                    "true" => Ok(SqlOperand::Literal(Value::Bool(true))),
+                    "false" => Ok(SqlOperand::Literal(Value::Bool(false))),
+                    "null" => Ok(SqlOperand::Literal(Value::Null)),
+                    "$user" | "$user.id" => Ok(SqlOperand::Literal(Value::String(
+                        self.current_user
+                            .clone()
+                            .unwrap_or_else(|| "anonymous".to_owned()),
+                    ))),
+                    _ => Ok(SqlOperand::Field(s)),
+                }
+            }
+            other => Err(format!(
+                "Unexpected token {other:?} in SQL WHERE expression"
+            )),
+        }
+    }
+
+    fn parse_literal_val(&mut self) -> Result<Value, String> {
+        match self.parse_operand()? {
+            SqlOperand::Literal(v) => Ok(v),
+            SqlOperand::Field(s) => Ok(Value::String(s)),
+        }
+    }
+
+    fn parse_atom(&mut self) -> Result<FilterExpr, String> {
+        if *self.peek() == SqlWTok::LParen {
+            self.advance();
+            let inner = self.parse_or()?;
+            if *self.peek() == SqlWTok::RParen {
+                self.advance();
+            }
+            return Ok(inner);
+        }
+
+        let lhs = self.parse_operand()?;
+
+        // `IS [NOT] NULL`
+        if self.eat_kw("is") {
+            let negated = self.eat_kw("not");
+            self.eat_kw("null");
+            let field = match lhs {
+                SqlOperand::Field(f) => f,
+                SqlOperand::Literal(v) => value_to_string(Some(&v)),
+            };
+            return Ok(if negated {
+                FilterExpr::Ne(field, Value::Null)
+            } else {
+                FilterExpr::Eq(field, Value::Null)
+            });
+        }
+
+        // `[NOT] LIKE` or `[NOT] IN (...)`
+        let negated_kw = self.eat_kw("not");
+        if self.eat_kw("like") {
+            let field = match lhs {
+                SqlOperand::Field(f) => f,
+                SqlOperand::Literal(v) => value_to_string(Some(&v)),
+            };
+            let pat = value_to_string(Some(&self.parse_literal_val()?));
+            let expr = FilterExpr::Like(field, pat);
+            return Ok(if negated_kw {
+                FilterExpr::Not(Box::new(expr))
+            } else {
+                expr
+            });
+        }
+        if self.eat_kw("in") {
+            let field = match lhs {
+                SqlOperand::Field(f) => f,
+                SqlOperand::Literal(v) => value_to_string(Some(&v)),
+            };
+            if *self.peek() == SqlWTok::LParen {
+                self.advance();
+            }
+            let mut vals = Vec::new();
+            while !matches!(self.peek(), SqlWTok::RParen | SqlWTok::Eof) {
+                vals.push(self.parse_literal_val()?);
+                if *self.peek() == SqlWTok::Comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if *self.peek() == SqlWTok::RParen {
+                self.advance();
+            }
+            let expr = FilterExpr::In(field, vals);
+            return Ok(if negated_kw {
+                FilterExpr::Not(Box::new(expr))
+            } else {
+                expr
+            });
+        }
+
+        // Binary comparison operator
+        let op = match self.advance() {
+            SqlWTok::Eq => SqlWTok::Eq,
+            SqlWTok::Ne => SqlWTok::Ne,
+            SqlWTok::Lt => SqlWTok::Lt,
+            SqlWTok::Le => SqlWTok::Le,
+            SqlWTok::Gt => SqlWTok::Gt,
+            SqlWTok::Ge => SqlWTok::Ge,
+            SqlWTok::Ident(s) => match s.to_ascii_lowercase().as_str() {
+                "eq" => SqlWTok::Eq,
+                "ne" => SqlWTok::Ne,
+                "lt" => SqlWTok::Lt,
+                "le" => SqlWTok::Le,
+                "gt" => SqlWTok::Gt,
+                "ge" => SqlWTok::Ge,
+                other => return Err(format!("Unsupported WHERE operator '{other}'")),
+            },
+            other => {
+                return Err(format!(
+                    "Expected comparison operator in WHERE clause, found {other:?}"
+                ));
+            }
+        };
+
+        let rhs = self.parse_operand()?;
+        let (field, val, effective_op) = match (lhs, rhs) {
+            (SqlOperand::Field(f), SqlOperand::Literal(v)) => (f, v, op),
+            (SqlOperand::Literal(v), SqlOperand::Field(f)) => {
+                let flipped = match op {
+                    SqlWTok::Lt => SqlWTok::Gt,
+                    SqlWTok::Le => SqlWTok::Ge,
+                    SqlWTok::Gt => SqlWTok::Lt,
+                    SqlWTok::Ge => SqlWTok::Le,
+                    same => same,
+                };
+                (f, v, flipped)
+            }
+            (SqlOperand::Field(f), SqlOperand::Field(v)) => (f, Value::String(v), op),
+            (SqlOperand::Literal(a), SqlOperand::Literal(b)) => {
+                // Constant comparison (e.g. `$user = 'admin'`): represent via synthetic match
+                let matched = match op {
+                    SqlWTok::Eq => values_equal(&a, &b),
+                    SqlWTok::Ne => !values_equal(&a, &b),
+                    SqlWTok::Lt => compare_values(Some(&a), Some(&b)) == Ordering::Less,
+                    SqlWTok::Le => matches!(
+                        compare_values(Some(&a), Some(&b)),
+                        Ordering::Less | Ordering::Equal
+                    ),
+                    SqlWTok::Gt => compare_values(Some(&a), Some(&b)) == Ordering::Greater,
+                    SqlWTok::Ge => matches!(
+                        compare_values(Some(&a), Some(&b)),
+                        Ordering::Greater | Ordering::Equal
+                    ),
+                    _ => false,
+                };
+                return Ok(if matched {
+                    FilterExpr::MapMatch(BTreeMap::new())
+                } else {
+                    FilterExpr::Not(Box::new(FilterExpr::MapMatch(BTreeMap::new())))
+                });
+            }
+        };
+
+        Ok(match effective_op {
+            SqlWTok::Eq => FilterExpr::Eq(field, val),
+            SqlWTok::Ne => FilterExpr::Ne(field, val),
+            SqlWTok::Lt => FilterExpr::Lt(field, val),
+            SqlWTok::Le => FilterExpr::Le(field, val),
+            SqlWTok::Gt => FilterExpr::Gt(field, val),
+            SqlWTok::Ge => FilterExpr::Ge(field, val),
+            _ => FilterExpr::Eq(field, val),
+        })
+    }
+}
+
+fn substitute_sql_params(sql: &str, params: &Value) -> String {
+    let Some(arr) = params.as_array() else {
+        return sql.to_owned();
+    };
+    if arr.is_empty() || !sql.contains('?') {
+        return sql.to_owned();
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut idx = 0usize;
+    for ch in sql.chars() {
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            out.push(ch);
+        } else if ch == '"' && !in_single {
+            in_double = !in_double;
+            out.push(ch);
+        } else if ch == '?' && !in_single && !in_double {
+            if let Some(p) = arr.get(idx) {
+                idx += 1;
+                match p {
+                    Value::Null => out.push_str("NULL"),
+                    Value::Bool(b) => out.push_str(if *b { "TRUE" } else { "FALSE" }),
+                    Value::Number(n) => out.push_str(&n.to_string()),
+                    Value::String(s) => {
+                        out.push('\'');
+                        out.push_str(&s.replace('\'', "''"));
+                        out.push('\'');
+                    }
+                    other => {
+                        out.push('\'');
+                        out.push_str(&other.to_string().replace('\'', "''"));
+                        out.push('\'');
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn find_sql_keyword_outside_quotes(upper: &str, kw: &str) -> Option<usize> {
+    let bytes = upper.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'(' if !in_single && !in_double => depth += 1,
+            b')' if !in_single && !in_double => depth = depth.saturating_sub(1),
+            _ if !in_single && !in_double && depth == 0 && upper[i..].starts_with(kw) => {
+                let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                let end = i + kw.len();
+                let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+                if before_ok && after_ok {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_sql_commas_top_level(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '(' if !in_single && !in_double => depth += 1,
+            ')' if !in_single && !in_double => depth = depth.saturating_sub(1),
+            ',' if depth == 0 && !in_single && !in_double => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+fn split_raw_sql_alias(item: &str) -> (&str, Option<String>) {
+    let upper = item.to_ascii_uppercase();
+    if let Some(pos) = find_last_as_keyword(&upper) {
+        let lhs = item[..pos].trim();
+        let rhs = item[pos + 2..]
+            .trim()
+            .trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'))
+            .to_owned();
+        if !rhs.is_empty() {
+            return (lhs, Some(rhs));
+        }
+    }
+    (item.trim(), None)
 }

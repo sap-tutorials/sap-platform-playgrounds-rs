@@ -184,6 +184,39 @@ pub fn run_mesh_request(
         }
     }
 
+    // Ensure local CAP workspace service destination `srv-api` resolves automatically
+    // when CAP `.cds` files are present (even if `destinations.json` / `mta.yaml` omit it).
+    if files
+        .iter()
+        .any(|f| f.name.to_ascii_lowercase().ends_with(".cds"))
+        && !topology
+            .destinations
+            .iter()
+            .any(|d| d.name.eq_ignore_ascii_case("srv-api"))
+    {
+        let region = topology
+            .active_subaccount()
+            .map(|s| s.region.clone())
+            .unwrap_or_else(|| "eu10".to_owned());
+        let subdomain = topology
+            .active_subaccount()
+            .map(|s| s.subdomain.clone())
+            .unwrap_or_else(|| "dev-sandbox-eu10".to_owned());
+        topology.destinations.push(DestinationEntry {
+            name: "srv-api".to_owned(),
+            url: format!("https://{subdomain}-srv.cfapps.{region}.hana.ondemand.com"),
+            destination_type: "HTTP".to_owned(),
+            proxy_type: "Internet".to_owned(),
+            authentication: "OAuth2UserTokenExchange".to_owned(),
+            description: Some(
+                "Local CAP Node.js OData V4 service on Cloud Foundry runtime on SAP platform"
+                    .to_owned(),
+            ),
+            cloud_connector_location_id: None,
+            properties: BTreeMap::new(),
+        });
+    }
+
     let xs_security_doc = find_file(files, "xs-security.json").and_then(|file| {
         let (doc, diags) = parse_and_validate_xs_security(&file.name, &file.content);
         diagnostics.extend(diags);
@@ -357,11 +390,36 @@ pub fn run_mesh_request(
                 "matchedRouteIndex": eval.matched_route_index,
                 "destination": eval.destination_name,
                 "localDir": eval.local_dir,
+                "service": eval.service,
                 "authenticationType": eval.authentication_type,
                 "requiredScopes": eval.required_scopes,
                 "missingScopes": eval.missing_scopes,
             })),
         );
+
+        // Logout 302 Redirect
+        if eval.status == 302 {
+            let mut resp = VirtualHttpResponse::json(
+                302,
+                json!({
+                    "status": 302,
+                    "decision": eval.decision,
+                    "location": approuter_target,
+                }),
+            );
+            resp.headers
+                .insert("location".to_owned(), approuter_target.clone());
+            return MeshRunResult {
+                ok: true,
+                response: resp,
+                trace,
+                console: console.into_entries(),
+                diagnostics,
+                vcap_services,
+                jwt: jwt_json,
+                fuel_used,
+            };
+        }
 
         if eval.status != 200 {
             let err_code = match eval.status {
@@ -379,6 +437,65 @@ pub fn run_mesh_request(
             return MeshRunResult {
                 ok: false,
                 response: VirtualHttpResponse::error(eval.status, err_code, err_msg),
+                trace,
+                console: console.into_entries(),
+                diagnostics,
+                vcap_services,
+                jwt: jwt_json,
+                fuel_used,
+            };
+        }
+
+        // Built-in AppRouter User API service (`sap-approuter-userapi`)
+        if eval
+            .service
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("sap-approuter-userapi"))
+        {
+            let norm_user_path = normalize_leading_slash(&approuter_target)
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            let is_supported_userapi = matches!(
+                norm_user_path.as_str(),
+                "" | "/attributes"
+                    | "/currentuser"
+                    | "/user-api/attributes"
+                    | "/user-api/currentuser"
+            );
+            let resp = if is_supported_userapi {
+                let payload = build_approuter_userapi_json(&simulated_jwt);
+                trace.record(
+                    "AppRouter User API (sap-approuter-userapi)",
+                    "platform",
+                    format!("{method} {approuter_target}"),
+                    "sap-approuter-userapi",
+                    200,
+                    format!(
+                        "Served authenticated user attributes for '{}' ({} scope(s)) via built-in sap-approuter-userapi service.",
+                        simulated_jwt.user,
+                        simulated_jwt.scopes.len()
+                    ),
+                    Some(payload.clone()),
+                );
+                VirtualHttpResponse::json_ok(payload)
+            } else {
+                let msg = format!(
+                    "Unknown sap-approuter-userapi endpoint '{approuter_target}'. Supported: /attributes, /currentUser."
+                );
+                trace.record(
+                    "AppRouter User API (sap-approuter-userapi)",
+                    "platform",
+                    format!("{method} {approuter_target}"),
+                    "sap-approuter-userapi",
+                    404,
+                    msg.clone(),
+                    None,
+                );
+                VirtualHttpResponse::error(404, "USERAPI_NOT_FOUND", msg)
+            };
+            return MeshRunResult {
+                ok: resp.status < 400,
+                response: resp,
                 trace,
                 console: console.into_entries(),
                 diagnostics,
@@ -439,7 +556,8 @@ pub fn run_mesh_request(
             dest_already_resolved = true;
         }
 
-        dispatch_path = reconstruct_path(&approuter_target, &merged_query);
+        let normalized_target = normalize_leading_slash(&approuter_target);
+        dispatch_path = reconstruct_path(&normalized_target, &merged_query);
     }
 
     // 4. Dispatch downstream request via internal MeshBus
@@ -859,6 +977,57 @@ impl MeshBus<'_> {
 
         response
     }
+}
+
+fn normalize_leading_slash(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn capitalize_word(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = first.to_uppercase().to_string();
+            out.push_str(&chars.as_str().to_ascii_lowercase());
+            out
+        }
+        None => String::new(),
+    }
+}
+
+fn build_approuter_userapi_json(jwt: &SimulatedJwt) -> Value {
+    let local_part = jwt.user.split('@').next().unwrap_or(&jwt.persona);
+    let mut name_parts = local_part
+        .split(['.', '_', '-'])
+        .filter(|s| !s.trim().is_empty());
+    let firstname = name_parts
+        .next()
+        .map(capitalize_word)
+        .unwrap_or_else(|| capitalize_word(&jwt.persona));
+    let lastname = name_parts
+        .next()
+        .map(capitalize_word)
+        .unwrap_or_else(|| "User".to_owned());
+    let display_name = format!("{firstname} {lastname} ({})", jwt.user);
+
+    json!({
+        "firstname": firstname,
+        "lastname": lastname,
+        "email": jwt.user,
+        "name": jwt.user,
+        "displayName": display_name,
+        "scopes": jwt.scopes,
+        "attributes": {
+            "Groups": jwt.role_templates
+        }
+    })
 }
 
 fn find_file<'a>(files: &'a [WorkspaceFile], suffix: &str) -> Option<&'a WorkspaceFile> {
@@ -3587,5 +3756,203 @@ module.exports = cds.service.impl(async function() {
         );
         assert!(call_fn.trace.hops.iter().any(|h| h.runtime == "cap"));
         assert!(call_fn.trace.hops.iter().any(|h| h.runtime == "abap"));
+    }
+
+    fn tutorial_5_cap_hana_workspace() -> Vec<WorkspaceFile> {
+        vec![
+            wf(
+                "xs-security.json",
+                r#"{
+  "xsappname": "MyHANAApp",
+  "tenant-mode": "dedicated",
+  "scopes": [
+    { "name": "$XSAPPNAME.Viewer", "description": "Read interactions" },
+    { "name": "$XSAPPNAME.Admin", "description": "Manage interactions" }
+  ],
+  "role-templates": [
+    { "name": "Viewer", "scope-references": ["$XSAPPNAME.Viewer"] },
+    { "name": "Admin", "scope-references": ["$XSAPPNAME.Viewer", "$XSAPPNAME.Admin"] }
+  ]
+}"#,
+            ),
+            wf(
+                "app/router/xs-app.json",
+                r#"{
+  "welcomeFile": "/index.html",
+  "authenticationMethod": "route",
+  "logout": {
+    "logoutEndpoint": "/app-logout",
+    "logoutPage": "/index.html"
+  },
+  "routes": [
+    {
+      "source": "^/user-api(.*)",
+      "target": "$1",
+      "service": "sap-approuter-userapi"
+    },
+    {
+      "source": "^/(.*)$",
+      "target": "$1",
+      "destination": "srv-api",
+      "csrfProtection": true
+    }
+  ]
+}"#,
+            ),
+            wf(
+                "db/interactions.cds",
+                r#"
+namespace app.interactions;
+entity Headers {
+  key ID      : Integer;
+  partner     : String(10);
+  country_code: String(3);
+}
+"#,
+            ),
+            wf(
+                "db/data/app.interactions-Headers.csv",
+                "ID;partner;country_code\n100;BP00000001;DE\n101;BP00000002;US\n",
+            ),
+            wf(
+                "srv/interaction_srv.cds",
+                r#"
+using app.interactions from '../db/interactions';
+service CatalogService @(path: '/odata/v4/catalog') {
+  entity Interactions_Header as projection on interactions.Headers;
+}
+"#,
+            ),
+        ]
+    }
+
+    #[test]
+    fn approuter_logout_and_userapi_attributes_over_mesh() {
+        let files = tutorial_5_cap_hana_workspace();
+
+        // 1. Logout route returns 302 redirect to logoutPage
+        let logout_res = run_mesh_request(
+            &files,
+            VirtualHttpRequest::get("/app-logout"),
+            Some("admin"),
+            &RuntimeContext::default(),
+        );
+        assert!(logout_res.ok, "logout should succeed: {}", logout_res.response.body);
+        assert_eq!(logout_res.response.status, 302);
+        assert_eq!(
+            logout_res.response.headers.get("location").map(String::as_str),
+            Some("/index.html")
+        );
+
+        // 2. Anonymous caller to /user-api/attributes -> 401 Unauthorized
+        let anon_res = run_mesh_request(
+            &files,
+            VirtualHttpRequest::get("/user-api/attributes"),
+            Some("anonymous"),
+            &RuntimeContext::default(),
+        );
+        assert!(!anon_res.ok);
+        assert_eq!(anon_res.response.status, 401);
+
+        // 3. Authenticated admin caller to /user-api/attributes -> 200 OK JSON with email & scopes
+        let admin_res = run_mesh_request(
+            &files,
+            VirtualHttpRequest::get("/user-api/attributes"),
+            Some("admin"),
+            &RuntimeContext::default(),
+        );
+        assert!(admin_res.ok, "admin user-api failed: {}", admin_res.response.body);
+        assert_eq!(admin_res.response.status, 200);
+        let admin_body = admin_res.response.json.expect("JSON user attributes");
+        assert_eq!(admin_body["email"], "admin@sap.example");
+        assert_eq!(admin_body["name"], "admin@sap.example");
+        assert!(admin_body["firstname"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(admin_body["lastname"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(admin_body["displayName"].as_str().is_some_and(|s| s.contains("admin@sap.example")));
+        let scopes: Vec<&str> = admin_body["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(scopes.contains(&"MyHANAApp.Admin"));
+        assert!(scopes.contains(&"MyHANAApp.Viewer"));
+        assert!(
+            admin_body["attributes"]["Groups"]
+                .as_array()
+                .is_some_and(|g| g.iter().any(|v| v == "Admin"))
+        );
+        assert!(
+            admin_res
+                .trace
+                .hops
+                .iter()
+                .any(|h| h.component == "AppRouter User API (sap-approuter-userapi)" && h.status == 200)
+        );
+
+        // 4. Viewer caller to /user-api/currentUser -> 200 OK with viewer scope only
+        let viewer_res = run_mesh_request(
+            &files,
+            VirtualHttpRequest::get("/user-api/currentUser"),
+            Some("viewer"),
+            &RuntimeContext::default(),
+        );
+        assert!(viewer_res.ok);
+        assert_eq!(viewer_res.response.status, 200);
+        let viewer_body = viewer_res.response.json.expect("JSON viewer attributes");
+        assert_eq!(viewer_body["email"], "viewer@sap.example");
+        let v_scopes: Vec<&str> = viewer_body["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(v_scopes.contains(&"MyHANAApp.Viewer"));
+        assert!(!v_scopes.contains(&"MyHANAApp.Admin"));
+    }
+
+    #[test]
+    fn tutorial_5_xs_app_srv_api_routes_interactions_header_to_cap_without_destinations_json() {
+        let files = tutorial_5_cap_hana_workspace();
+
+        // Anonymous caller blocked at AppRouter (authenticationMethod: "route")
+        let anon_res = run_mesh_request(
+            &files,
+            VirtualHttpRequest::get("/odata/v4/catalog/Interactions_Header"),
+            Some("anonymous"),
+            &RuntimeContext::default(),
+        );
+        assert!(!anon_res.ok);
+        assert_eq!(anon_res.response.status, 401);
+
+        // Authenticated admin routed through `srv-api` destination -> local CAP runtime
+        let res = run_mesh_request(
+            &files,
+            VirtualHttpRequest::get("/odata/v4/catalog/Interactions_Header"),
+            Some("admin"),
+            &RuntimeContext::default(),
+        );
+        assert!(
+            res.ok,
+            "expected 200 OK for Tutorial 5 srv-api route, got {} body={} diags={:?}",
+            res.response.status, res.response.body, res.diagnostics
+        );
+        assert_eq!(res.response.status, 200);
+        assert!(
+            !res.diagnostics.iter().any(|d| d.code == "APPROUTER003"),
+            "implicit srv-api destination should prevent APPROUTER003 warning: {:?}",
+            res.diagnostics
+        );
+
+        let payload = res.response.json.expect("OData V4 JSON payload");
+        let rows = payload["value"].as_array().expect("value array");
+        assert_eq!(rows.len(), 2, "expected 2 seeded Interactions_Header rows: {rows:?}");
+        assert!(rows.iter().any(|r| r["partner"] == "BP00000001"));
+        assert!(rows.iter().any(|r| r["partner"] == "BP00000002"));
+
+        assert!(res.trace.hops.iter().any(|h| h.component.contains("OAuth 2.0")));
+        assert!(res.trace.hops.iter().any(|h| h.component.contains("AppRouter")));
+        assert!(res.trace.hops.iter().any(|h| h.target == "srv-api" && h.status == 200));
+        assert!(res.trace.hops.iter().any(|h| h.runtime == "cap" && h.status == 200));
     }
 }
